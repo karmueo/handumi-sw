@@ -29,6 +29,12 @@ COMMANDS = {
         "handumi.scripts.visualize", "View cameras and gripper openings in Rerun"
     ),
     ("validate",): Command("handumi.scripts.validate", "Validate recorded episodes"),
+    ("validate-pick-place",): Command(
+        "handumi.scripts.validate_pick_place", "Check recorded pick-and-place motion"
+    ),
+    ("validate_pick_palce",): Command(
+        "handumi.scripts.validate_pick_place", "Alias for validate-pick-place"
+    ),
     ("dataset", "analyze"): Command(
         "handumi.scripts.analyze_dataset",
         "Analyze statistics and episode outliers",

@@ -169,6 +169,39 @@ def test_curation_creates_reindexed_validated_derivative(tmp_path: Path) -> None
     assert not any(output.parent.glob(f".{output.name}.curating-*"))
 
 
+@pytest.mark.parametrize("fail_publish", [False, True])
+def test_pick_place_review_replaces_dataset_with_recoverable_backup(
+    tmp_path, monkeypatch, fail_publish
+):
+    """发布前验证裁剪数据，发布失败时恢复原始目录。"""
+    from handumi.dataset.analysis import dataset_payload_manifest
+    from handumi.scripts._pick_place_curation import remove_reviewed_episodes
+
+    source = tmp_path / "source"
+    _create_dataset(source)
+    before = dataset_payload_manifest(source)
+    report = {"episodes": [{"episode_index": 1, "status": "rejected"}]}
+    if fail_publish:
+        original_rename = Path.rename
+
+        def rename(path, target):
+            """模拟验证完成后，临时数据集无法发布。"""
+            if target == source and path.parent.name.startswith(".source.review-"):
+                raise OSError("publish failed")
+            return original_rename(path, target)
+
+        monkeypatch.setattr(Path, "rename", rename)
+        with pytest.raises(OSError, match="publish failed"):
+            remove_reviewed_episodes(source, report, [1], before)
+        assert dataset_payload_manifest(source) == before
+        return
+    backup = remove_reviewed_episodes(source, report, [1], before)
+    assert dataset_payload_manifest(backup) == before
+    info = json.loads((source / "meta" / "info.json").read_text())
+    assert info["total_episodes"] == 2
+    assert info["handumi"]["curation"]["removed_by_reviewer"] == [1]
+
+
 def test_plan_requires_human_exclusions_and_detects_stale_report(tmp_path: Path) -> None:
     source = tmp_path / "source"
     _create_dataset(source)

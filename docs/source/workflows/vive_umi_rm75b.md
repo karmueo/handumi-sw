@@ -356,9 +356,9 @@ cat outputs/umi-demo-tcp-dp/meta/fastumi.json
 
 ```bash
 handumi dataset export-tcp outputs/umi-demo \
-  --output outputs/umi-demo-tcp-crop \
-  --repo-id local/umi-demo-tcp-crop --robot rm75b \
-  --resize-mode center-crop --image-size 320 240
+  --output outputs/umi-demo-tcp-dp-240_134 \
+  --repo-id local/umi-demo-tcp-dp-240_134 --robot rm75b \
+  --resize-mode center-crop --image-size 240 134
 ```
 
 `fastumi.json` 中的 `image_size` 按 `[高度, 宽度]` 记录，
