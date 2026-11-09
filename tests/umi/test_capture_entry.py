@@ -2,7 +2,7 @@
 
 import json
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
@@ -63,15 +63,23 @@ def test_four_panel_blueprint_and_no_preview(monkeypatch):
     stream = Mock()
     make_stream = Mock(return_value=stream)
     spawn = Mock()
+    connect = Mock()
+    probe = Mock(return_value=nullcontext())
     monkeypatch.setattr(rr, "RecordingStream", make_stream)
     monkeypatch.setattr(rr, "spawn", spawn)
+    monkeypatch.setattr(rr, "connect_grpc", connect)
+    monkeypatch.setattr(umi_capture.socket, "create_connection", probe)
     assert umi_capture._start_camera_viewer(SimpleNamespace(no_preview=True), None) is None
     make_stream.assert_not_called()
     viewer = umi_capture._start_camera_viewer(SimpleNamespace(no_preview=False), {})
     assert viewer.stream is stream
     spawn.assert_called_once()
     assert spawn.call_args.kwargs["recording"] is stream
-    assert spawn.call_args.kwargs["port"] > 0
+    assert spawn.call_args.kwargs["connect"] is False
+    port = spawn.call_args.kwargs["port"]
+    assert port > 0
+    probe.assert_called_once_with(("127.0.0.1", port), timeout=0.5)
+    connect.assert_called_once_with(f"rerun+http://127.0.0.1:{port}/proxy", recording=stream)
     assert "rerun_cli" in spawn.call_args.kwargs["executable_path"]
     blueprint = stream.send_blueprint.call_args.args[0]
     root = blueprint.root_container
@@ -100,6 +108,25 @@ def test_four_panel_blueprint_and_no_preview(monkeypatch):
         assert len(memory.drain_as_bytes()) > 0
     finally:
         recording.disconnect()
+
+
+def test_unavailable_preview_does_not_connect_recording_stream(monkeypatch, capsys):
+    """Viewer 未监听时继续无预览采集，避免退出时等待失效的连接。"""
+    import rerun as rr
+
+    stream = Mock()
+    connect = Mock()
+    monkeypatch.setattr(rr, "spawn", Mock())
+    monkeypatch.setattr(rr, "RecordingStream", Mock(return_value=stream))
+    monkeypatch.setattr(rr, "connect_grpc", connect)
+    monkeypatch.setattr(
+        umi_capture.socket, "create_connection", Mock(side_effect=ConnectionRefusedError)
+    )
+
+    assert umi_capture._start_camera_viewer(SimpleNamespace(no_preview=False), None) is None
+    connect.assert_not_called()
+    stream.send_blueprint.assert_not_called()
+    assert "继续无预览采集" in capsys.readouterr().err
 
 
 def test_dry_run_does_not_open_devices_or_modify_output(tmp_path, monkeypatch):

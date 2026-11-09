@@ -608,7 +608,16 @@ def _start_camera_viewer(args, session):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     stream = rr.RecordingStream("handumi_umi")
-    rr.spawn(port=port, executable_path=str(executable), recording=stream)
+    # Viewer 启动超时后 SDK 仍会尝试连接，导致保存或退出时等待失效的 gRPC 端口。
+    rr.spawn(port=port, executable_path=str(executable), recording=stream, connect=False)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            pass
+    except OSError as exc:
+        print(f"Rerun 预览不可用，继续无预览采集（{exc}）。", file=sys.stderr, flush=True)
+        return None
+
+    rr.connect_grpc(f"rerun+http://127.0.0.1:{port}/proxy", recording=stream)
     viewer = _RerunCaptureViewer(stream, rr)
     stream.send_blueprint(
         capture_blueprint(rrb, table_frame=session is not None),
