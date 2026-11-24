@@ -384,3 +384,115 @@ def test_status_persists_results_and_resets_for_each_session(tmp_path, monkeypat
     assert discarded_wait["saved"] == 1
     dataset.save_episode.assert_called_once()
     dataset.clear_episode_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("bad_value", ["-1", "101", "abc"])
+def test_invalid_low_battery_percent_rejected(tmp_path, bad_value):
+    """非法的 --low-battery-percent 在触及硬件之前被命令行解析拒绝。"""
+    with pytest.raises(SystemExit) as error:
+        umi_capture.main(["--output-dir", str(tmp_path / "ds"), "--low-battery-percent", bad_value])
+    assert error.value.code == 2
+
+
+def test_low_battery_alerts_without_discarding_and_forwards_survive_config(
+    tmp_path, monkeypatch, capsys,
+):
+    """低电量在终端输出报警且不阻断录制，同时透传 --survive-configfile。"""
+    from handumi.tracking.battery import TrackerBatteryStatus
+
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text("{}")
+    survive_cfg = tmp_path / "survive.json"
+    output = tmp_path / "dataset"
+    output.mkdir()
+    captured_kwargs = {}
+
+    class ImmediateExecutor:
+        def __init__(self, max_workers):
+            assert max_workers == 1
+
+        def submit(self, fn, *args, **kwargs):
+            future = Future()
+            future.set_result(fn(*args, **kwargs))
+            return future
+
+        def shutdown(self, wait=True):
+            pass
+
+    dataset = SimpleNamespace(
+        meta=SimpleNamespace(total_episodes=0),
+        add_frame=Mock(),
+        save_episode=Mock(),
+        clear_episode_buffer=Mock(),
+        finalize=Mock(),
+    )
+
+    def open_dataset(*_args):
+        (output / "meta").mkdir(exist_ok=True)
+        (output / "meta/info.json").write_text("{}")
+        return dataset
+
+    class FakeLowBatteryDevice:
+        def __init__(self, *args, **kwargs):
+            captured_kwargs.update(kwargs)
+            self.sequence = 0
+            self.last_health = umi_capture.CaptureHealth(True, True, 150_000_000, 0)
+            self.tracker = SimpleNamespace(
+                battery=lambda: TrackerBatteryStatus(percent=12, charging=False, serial="LHR-LOW")
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def sample(self, now, *, after_sequence=None):
+            self.sequence += 1
+            stamp = now - 150_000_000
+            image = CameraSample(np.zeros((4, 4, 3), dtype=np.uint8), stamp, self.sequence)
+            pose = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+            tracking = replace(
+                ControllerPairSample.empty("vive"), right_tracked=True,
+                right_pose_valid=True, right_controller_pose=pose, right_tcp_pose=pose.copy(),
+            )
+            gripper = GripperObservation(0.5, True, stamp, self.sequence)
+            return image, tracking, gripper, stamp, True
+
+    @contextmanager
+    def fake_keyboard():
+        # 开始录制 -> 保存 -> 等待保存完成 -> 退出。
+        keys = iter([" ", " ", "", "\x1b"])
+        yield lambda: next(keys)
+
+    monotonic_values = count()
+    monkeypatch.setattr(umi_capture.time, "monotonic", lambda: next(monotonic_values) / 10)
+    monkeypatch.setattr(umi_capture.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(umi_capture, "ThreadPoolExecutor", ImmediateExecutor)
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "metadata", lambda *a: {"recording_device": "vive"})
+    monkeypatch.setattr(umi_capture, "load_session", lambda *a, **k: {})
+    monkeypatch.setattr(umi_capture, "_check_output_directory", lambda *args: None)
+    monkeypatch.setattr(umi_capture, "_prepare_output_directory", lambda *args: None)
+    monkeypatch.setattr(umi_capture, "NativeUmi", FakeLowBatteryDevice)
+    monkeypatch.setattr(umi_capture, "keyboard", fake_keyboard)
+    monkeypatch.setattr(
+        umi_capture, "_prepare_streaming_episode",
+        lambda *_: {"encoder_flush_s": 0.0, "video_verify_s": 0.0},
+    )
+    monkeypatch.setattr(umi_capture, "_open_recording_dataset", open_dataset)
+    monkeypatch.setattr(umi_capture, "_start_camera_viewer", lambda *args: None)
+
+    umi_capture.main([
+        "--calibration", str(calibration),
+        "--output-dir", str(output),
+        "--survive-configfile", str(survive_cfg),
+        "--low-battery-percent", "15",
+    ])
+
+    assert captured_kwargs["survive_configfile"] == survive_cfg
+    terminal = capsys.readouterr().out
+    assert terminal.count("低电量报警") == 1
+    assert "12%" in terminal and "LHR-LOW" in terminal
+    dataset.save_episode.assert_called_once()
+    dataset.clear_episode_buffer.assert_not_called()

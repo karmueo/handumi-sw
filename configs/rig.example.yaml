@@ -1,20 +1,49 @@
 # 默认单台 UMI 配置；本机序列号和标定保存在忽略版本管理的 local 目录。
+
+# 默认录制与回放/转换配置（命令行参数优先级高于本段；--resume 时优先沿用数据集配置）。
 recording:
+  # 定位/跟踪设备类型：vive（Vive Tracker）、meta（Meta Quest）或 pico（PICO）。
   device: vive
+  # 默认目标机器人型号（对应 configs/robots/*.yaml），用于回放和数据集转换等命令。
   robot: rm75b
+  # 默认激活的操作侧：left、right 或 both。
   side: right
+  # 默认使用的相机名称列表，对应下方 cameras 中声明的键名（也用于 record-mcap 等默认选相机）。
   cameras: [right_wrist]
+  # 默认录制/采样帧率（Hz），同时作为未单独配置帧率时的回退值。
   fps: 30
+
+# 本机连接的相机设备声明（键名为逻辑名称，可自定义；如使用非默认名称需显式指定 role）。
 cameras:
+  # 右腕部相机配置条目。
   right_wrist:
+    # 相机后端类型：opencv（普通 USB/UVC 相机）或 zedmini（ZED Mini 1344x376 双目取左半幅）。
     type: opencv
+    # 相机物理角色：left、right 或 workspace（供按侧标定与自动选择相机时识别）。
     role: right
-    index_or_path: /dev/v4l/by-path/REPLACE_WITH_CAMERA-video-index0
+    # 相机设备 ID（非负整数，例如 0 对应 /dev/video0）或显式 Linux 设备路径（如 /dev/video0、/dev/v4l/by-path/...）。
+    index_or_path: 0
+    # 采集图像宽度（像素）。
     width: 1920
+    # 采集图像高度（像素）。
     height: 1080
+    # 相机采集帧率（Hz）。
     fps: 30
+    # 4 字符视频编码格式（FourCC），例如 MJPG、YUYV 等。
     fourcc: MJPG
+
+# 原生 Vive UMI 标定与运行时配置。
 umi:
+  # 几何、内参、夹爪与时间偏移标定文件路径（--calibration 命令行参数可覆盖）。
   calibration: configs/calibration/umi/local/calibration.yaml
-  # 独立桌面会话；正式录制前必须完成求解和独立验证。
+  # AprilGrid 独立桌面会话标定文件路径；与下方三点法 desk.frame 二选一，正式录制前需完成求解（table）和验证（verify-table）。
   session_calibration: configs/calibration/umi/local/session.yaml
+  # Vive Tracker 三点法桌面坐标系帧文件路径（默认自动探测 configs/calibration/umi/local/desk.frame；与 session_calibration 互斥）。
+  # survive_frame: configs/calibration/umi/local/desk.frame
+  # UMI 设备放平到桌面时，所安装的 Vive Tracker 底部距离桌面的固定垂直高度（单位：米；178 mm = 0.178 m）。
+  # 运行 handumi calibrate umi vive-table 时默认采用此高度，命令行 --frame-height 可临时覆盖。
+  vive_table_height_m: 0.178
+  # 可选：显式指定 libsurvive 基站标定配置路径（默认 ~/.config/libsurvive/config.json）。
+  # survive_configfile: ~/.config/libsurvive/config.json
+  # 可选：Tracker 低电量报警阈值（0-100 整数，默认 15；0 表示关闭报警）。
+  # low_battery_percent: 15

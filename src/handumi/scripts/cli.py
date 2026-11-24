@@ -18,7 +18,7 @@ class Command:
 
 
 COMMANDS = {
-    ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "导入和验证原生 UMI 标定"),
+    ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "校验与执行原生 UMI 标定"),
     ("doctor",): Command("handumi.scripts.doctor", "Check recording readiness"),
     ("setup",): Command("handumi.scripts.setup.setup_hardware", "Run guided setup"),
     ("setup", "ports"): Command(

@@ -1,0 +1,51 @@
+# HandUMI 独立几何、相机与夹爪标定配置模板
+# 请复制为 configs/calibration/umi/local/calibration.yaml，并将全部参数替换为实际硬件测量/标定结果；
+# local/ 目录不会纳入 Git 版本管理。
+# 填写完成后执行：handumi calibrate umi verify --geometry-only
+
+schema: umi_calibration_v1
+
+# USB 相机 ID（非负整数，例如 0 对应 /dev/video0；实际使用一台设备仅接入单个 Vive Tracker 并自动绑定）
+camera_device: 0
+
+# 相机采集参数
+resolution: [640, 480]  # [width, height]，像素
+fps: 30                 # 采集帧率（Hz）
+fourcc: MJPG            # 4 字符像素格式编码
+
+# 鱼眼相机内参（equidistant / Kannala-Brandt 模型，单位：像素）
+intrinsics: [320.0, 320.0, 320.0, 240.0]  # [fx, fy, cx, cy]
+distortion: [0.0, 0.0, 0.0, 0.0]          # [k1, k2, k3, k4]
+
+# 刚体安装外参：4x4 米制齐次变换矩阵（列向量约定：p_tracker = T @ p_child）
+# 若已知相机系下的 Tracker 位姿 T_cam_tracker，则 tracker_camera = inv(T_cam_tracker)
+tracker_camera:
+  - [1.0, 0.0, 0.0, 0.0]
+  - [0.0, 1.0, 0.0, 0.0]
+  - [0.0, 0.0, 1.0, 0.0]
+  - [0.0, 0.0, 0.0, 1.0]
+
+# 若已知相机到夹爪 TCP 的变换 T_cam_tcp，则 tracker_tcp = tracker_camera @ T_cam_tcp
+tracker_tcp:
+  - [1.0, 0.0, 0.0, 0.0]
+  - [0.0, 1.0, 0.0, 0.0]
+  - [0.0, 0.0, 1.0, 0.0]
+  - [0.0, 0.0, 0.0, 1.0]
+
+# 双 ArUco 视觉夹爪标定参数
+gripper:
+  min_marker_dist_mm: 40.0   # 夹爪完全闭合时两枚标记中心的三维距离（mm）
+  max_marker_dist_mm: 120.0  # 夹爪完全张开时两枚标记中心的三维距离（mm）
+  marker_size_mm: 16.0       # ArUco 方形标记黑色外框边长（mm）
+  dictionary_name: DICT_4X4_50
+  left_finger_tag_id: 0
+  right_finger_tag_id: 1
+  # 可选：限定夹爪检测 ROI（像素坐标，不填时使用全图；填写时运行期会自动向四周外扩 50 px）
+  # crop_reference:
+  #   left_x: 100
+  #   top_y: 260
+  #   right_x: 540
+  #   bottom_y: 440
+
+# 时间标定结果：首次填写配置时保持为 null，由 handumi calibrate umi time 自动填充
+time: null

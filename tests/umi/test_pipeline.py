@@ -22,8 +22,7 @@ def snapshot():
     """生成完全合成的标定快照，测试不使用私人安装参数。"""
     value = {
         "schema": "umi_calibration_v1",
-        "serial": "synthetic",
-        "camera_device": "synthetic",
+        "camera_device": 0,
         "resolution": [64, 48],
         "fps": 30,
         "fourcc": "MJPG",
@@ -39,8 +38,6 @@ def snapshot():
             "left_finger_tag_id": 0,
             "right_finger_tag_id": 1,
         },
-        "tracker_clock": "host_query_midpoint",
-        "camera_clock": "opencv_host_capture",
         "time": None,
     }
     value["geometry_digest"] = digest({k: v for k, v in value.items() if k != "time"})
@@ -271,7 +268,7 @@ def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeyp
 
     converted_info = json.loads((output / "meta/info.json").read_text())
     calibration = converted_info["handumi"]["controller_tcp_calibration"]
-    assert calibration["source_tool"] == "fastumi"
+    assert calibration["source_tool"] == "handumi"
     assert calibration["tracking_device"] == "vive"
     assert calibration["applied_to_state"] is True
     rows = pd.read_parquet(output / "data/chunk-000/file-000.parquet")
@@ -289,7 +286,7 @@ def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeyp
 
 @pytest.mark.parametrize(
     ("identity_key", "identity"),
-    [("source_tool", "fastumi"), ("source_robot", "piper")],
+    [("source_tool", "handumi"), ("source_robot", "piper")],
 )
 def test_convert_resolves_bound_tool_and_robot_calibrations(identity_key, identity):
     """工具或机器人身份均能保留记录的 TCP 外参及追踪设备。"""

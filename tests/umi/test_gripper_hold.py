@@ -386,8 +386,7 @@ def test_cli_gripper_hold_reaches_provider(
             return SimpleNamespace(openness=0.5)
 
     snapshot = {
-        "serial": "synthetic",
-        "camera_device": "synthetic",
+        "camera_device": 0,
         "resolution": [64, 48],
         "fps": 30,
         "fourcc": "MJPG",
@@ -402,7 +401,7 @@ def test_cli_gripper_hold_reaches_provider(
     real_native = umi_capture.NativeUmi
     seen = {}
 
-    def build(snapshot_value, *, session=None, gripper_hold_ns=500_000_000):
+    def build(snapshot_value, *, session=None, gripper_hold_ns=500_000_000, **extra_kwargs):
         """使用真实 NativeUmi 构造链路，仅替换硬件和视觉算法。"""
         devices = real_native(
             snapshot_value,
@@ -410,6 +409,7 @@ def test_cli_gripper_hold_reaches_provider(
             camera=FakeCamera(),
             session=session,
             gripper_hold_ns=gripper_hold_ns,
+            **extra_kwargs,
         )
         seen["provider"] = devices.gripper
         return devices
@@ -463,7 +463,7 @@ def test_record_loop_saves_held_frames_and_discards_expired(
     calibration.write_text("{}")
     output = tmp_path / "dataset"
     snapshot = {
-        "serial": "synthetic", "camera_device": "synthetic",
+        "camera_device": 0,
         "resolution": [2, 2], "fps": 30, "fourcc": "MJPG",
         "tracker_tcp": np.eye(4).tolist(), "time": None,
     }

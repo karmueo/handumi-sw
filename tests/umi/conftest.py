@@ -19,8 +19,8 @@ def table_setup():
     tcp[:3, :3] = Rotation.from_euler("y", 30, degrees=True).as_matrix()
     tcp[:3, 3] = [0.08, -0.03, 0.15]
     profile = {
-        "schema": "umi_calibration_v1", "serial": "synthetic",
-        "camera_device": "synthetic", "resolution": [64, 48],
+        "schema": "umi_calibration_v1",
+        "camera_device": 0, "resolution": [64, 48],
         "fps": 30, "fourcc": "MJPG", "intrinsics": [50, 50, 32, 24],
         "distortion": [0] * 4, "tracker_camera": mount.tolist(),
         "tracker_tcp": tcp.tolist(),
@@ -29,7 +29,6 @@ def table_setup():
             "marker_size_mm": 16, "dictionary_name": "DICT_4X4_50",
             "left_finger_tag_id": 0, "right_finger_tag_id": 1,
         },
-        "tracker_clock": "host_query_midpoint", "camera_clock": "opencv_host_capture",
         "time": None,
     }
     profile["geometry_digest"] = digest({k: v for k, v in profile.items() if k != "time"})
