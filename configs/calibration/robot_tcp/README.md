@@ -4,7 +4,7 @@
 
 将 `example.yaml` 复制为 `local/<robot>.yaml` 并填入实际外参；也可使用 `--robot-tcp-calibration PATH` 指定快照。`local/` 中的机器专用文件不进入 Git 和发布包。请记录标定来源及摘要，实测后更新 `verified`。
 
-RM75B 的本地快照可以由 FastUMI 的相机到法兰外参 `T_cam_hand` 和相机到 TCP 外参 `T_d_cam_tcp` 组合：`inverse(T_cam_hand) @ T_d_cam_tcp`。当前来源的部分工具尺寸尚待实测，标注 `verified: false`。
+RM75B 的本地快照可以由相机到法兰外参 `T_cam_hand` 和相机到 TCP 外参 `T_cam_tcp` 组合：`inverse(T_cam_hand) @ T_cam_tcp`。当前部分工具尺寸尚待实测，标注 `verified: false`。
 
 桌面到 base 的参考变换依次使用 `--deployment-calibration` 指定的文件、本地已登记标定；两者都没有时以坐标系重合作为初始参考。`--deployment-profile sim` 显式选择仿真摆放。显式文件不存在或格式无效时会报错。
 

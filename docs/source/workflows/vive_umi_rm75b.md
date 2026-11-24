@@ -1,6 +1,6 @@
 # Vive UMI 采集与 RM75B 仿真
 
-本文适用于一台 Vive Tracker、一台鱼眼 USB 相机及双 ArUco 夹爪。设备映射为逻辑右侧，录制 30 FPS；运行时使用 SteamVR 和 Python OpenVR，不需要 ROS。RM75B 回放使用七轴模型的 Link7 法兰，并按录制开度显示双指夹爪的开合；当前不模拟夹爪接触动力学。
+本文适用于一台 Vive Tracker、一台鱼眼 USB 相机及双 ArUco 夹爪。设备映射为逻辑右侧，录制 30 FPS；运行时通过原生 `libsurvive`（`libusb` 后端）直接读取 Watchman USB 接收器，不需要 SteamVR、OpenVR 或 ROS。RM75B 回放使用七轴模型的 Link7 法兰，并按录制开度显示双指夹爪的开合；当前不模拟夹爪接触动力学。
 
 ## 1. 安装
 
@@ -13,22 +13,33 @@ source .venv/bin/activate
 
 安装器保留已有 `configs/rig.yaml`。若该文件仍选择旧设备，后续命令显式添加 `--device vive`。新配置默认选择 Vive 和 RM75B。旧设备可以通过 `--device meta` 或 `--device pico` 安装；模板见 `configs/rig.legacy.example.yaml`。
 
-启动 SteamVR，确认 Tracker 已连接且定位有效。为相机使用 `/dev/v4l/by-path/...-video-index0` 稳定路径，避免摄像头编号变化后绑定错误。
+确保未运行 SteamVR，插入 Watchman USB 接收器并配置好 udev/USB 权限，确认 Tracker 已开机并与接收器配对（单机仅接入一个 Tracker，自动绑定）。确认鱼眼相机的视频设备 ID（例如 `0` 对应 `/dev/video0`）。若使用三点法桌面标定（`vive-table`）或 `handumi mcap`，详见仓库根目录 `README.md`。
 
-## 2. 导入现有几何标定
+## 2. 准备几何与硬件标定配置（`calibration.yaml`）
 
-确认相机、Tracker、标签及夹爪尖端安装均未改变。以下文件路径和序列号对应参考项目；相机的 `by-path` 路径取决于 USB 端口，导入前请用 `ls -l /dev/v4l/by-path/` 确认当前的 `video-index0` 路径，并在需要时替换示例中的 `--camera-device`。更换相机或改变安装关系后，应先重新标定几何参数。
+HandUMI 直接使用单个独立的 `calibration.yaml` 配置文件绑定当前 Tracker、USB 相机与双 ArUco 夹爪参数，无需依赖外部项目。默认路径为 `configs/calibration/umi/local/calibration.yaml`（该目录不提交、不打包）。
+
+1. 复制模板创建本地配置文件：
 
 ```bash
-handumi calibrate umi import \
-  --camera /home/scl/work/UMI/FastUMI_Data/config/calibration/T_cam_tracker.yaml \
-  --tcp /home/scl/work/UMI/FastUMI_Data/config/calibration/T_u_cam_tcp.yaml \
-  --gripper /home/scl/work/UMI/FastUMI_Data/ros2_ws/src/gripper_openness/config/gripper_calibration.yaml \
-  --serial LHR-B77A06A7 \
-  --camera-device /dev/v4l/by-path/pci-0000:c2:00.4-usb-0:1.4.4:1.0-video-index0
+mkdir -p configs/calibration/umi/local
+cp configs/calibration/umi/example.yaml configs/calibration/umi/local/calibration.yaml
 ```
 
-若外参旁存在同名 `.binding.yaml`，导入会校验 Tracker 序列号及文件摘要。输出默认位于 `configs/calibration/umi/local/calibration.yaml`，该目录不提交、不打包。相机 USB 端口变化时，使用新路径重新导入；导入会替换现有快照并清除时间标定，需要重新执行下一节的时间标定。原 ROS/V4L2 时间偏移不会被采用。
+2. 按实际硬件与标定结果填写 `configs/calibration/umi/local/calibration.yaml`（完整字段说明、单位与外参换算公式见 `configs/calibration/umi/README.md`）：
+   - `camera_device`：USB 相机视频设备 ID（非负整数，例如 `0` 对应 `/dev/video0`）。单台设备仅接入单个 Vive Tracker，系统自动绑定，无需填写序列号。
+   - `resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`：分辨率、帧率、格式及鱼眼内参 `[fx, fy, cx, cy]` 和 `equidistant` 畸变 `[k1, k2, k3, k4]`。
+   - `tracker_camera`、`tracker_tcp`：米制 4×4 齐次变换矩阵（列向量约定，$T_{\text{tracker}}^{\text{cam}}$ 与 $T_{\text{tracker}}^{\text{tcp}}$）。
+   - `gripper`：双 ArUco 字典、左右指 ID、标记边长及闭合/张开三维距离（mm），可选 `crop_reference` 检测框。
+   - `time`：首次配置保持为 `null`，由下一节时间标定自动写入。
+
+3. 校验配置完整性与参数合法性：
+
+```bash
+handumi calibrate umi verify --geometry-only
+```
+
+更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，更新 `calibration.yaml` 对应字段并重新执行下一节时间标定；程序会实时计算 `geometry_digest`，配置变动后旧时间标定会自动失效。
 
 可先运行 `handumi visualize --device vive` 检查图像、双标签开度和定位。窗口使用 Rerun；键盘命令在启动程序的终端中输入。真实净宽尚未测量，界面显示 0～1 开度。
 
@@ -150,7 +161,7 @@ Tracker→Camera 外参及原生时间偏移，无须夹爪上的双标签同时
 `--session-calibration`，路径优先级为命令行、`configs/rig.yaml` 的
 `umi.calibration` / `umi.session_calibration`、上述默认本地路径。
 
-验证通过后可移走板，保持桌面和定位设置不变。SteamVR 重定位、重启、定位
+验证通过后可移走板，保持桌面和定位设置不变。基站位置变动、`libsurvive` 重新求解或定位
 基准变化后，应把板放回原有位置并运行 `verify-table`；失败时重新求解并验证，
 随后使用新的数据集目录。板移走后，单个移动 Tracker 无法可靠判断全局原点
 是否漂移。通过软件质量门仍需人工确认板的尺寸、方向和真实桌面高度。
@@ -209,20 +220,20 @@ LeRobot 编码和独立进程，比较旧流程、软件流式编码及自动流
 录制时优先在尚未写入的相机帧中选择最接近目标时刻的帧。Tracker 和夹爪仍按所选
 图像的实际采集时间同步，原有帧龄与同步误差限制不变；没有新帧时会按重复帧丢段。
 
-正式录制在打开设备和处理输出目录前检查桌面文件及独立验证结果。
-没有桌面标定时，`doctor` 和 `visualize` 仍可用于设备检查，并明确显示 OpenVR
+正式录制在打开设备和处理输出目录前检查桌面文件及独立验证结果（支持 AprilGrid `session.yaml` 或三点法 `desk.frame`）。
+没有桌面标定时，`doctor` 和 `visualize` 仍可用于设备检查，并明确显示 `libsurvive` 世界
 原始参考系；显式指定了错误的桌面路径时会报错。
 
 Rerun 显示桌面参考坐标轴、Tracker、Camera 与 TCP 的完整坐标轴，红色表示 X、
 深绿色表示 Y、深蓝色表示 Z。原点旁的白色 `Table`（未标定时为
-`OpenVR`）、黄色 `Tracker`、浅蓝色 `Camera` 和青色 `TCP` 标记用于区分坐标系；标记颜色与
+`libsurvive`）、黄色 `Tracker`、浅蓝色 `Camera` 和青色 `TCP` 标记用于区分坐标系；标记颜色与
 三轴方向颜色各自独立。
 Camera 轴长为 6 cm。TCP 默认轴长 8 cm，可用 `--tcp-axis-length-m 0.12` 调整；只允许正的有限数值。
 
 需要检查 Tracker 与相机的空间关系时，可使用
 `handumi visualize --device vive --spatial-view`。三维面板会在已标定的相机
 位置显示视锥和对应的实时视频，视锥从 Camera 坐标原点发出；已有桌面标定时采用桌面坐标系，否则采用
-OpenVR 原始坐标系。`handumi record` 和 `handumi doctor` 也可显式添加
+`libsurvive` 世界坐标系。`handumi record` 和 `handumi doctor` 也可显式添加
 `--spatial-view`，各命令默认关闭该功能；它不能与 `--no-preview` 同时使用。
 
 空间视图中的鱼眼画面经过显示用途的去畸变，视锥前的图像平面距离固定为
@@ -246,8 +257,8 @@ OpenVR 原始坐标系。`handumi record` 和 `handumi doctor` 也可显式添�
 ### 5.1 记录内容与位姿预览
 
 每张图像对应一组 30 Hz 同步数据。原始 Tracker 位姿位于
-`observation.tracking.right_device_controller_pose`：它处于 OpenVR 原始
-坐标系，已在相机采集时刻加时间偏移后插值，尚未应用桌面或 TCP 变换。
+`observation.tracking.right_device_controller_pose`：在使用 `session.yaml` 时它处于 `libsurvive`
+世界坐标系（使用 `desk.frame` 时直接位于桌面坐标系），已在相机采集时刻加时间偏移后插值，尚未应用 TCP 变换。
 后台约 100 Hz 未插值查询流不会写入数据集。
 
 `observation.state[7:14]` 保存桌面坐标系中的 Tracker 位姿；
@@ -262,7 +273,7 @@ Rerun 的四个面板分别显示相机、三维位姿、夹爪开度和采集�
 可选包，使 Python SDK 和其启动的 Viewer 使用相同版本。
 三维视图中桌面、Tracker、Camera 和 TCP 均显示彩色坐标轴，原点使用始终面向屏幕的原生名称标签。
 参考角点用于稳定初始取景，
-不表示真实桌面边界。诊断或预览未加载桌面标定时，位姿显示在 OpenVR 原始
+不表示真实桌面边界。诊断或预览未加载桌面标定时，位姿显示在 `libsurvive` 世界
 参考系中。定位失效时 Tracker、Camera 和 TCP 隐藏，恢复后重显；夹爪漏检不隐藏有效位姿。
 
 旧 Vive 数据集若缺少 TCP 位姿列，仍可读取和离线转换，但不能使用新版
@@ -277,7 +288,7 @@ Rerun 的四个面板分别显示相机、三维位姿、夹爪开度和采集�
 录制中遮挡标签超过配置的保持期限时丢弃该段；Tracker 定位失效时立即丢弃该段，
 Tracker、Camera 和 TCP 三轴隐藏，恢复后需重新按空格。最后保存有效片段，并按第 6.1 节检查录制质量。
 
-自动测试不代替实机验收。需要设备操作者完成上述动作，并确认实物标定板尺寸、SteamVR 定位和相机视野。
+自动测试不代替实机验收。需要设备操作者完成上述动作，并确认实物标定板尺寸、Lighthouse/`libsurvive` 定位和相机视野。
 
 ## 6. 数据检查
 
@@ -289,7 +300,7 @@ Tracker、Camera 和 TCP 三轴隐藏，恢复后需重新按空格。最后保�
 handumi validate outputs/umi-demo
 ```
 
-检查 `outputs/umi-demo/meta/handumi_quality.json`，处理报告的录制质量问题后重检。第 7.1 节转换会跳过 `rejected` 段，并在输出 `meta/fastumi.json` 中记录原因和源回合编号。录制质量报告与关节检查报告各自独立。
+检查 `outputs/umi-demo/meta/handumi_quality.json`，处理报告的录制质量问题后重检。第 7.1 节转换会跳过 `rejected` 段，并在输出 `meta/handumi_tcp.json` 中记录原因和源回合编号。录制质量报告与关节检查报告各自独立。
 
 ### 6.2 关节检查
 
@@ -342,7 +353,7 @@ handumi dataset export-tcp outputs/umi-demo \
   --output outputs/umi-demo-tcp-dp \
   --repo-id local/umi-demo-tcp-dp --robot rm75b
 cat outputs/umi-demo-tcp-dp/meta/info.json
-cat outputs/umi-demo-tcp-dp/meta/fastumi.json
+cat outputs/umi-demo-tcp-dp/meta/handumi_tcp.json
 ```
 
 图像缩放可以通过以下参数调整：
@@ -361,7 +372,7 @@ handumi dataset export-tcp outputs/umi-demo \
   --resize-mode center-crop --image-size 240 134
 ```
 
-`fastumi.json` 中的 `image_size` 按 `[高度, 宽度]` 记录，
+`handumi_tcp.json` 中的 `image_size` 按 `[高度, 宽度]` 记录，
 `image_preprocessing` 记录实际缩放方式。
 
 导出还会记录以下采集与部署参数：
@@ -419,7 +430,7 @@ GPU 单进程及四进程。每种方案默认预热一次、测量三次；
 报告中的内存为进程树定时采样的常驻内存峰值；缺少 `psutil` 时不显示内存。
 可使用 `--modes cpu4 gpu4` 仅测量指定方案；测量旧版时必须指定 `--baseline-ref`。
 
-输出路径必须不存在。核对回合和帧数量、坐标与单位，`fastumi.json` 中的 `episodes` 提供新旧回合编号对应，`rejected` 给出跳过的回合与原因。检查通过的回合全部导出，不使用关节筛选结果。
+输出路径必须不存在。核对回合和帧数量、坐标与单位，`handumi_tcp.json` 中的 `episodes` 提供新旧回合编号对应，`rejected` 给出跳过的回合与原因。检查通过的回合全部导出，不使用关节筛选结果。
 
 ### 7.2 关节转换
 
@@ -552,12 +563,12 @@ handumi replay-joints outputs/umi-joints-passed --robot rm75b \
 准备 LeRobot 训练环境，使用实际仓库路径和独立输出目录：
 
 ```bash
-cd /home/scl/work/UMI/lerobot
+cd <path-to-lerobot>
 export UV_PROJECT_ENVIRONMENT="$PWD/.venv-tcp-dp"
 uv sync --python 3.12 --locked --extra training --extra diffusion
 uv run --no-sync lerobot-train \
   --dataset.repo_id=local/umi-demo-tcp-dp \
-  --dataset.root=/home/scl/work/UMI/handumi-sw/outputs/umi-demo-tcp-dp \
+  --dataset.root=<path-to-handumi-sw>/outputs/umi-demo-tcp-dp \
   --dataset.eval_split=0.1 \
   --dataset.video_backend=torchcodec \
   --dataset.image_transforms.enable=false \
@@ -592,7 +603,7 @@ uv run --no-sync lerobot-train \
 训练示例的 `policy.resize_shape='[224,224]'` 会将图像缩放至 224×224；
 使用自定义导出分辨率时，应同时检查训练阶段的预处理配置。
 
-`use_relative_pose=false` 保留导出时的回合起点坐标与轴角表示。部署需要记录每回合起始 TCP，并把模型输出从起始坐标系转换到机器人参考系。完整训练、恢复和部署约定见 `/home/scl/work/UMI/lerobot/docs/umi/umi_dp_相对回合起始位_训练.md`。
+`use_relative_pose=false` 保留导出时的回合起点坐标与轴角表示。部署需要记录每回合起始 TCP，并把模型输出从起始坐标系转换到机器人参考系。完整训练、恢复和部署约定见外部 `lerobot` 仓库中的 `docs/umi/umi_dp_相对回合起始位_训练.md`。
 
 ### 9.2 关节训练
 
