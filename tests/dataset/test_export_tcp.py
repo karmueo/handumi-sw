@@ -759,7 +759,7 @@ def test_export_shared_video_and_skipped_episode(
             )
             np.testing.assert_allclose(image[:, 2, 40], expected_top, atol=0.08)
             np.testing.assert_allclose(image[:, -3, 40], expected_bottom, atol=0.08)
-    contract = json.loads((output / "meta" / "fastumi.json").read_text())
+    contract = json.loads((output / "meta" / "handumi_tcp.json").read_text())
     output_info = json.loads((output / "meta" / "info.json").read_text())
     assert output_info["features"]["observation.images.front"]["shape"] == [
         image_size[1],

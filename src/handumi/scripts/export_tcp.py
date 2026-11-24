@@ -654,7 +654,7 @@ def export(
             "episodes": mapping,
             "rejected": rejected,
         }
-        (build / "meta" / "fastumi.json").write_text(
+        (build / "meta" / "handumi_tcp.json").write_text(
             json.dumps(contract, indent=2, ensure_ascii=False) + "\n"
         )
         validate_started = time.perf_counter()

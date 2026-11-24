@@ -200,7 +200,7 @@ def test_parallel_export_preserves_data_and_reindexed_stats(source_dataset, tmp_
         assert tables[0][key].to_pylist() == tables[1][key].to_pylist()
     assert tables[1]["episode_index"].to_pylist() == [0, 1, 1, 1, 2, 2, 2]
     for root in outputs:
-        contract = json.loads((root / "meta/fastumi.json").read_text())
+        contract = json.loads((root / "meta/handumi_tcp.json").read_text())
         assert [row["source_episode_index"] for row in contract["episodes"]] == [
             0,
             2,
