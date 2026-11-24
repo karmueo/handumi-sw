@@ -25,6 +25,10 @@ COMMANDS = {
         "handumi.scripts.setup.setup_ports", "Identify cameras and serial ports"
     ),
     ("record",): Command("handumi.scripts.record", "Record demonstrations"),
+    ("mcap",): Command(
+        "handumi.scripts.record_mcap",
+        "Record camera and Vive Tracker data into a ROS2 MCAP bag",
+    ),
     ("visualize",): Command(
         "handumi.scripts.visualize", "View cameras and gripper openings in Rerun"
     ),

@@ -77,8 +77,13 @@ class OpenCVCameraDevice(CameraDevice):
         backend = (
             Cv2Backends.V4L2
             if platform.startswith("linux")
-            and isinstance(self.index_or_path, str)
-            and self.index_or_path.startswith(("/dev/video", "/dev/v4l/"))
+            and (
+                isinstance(self.index_or_path, int)
+                or (
+                    isinstance(self.index_or_path, str)
+                    and self.index_or_path.startswith(("/dev/video", "/dev/v4l/"))
+                )
+            )
             else Cv2Backends.ANY
         )
         cfg = OpenCVCameraConfig(
@@ -182,6 +187,16 @@ class OpenCVCameraDevice(CameraDevice):
         return min(
             samples, key=lambda sample: abs(sample.capture_time_ns - target_time_ns)
         )
+
+    def samples_since(self, after_sequence: int = 0) -> list[CameraSample]:
+        """按采集顺序返回序号大于 ``after_sequence`` 的缓冲图像帧，不阻塞等待。"""
+        with self._samples_lock:
+            samples = tuple(self._samples)
+            state = self._state
+            stopped = self._monitor_stop.is_set()
+        if stopped or (state == "closed" and self._camera is None):
+            raise RuntimeError("OpenCV camera is not connected.")
+        return [sample for sample in samples if sample.sequence > after_sequence]
 
     def disconnect(self) -> None:
         """停止重连并等待后台释放；驱动阻塞时明确报告清理未完成。"""

@@ -32,6 +32,8 @@ dependencies = [
     "sounddevice>=0.4.6",
     # Terminal dashboard for recording status, controls, and timing.
     "rich>=13.9",
+    # Pure-Python MCAP writer for ROS2 calibration bag capture.
+    "mcap>=1.2.0",
 ]
 
 [project.urls]
@@ -40,7 +42,8 @@ Repository = "https://github.com/murobotics-ai/handumi-sw"
 Issues = "https://github.com/murobotics-ai/handumi-sw/issues"
 
 [project.optional-dependencies]
-vive = ["openvr>=2.5,<3"]
+# Vive 追踪已切换为原生 libsurvive（由 install.sh 编译），保留空 extra 兼容旧命令。
+vive = []
 piper = [
     "piper_sdk @ git+https://github.com/agilexrobotics/piper_sdk.git",
 ]
@@ -121,6 +124,10 @@ include = [
 
 [tool.uv]
 no-build-isolation-package = ["xrobotoolkit-sdk"]
+# embreex 在 PyPI 上不提供 linux/aarch64 轮子或源码包；trimesh[easy] 仅将其作为可选射线加速。
+override-dependencies = [
+    "embreex; sys_platform != 'linux' or platform_machine != 'aarch64'",
+]
 
 [tool.basedpyright]
 # "standard" catches real bugs (broken imports, missing attributes, type
@@ -156,3 +163,5 @@ select = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 屏蔽系统 ROS2 Humble 环境注入的 Python 3.10 pytest11 插件，避免与 .venv 冲突。
+addopts = "-p no:launch_testing -p no:launch_ros -p no:ament_copyright -p no:ament_flake8 -p no:ament_lint -p no:ament_pep257 -p no:ament_xmllint"
