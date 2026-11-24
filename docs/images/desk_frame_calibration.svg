@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="396" viewBox="0 0 940 396"
+     xml:lang="zh-CN" role="img" aria-labelledby="title desc">
+  <title id="title">桌面坐标系三点标定</title>
+  <desc id="desc">俯视时，从桌面左前侧的 O 向右取 X、向桌内取 Y，正 Z 朝上。侧视时，Tracker 位姿原点到桌面标记 O 的垂直距离为 h。</desc>
+
+  <rect width="940" height="396" rx="18" fill="#fff"/>
+  <g fill="#f8fafc" stroke="#d6e0eb" stroke-width="1.5">
+    <rect x="12" y="12" width="505" height="372" rx="14"/>
+    <rect x="531" y="12" width="397" height="372" rx="14"/>
+  </g>
+
+  <!-- 俯视图 -->
+  <rect x="66" y="84" width="399" height="220" rx="8" fill="#edf4fa" stroke="#8da2b7" stroke-width="2"/>
+  <path d="M74 304H457" stroke="#6d8197" stroke-width="3" stroke-linecap="round"/>
+  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M137 254H431 M419 245L431 254L419 263" stroke="#1558a6"/>
+    <path d="M137 254V106 M128 118L137 106L146 118" stroke="#08735d"/>
+  </g>
+  <g stroke="#fff" stroke-width="2.5">
+    <circle cx="137" cy="254" r="7.5" fill="#182b40"/>
+    <circle cx="351" cy="254" r="7.5" fill="#1558a6"/>
+    <circle cx="137" cy="144" r="7.5" fill="#08735d"/>
+  </g>
+  <circle cx="310" cy="148" r="8.5" fill="none" stroke="#6944a0" stroke-width="2"/>
+  <circle cx="310" cy="148" r="3.2" fill="#6944a0"/>
+
+  <!-- 侧视图 -->
+  <rect x="560" y="284" width="337" height="13" fill="#edf4fa"/>
+  <path d="M596 284V262Q596 249 609 239L633 219Q644 209 654 209Q664 209 675 219L699 239Q712 249 712 262V284Z"
+        fill="#e7edf4" stroke="#8da2b7" stroke-width="2"/>
+  <path d="M560 284H897" stroke="#6d8197" stroke-width="3" stroke-linecap="round"/>
+  <path d="M654 284V106 M645 118L654 106L663 118" fill="none" stroke="#6944a0" stroke-width="3"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M665 229H878" stroke="#76889c" stroke-width="1.5" stroke-dasharray="5 5"/>
+  <path d="M869 229V284 M862 238L869 229L876 238 M862 275L869 284L876 275"
+        fill="none" stroke="#526378" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M661 222L690 175H701" fill="none" stroke="#526378" stroke-width="1.8" stroke-linecap="round"/>
+  <g stroke="#fff" stroke-width="2.5">
+    <circle cx="654" cy="229" r="7.5" fill="#6944a0"/>
+    <circle cx="654" cy="284" r="7.5" fill="#182b40"/>
+  </g>
+
+  <g fill="#182b40" font-family="Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="19">
+    <g font-size="24" font-weight="700">
+      <text x="38" y="54">俯视图</text>
+      <text x="557" y="54">侧视图</text>
+    </g>
+    <text x="266" y="344" text-anchor="middle">桌前（操作者）</text>
+    <g font-weight="700">
+      <text x="114" y="282">O</text>
+      <text x="351" y="282" text-anchor="middle" fill="#1558a6">X</text>
+      <text x="114" y="151" text-anchor="middle" fill="#08735d">Y</text>
+      <text x="413" y="236" text-anchor="middle" fill="#1558a6">+X</text>
+      <text x="156" y="118" fill="#08735d">+Y</text>
+      <text x="328" y="155" fill="#6944a0">+Z 朝向读者</text>
+      <text x="674" y="117" fill="#6944a0">+Z</text>
+      <text x="654" y="328" text-anchor="middle">O</text>
+    </g>
+    <text x="705" y="180">Tracker 位姿原点</text>
+    <text x="884" y="264" font-style="italic">h</text>
+    <text x="744" y="328">桌面 z = 0</text>
+  </g>
+</svg>

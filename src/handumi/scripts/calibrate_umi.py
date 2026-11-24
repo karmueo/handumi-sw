@@ -1,4 +1,4 @@
-"""提供 UMI 几何导入、时间与桌面标定，并保存桌面采集诊断。"""
+"""提供 UMI 独立标定校验、时间与桌面标定，并保存桌面采集诊断。"""
 
 from __future__ import annotations
 
@@ -11,10 +11,19 @@ import cv2
 import numpy as np
 import yaml
 
-from handumi.calibration.umi import digest, import_calibration, verify
+from handumi.calibration.control_tcp import ControllerTcpCalibration
+from handumi.calibration.umi import digest, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
 from handumi.calibration.umi_time import detect_board_details, solve_time
-from handumi.scripts._umi_session import calibration_paths, load_session, save_session
+from handumi.calibration.vive_frame import frame_from_points, load_desk_frame, save_desk_frame
+from handumi.scripts._umi_session import (
+    calibration_paths,
+    load_session,
+    save_session,
+    survive_frame_path,
+    umi_runtime_options,
+    vive_table_height_m,
+)
 from handumi.scripts._umi_table_diagnostics import TableDiagnostics
 from handumi.scripts._umi_table_sampling import (
     CURRENT_VIEW_COMPLETE,
@@ -28,6 +37,8 @@ from handumi.scripts._umi_table_sampling import (
     stationary,
 )
 from handumi.scripts.umi_capture import NativeUmi
+from handumi.tracking.battery import format_battery_short
+from handumi.tracking.vive import ViveTrackingProvider
 
 
 def board_preview(rgb, markers, accepted, frame_count, remaining, *, reasons=None):
@@ -118,7 +129,7 @@ def table_preview(rgb, markers, view_capture):
     return canvas
 
 
-def collect(snapshot, duration, *, preview=True):
+def collect(snapshot, duration, *, preview=True, survive_configfile=None):
     """采集标定观测和 Tracker 时间线，可实时预览，但不将图像写入采集文件。"""
     fx, fy, cx, cy = snapshot["intrinsics"]
     matrix = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], float)
@@ -132,7 +143,12 @@ def collect(snapshot, duration, *, preview=True):
         rr.init("handumi_umi_time_calibration", spawn=True)
         viewer = rr
     try:
-        with NativeUmi(snapshot) as devices:
+        native_kwargs = (
+            {"survive_configfile": survive_configfile}
+            if survive_configfile is not None
+            else {}
+        )
+        with NativeUmi(snapshot, **native_kwargs) as devices:
             end = time.monotonic() + duration
             print("固定 AprilGrid，保持可见并进行变速、多轴平移和旋转。")
             while time.monotonic() < end:
@@ -191,6 +207,7 @@ def collect_table(
     warmup_s=5.0,
     require_stationary=False,
     target_views=None,
+    survive_configfile=None,
 ):
     """采集同步 Tracker/AprilGrid 对；目标视角收满后自动结束。
 
@@ -271,7 +288,12 @@ def collect_table(
             ))
         viewer = rr
     try:
-        with NativeUmi(snapshot) as devices:
+        native_kwargs = (
+            {"survive_configfile": survive_configfile}
+            if survive_configfile is not None
+            else {}
+        )
+        with NativeUmi(snapshot, **native_kwargs) as devices:
             ready = time.monotonic() + warmup_s
             end = None if target_views is not None else ready + duration
             if target_views is not None:
@@ -408,14 +430,15 @@ def table_command(args, snapshot):
         session["verification"] = {"accepted": False, "reason": "独立验证尚未完成"}
         save_session(args.session_calibration, session)
     print(f"实际标定文件：{getattr(args, 'calibration', None)}；桌面文件：{args.session_calibration.resolve()}")
-    print(f"相机：{snapshot['camera_device']}；Tracker：{snapshot['serial']}；分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}")
+    print(
+        f"相机：ID={snapshot['camera_device']}（/dev/video{snapshot['camera_device']}）；"
+        f"Tracker：自动绑定单台 Vive Tracker；分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
+    )
     print(f"实际时间偏移：{snapshot['time']['offset_s'] * 1000:.6f} ms；采用方式：{snapshot['time'].get('acceptance', 'automatic')}")
     diagnostics = TableDiagnostics(args, snapshot, session)
     error = None  # 保留原始异常，避免诊断写入失败覆盖真正的标定错误。
     try:
-        data = collect_table(
-            snapshot,
-            None if args.command == "table" else getattr(args, "duration", None),
+        collect_kwargs = dict(
             preview=not args.no_preview,
             diagnostics=diagnostics,
             require_stationary=(
@@ -425,6 +448,13 @@ def table_command(args, snapshot):
             target_views=(
                 TABLE_TARGET_VIEWS if args.command == "table" else None
             ),
+        )
+        if getattr(args, "survive_configfile", None) is not None:
+            collect_kwargs["survive_configfile"] = args.survive_configfile
+        data = collect_table(
+            snapshot,
+            None if args.command == "table" else getattr(args, "duration", None),
+            **collect_kwargs,
         )
         diagnostics.data = data
         if args.command == "table":
@@ -454,7 +484,156 @@ def table_command(args, snapshot):
     if args.command == "table":
         print("请保持标定板固定，再运行 handumi calibrate umi verify-table 独立验证。")
     else:
-        print("桌面独立验证通过；移走板后可录制。OpenVR 原点变化时需重新放板复验。")
+        print("桌面独立验证通过；移走板后可录制。Lighthouse 基站标定变化时需重新放板复验。")
+
+
+def _create_vive_frame_tracker(
+    *,
+    survive_configfile: Path | None = None,
+    frame_file: Path | None = None,
+) -> ViveTrackingProvider:
+    """创建仅用于桌面三点标定或坐标核对的原生 Vive Tracker 实例。"""
+    identity = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+    calibration = ControllerTcpCalibration(identity, identity)
+    return ViveTrackingProvider(
+        None,
+        calibration,
+        configfile=survive_configfile,
+        frame_file=frame_file,
+        lock_scene=True,
+    )
+
+
+def _sample_stable_tracker_point(
+    tracker,
+    *,
+    duration_s: float = 1.0,
+    min_samples: int = 10,
+    timeout_s: float = 15.0,
+) -> tuple[np.ndarray, int]:
+    """在按下回车后采集约 1 秒的新增有效 Tracker 位姿并返回三维位置均值与帧数。"""
+    existing = tracker.samples_since(0)
+    last_sequence = existing[-1].sequence if existing else 0
+    deadline = time.monotonic() + timeout_s
+    sample_until: float | None = None
+    positions: list[np.ndarray] = []
+
+    while time.monotonic() < deadline:
+        if getattr(tracker, "error", None) is not None:
+            raise RuntimeError("Vive Tracker 采集失败") from tracker.error
+        fresh = tracker.samples_since(last_sequence)
+        if fresh:
+            for item in fresh:
+                last_sequence = max(last_sequence, int(item.sequence))
+                pos = np.asarray(item.right_device_controller_pose[:3], dtype=np.float64)
+                if pos.shape == (3,) and np.isfinite(pos).all():
+                    positions.append(pos)
+            now = time.monotonic()
+            if positions and sample_until is None:
+                sample_until = now + duration_s
+            if sample_until is not None and len(positions) >= min_samples and now >= sample_until:
+                return np.mean(positions, axis=0), len(positions)
+        time.sleep(0.005)
+
+    raise RuntimeError("未采集到稳定的 Vive Tracker 位姿流，请检查 Lighthouse 基站供电与视野遮挡")
+
+
+def vive_table_command(args, *, input_fn=None) -> Path:
+    """交互式采集 O / +X / +Y 三点并保存与 libsurvive 兼容的 desk.frame 文件。"""
+    read_input = input if input_fn is None else input_fn
+    height_m, height_source = vive_table_height_m(args)
+    target_path = Path(args.output).expanduser() if args.output is not None else survive_frame_path(args)
+    print(f"Vive 三点法桌面标定输出路径：{target_path}")
+    print(f"采样离桌高度 h = {height_m:.4f} m（{height_m * 1000:.1f} mm，来源：{height_source}）")
+    print("标定期间将锁定 libsurvive 场景，无需相机或 AprilGrid 标定板。")
+
+    marks = (
+        ("原点标记 (O)", "O"),
+        ("+X 方向标记 (X，从 O 平行桌前边向右)", "X"),
+        ("+Y 一侧标记 (Y，从 O 朝桌内侧)", "Y"),
+    )
+    tracker = _create_vive_frame_tracker(
+        survive_configfile=getattr(args, "survive_configfile", None),
+        frame_file=None,
+    )
+    points: list[np.ndarray] = []
+    tracker.start()
+    try:
+        for prompt_label, short_label in marks:
+            try:
+                read_input(f"请将 UMI 放平到桌面，使 Vive Tracker 对准{prompt_label}，稳住后按回车采集...")
+            except EOFError as exc:
+                raise RuntimeError("标准输入已结束，未能完成全部三个参考点采集") from exc
+            point, count = _sample_stable_tracker_point(tracker)
+            points.append(point)
+            print(
+                f"已采集 {short_label}：({point[0]:.4f}, {point[1]:.4f}, {point[2]:.4f}) m（{count} 帧均值）",
+                flush=True,
+            )
+    finally:
+        tracker.stop()
+
+    pos_xyz, quat_wxyz = frame_from_points(points[0], points[1], points[2], height_m=height_m)
+    saved_path = save_desk_frame(target_path, pos_xyz, quat_wxyz)
+    print(f"Vive 桌面坐标系已保存：{saved_path}")
+    print(
+        f"下一步请运行 handumi calibrate umi verify-vive-table 核对三点坐标"
+        f"（放平放回 O/X/Y 时 z_m 应接近 {height_m:.4f} m）。"
+    )
+    session_path = getattr(args, "session_calibration", None)
+    if session_path is not None and Path(session_path).exists():
+        print(
+            f"注意：检测到已有 AprilGrid 桌面会话 {session_path}。"
+            f"为避免冲突，请删除该旧会话文件，或在运行时显式传入 --survive-frame {saved_path}。"
+        )
+    return saved_path
+
+
+def verify_vive_table_command(args, *, max_iterations: int | None = None) -> None:
+    """加载 desk.frame 并实时打印桌面坐标系下的 Tracker 位姿，便于放回三点人工核对。"""
+    frame_path = survive_frame_path(args)
+    desk = load_desk_frame(frame_path)
+    height_m, height_source = vive_table_height_m(args)
+    print(f"已加载桌面坐标系：{desk.path}")
+    print(f"参考放平高度 h = {height_m:.4f} m（{height_m * 1000:.1f} mm，来源：{height_source}）")
+    print(
+        f"请将 UMI 放平并依次放回 O / X / Y 核对坐标（例如 40 cm 正交标记应接近 "
+        f"(0, 0, {height_m:.3f})、(0.40, 0, {height_m:.3f})、(0, 0.40, {height_m:.3f})）；"
+        "垂直抬起时 z_m 应增大。按 Ctrl+C 退出。"
+    )
+    print("time_s,serial,x_m,y_m,z_m,qw,qx,qy,qz,battery", flush=True)
+
+    tracker = _create_vive_frame_tracker(
+        survive_configfile=getattr(args, "survive_configfile", None),
+        frame_file=desk.path,
+    )
+    tracker.start()
+    iterations = 0
+    try:
+        while max_iterations is None or iterations < max_iterations:
+            if getattr(tracker, "error", None) is not None:
+                raise RuntimeError("Vive Tracker 采集失败") from tracker.error
+            sample = tracker.latest()
+            battery = tracker.battery()
+            if sample.right_tracked and sample.right_pose_valid:
+                pose = sample.right_device_controller_pose
+                qx, qy, qz, qw = (float(pose[3]), float(pose[4]), float(pose[5]), float(pose[6]))
+                serial = battery.serial or "-"
+                print(
+                    f"{sample.device_time_ns / 1e9:.3f},{serial},"
+                    f"{pose[0]:.4f},{pose[1]:.4f},{pose[2]:.4f},"
+                    f"{qw:.5f},{qx:.5f},{qy:.5f},{qz:.5f},"
+                    f"{format_battery_short(battery)}",
+                    flush=True,
+                )
+            else:
+                print("等待有效 Vive Tracker 位姿（请确认基站视野）...", flush=True)
+            iterations += 1
+            time.sleep(0.1)
+    except KeyboardInterrupt:
+        print("\n已停止核对。", flush=True)
+    finally:
+        tracker.stop()
 
 
 def main(argv=None):
@@ -465,22 +644,39 @@ def main(argv=None):
             "table：预热 5 秒后按停稳视角采集，每个视角 15 帧，"
             "完成 15 个独立视角后自动结束并忽略 --duration；"
             "verify-table 默认仍按 --duration 连续采集，可加 --stationary 启用停稳收帧。"
-            "table 后必须再运行 verify-table 独立验证。"
+            "vive-table / verify-vive-table：纯 Vive Tracker 三点法标定与核对 desk.frame，无需相机。"
         ),
     )
-    parser.add_argument("command", choices=["import", "time", "verify", "table", "verify-table"])
+    parser.add_argument(
+        "command",
+        choices=["verify", "time", "table", "verify-table", "vive-table", "verify-vive-table"],
+    )
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--session-calibration", type=Path)
-    parser.add_argument("--rig-config", type=Path, default=Path("configs/rig.yaml"))
+    parser.add_argument(
+        "--survive-frame", type=Path,
+        help="用于 verify-vive-table 的桌面帧文件路径（默认读取 rig.yaml 或 configs/calibration/umi/local/desk.frame）",
+    )
+    parser.add_argument(
+        "--output", type=Path,
+        help="仅用于 vive-table：输出 desk.frame 文件路径（默认 configs/calibration/umi/local/desk.frame）",
+    )
+    parser.add_argument(
+        "--frame-height", type=float, default=None,
+        help="采样时 Tracker 底部/位姿原点高出桌面的垂直距离（米）；省略时读取 rig.yaml 的 umi.vive_table_height_m",
+    )
+    parser.add_argument(
+        "--survive-configfile", type=Path,
+        help="可选 libsurvive 基站配置文件路径（默认 ~/.config/libsurvive/config.json）",
+    )
+    parser.add_argument(
+        "--rig-config", type=Path, default=None,
+        help="rig 配置文件路径（默认 configs/rig.yaml）",
+    )
     parser.add_argument(
         "--board-height-m", type=float,
         help="table 必填：标签印刷平面距真实桌面的高度（米，非负有限值）",
     )
-    parser.add_argument("--camera", type=Path)
-    parser.add_argument("--tcp", type=Path)
-    parser.add_argument("--gripper", type=Path)
-    parser.add_argument("--serial")
-    parser.add_argument("--camera-device")
     parser.add_argument("--input", type=Path)
     parser.add_argument("--capture-output", type=Path)
     parser.add_argument(
@@ -492,66 +688,102 @@ def main(argv=None):
         "--stationary", action="store_true",
         help="兼容参数：table 默认启用停稳采集；verify-table 可显式启用",
     )
+    parser.add_argument(
+        "--geometry-only", action="store_true",
+        help="仅用于 verify：仅校验几何、相机、Tracker 与夹爪配置（时间标定前使用）",
+    )
     args = parser.parse_args(argv)
     if args.stationary and args.command not in {"table", "verify-table"}:
         parser.error("--stationary 仅用于 table 和 verify-table")
+    if args.geometry_only and args.command != "verify":
+        parser.error("--geometry-only 仅用于 verify")
+    if args.output is not None and args.command != "vive-table":
+        parser.error("--output 仅用于 vive-table")
+    if args.survive_frame is not None and args.command != "verify-vive-table":
+        parser.error("--survive-frame 仅用于 verify-vive-table")
+    if args.frame_height is not None and args.command not in {"vive-table", "verify-vive-table"}:
+        parser.error("--frame-height 仅用于 vive-table 和 verify-vive-table")
+    if args.board_height_m is not None and args.command in {"vive-table", "verify-vive-table"}:
+        parser.error("--board-height-m 仅用于 AprilGrid table；vive-table 请使用 --frame-height")
     args.calibration, args.session_calibration = calibration_paths(args)
+    try:
+        args.survive_configfile, _ = umi_runtime_options(args)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.command == "vive-table":
+        try:
+            vive_table_command(args)
+        except (TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        return
+    if args.command == "verify-vive-table":
+        try:
+            verify_vive_table_command(args)
+        except (FileNotFoundError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        return
     if args.command != "table" and (
         not np.isfinite(args.duration) or args.duration < 4
     ):
         parser.error("采集时长必须为至少 4 秒的有限数值")
-    if args.command == "import":
-        if not all(
-            (args.camera, args.tcp, args.gripper, args.serial, args.camera_device)
-        ):
-            parser.error(
-                "import 需要 --camera --tcp --gripper --serial --camera-device"
+    if not args.calibration.exists():
+        raise FileNotFoundError(
+            f"未找到 UMI 标定配置文件 {args.calibration}；"
+            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
+        )
+    raw_snapshot = yaml.safe_load(args.calibration.read_text())
+    require_time = (
+        args.command in {"table", "verify-table"}
+        or (args.command == "verify" and not args.geometry_only)
+    )
+    snapshot = verify(raw_snapshot, require_time=require_time)
+    if args.command in {"table", "verify-table"}:
+        if args.input:
+            parser.error("桌面求解和独立验证必须重新采集，不能使用 --input")
+        table_command(args, snapshot)
+        return
+    if args.command == "verify":
+        if args.geometry_only:
+            print(
+                f"Tracker：自动绑定单台 Vive Tracker；"
+                f"相机：ID={snapshot['camera_device']}（/dev/video{snapshot['camera_device']}）；"
+                f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}；"
+                f"摘要：{snapshot['geometry_digest']}"
             )
-        snapshot = import_calibration(
-            args.camera,
-            args.tcp,
-            args.gripper,
-            serial=args.serial,
-            camera_device=args.camera_device,
-        )
-    else:
-        snapshot = verify(
-            yaml.safe_load(args.calibration.read_text()),
-            require_time=args.command in {"verify", "table", "verify-table"},
-        )
-        if args.command in {"table", "verify-table"}:
-            if args.input:
-                parser.error("桌面求解和独立验证必须重新采集，不能使用 --input")
-            table_command(args, snapshot)
-            return
-        if args.command == "verify":
+            if isinstance(raw_snapshot, dict) and raw_snapshot.get("time") is not None and snapshot.get("time") is None:
+                print("注意：检测到几何或设备配置已变更，原有时间标定已失效，请重新运行 handumi calibrate umi time。")
+            print("几何与硬件配置检查通过；时间标定前请确认实物安装，随后运行 handumi calibrate umi time。")
+        else:
             print("几何与时间标定绑定检查通过；实物安装仍需按操作文档核验。")
-            return
-        if args.duration < 4:
-            parser.error("采集至少需要 4 秒")
-        data = (
-            json.loads(args.input.read_text())
-            if args.input
-            else collect(snapshot, args.duration, preview=not args.no_preview)
-        )
-        if data.get("geometry_digest") != snapshot["geometry_digest"]:
-            raise ValueError("标定观测与当前设备配置不一致")
-        if args.capture_output:
-            args.capture_output.parent.mkdir(parents=True, exist_ok=True)
-            args.capture_output.write_text(json.dumps(data))
-        observations = [
-            tuple(np.asarray(part, float) for part in obs)
-            for obs in data["observations"]
-        ]
-        snapshot["time"] = solve_time(
-            data["camera_times"],
-            observations,
-            data["tracker_times"],
-            data["tracker_poses"],
-            data["tracker_valid"],
-            snapshot,
-        )
-        print(json.dumps(snapshot["time"], indent=2))
+        return
+    if args.duration < 4:
+        parser.error("采集至少需要 4 秒")
+    collect_kwargs = {"preview": not args.no_preview}
+    if args.survive_configfile is not None:
+        collect_kwargs["survive_configfile"] = args.survive_configfile
+    data = (
+        json.loads(args.input.read_text())
+        if args.input
+        else collect(snapshot, args.duration, **collect_kwargs)
+    )
+    if data.get("geometry_digest") != snapshot["geometry_digest"]:
+        raise ValueError("标定观测与当前设备配置不一致")
+    if args.capture_output:
+        args.capture_output.parent.mkdir(parents=True, exist_ok=True)
+        args.capture_output.write_text(json.dumps(data))
+    observations = [
+        tuple(np.asarray(part, float) for part in obs)
+        for obs in data["observations"]
+    ]
+    snapshot["time"] = solve_time(
+        data["camera_times"],
+        observations,
+        data["tracker_times"],
+        data["tracker_poses"],
+        data["tracker_valid"],
+        snapshot,
+    )
+    print(json.dumps(snapshot["time"], indent=2))
     args.calibration.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.calibration.with_suffix(".tmp")
     temporary.write_text(yaml.safe_dump(snapshot, sort_keys=False))
