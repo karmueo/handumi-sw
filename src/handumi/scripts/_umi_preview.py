@@ -13,7 +13,7 @@ def capture_blueprint(rrb, *, table_frame):
                 background=rrb.Background(color=[*BACKGROUND_COLOR, 255]),
                 line_grid=False,
                 name="Table: Tracker, Camera and TCP" if table_frame
-                else "OpenVR raw: Tracker, Camera and TCP (no table)",
+                else "libsurvive world: Tracker, Camera and TCP (no table)",
             ),
             rrb.TimeSeriesView(
                 origin="/gripper",

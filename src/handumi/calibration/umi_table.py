@@ -19,6 +19,7 @@ BOARD_SPEC = {  # 与现有时间标定共用的实体板规格。
     "tag_size_m": 0.055, "spacing_ratio": 0.3,
 }
 FRAME_CONVENTION = "center_on_table_x_right_y_away_z_up_ids_0_5_near"
+TRACKING_ORIGIN = "libsurvive_world"  # 与原 OpenVR 会话区分，防止不同世界坐标系混用。
 LIMITS = {  # 与桌面独立验证共用的验收界限。
     "translation_rms_m": 0.008, "rotation_rms_deg": 1.0,
     "median_px": 3.0, "p95_px": 10.0,
@@ -58,12 +59,11 @@ def validate_session(session, snapshot, *, require_verified=True):
         raise ValueError("缺少有效的 Vive 桌面标定，请运行 calibrate umi table")
     if (
         session.get("tracking_device") != "vive"
-        or session.get("tracking_origin") != "TrackingUniverseRawAndUncalibrated"
-        or session.get("serial") != snapshot["serial"]
+        or session.get("tracking_origin") != TRACKING_ORIGIN
         or session.get("geometry_digest") != snapshot["geometry_digest"]
         or session.get("time_digest") != digest(snapshot["time"])
     ):
-        raise ValueError("桌面标定与当前设备、几何或时间标定不一致，需要重新标定")
+        raise ValueError("桌面标定与当前设备、追踪后端、几何或时间标定不一致，需要重新标定")
     if (
         not session.get("session_id")
         or session.get("board") != BOARD_SPEC
@@ -183,8 +183,8 @@ def solve_table(data, snapshot, height_m):
         "schema": "umi_table_session_v1", "session_id": str(uuid4()),
         "created_at": datetime.now(UTC).isoformat(),
         "tracking_device": "vive",
-        "tracking_origin": "TrackingUniverseRawAndUncalibrated",
-        "serial": snapshot["serial"], "geometry_digest": snapshot["geometry_digest"],
+        "tracking_origin": TRACKING_ORIGIN,
+        "geometry_digest": snapshot["geometry_digest"],
         "time_digest": digest(snapshot["time"]), "board": deepcopy(BOARD_SPEC),
         "board_height_m": float(height_m), "frame_convention": FRAME_CONVENTION,
         "table_from_device": np.linalg.inv(device_board @ board_table).tolist(),

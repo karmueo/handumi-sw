@@ -45,7 +45,7 @@ def test_invalid_board_height(height):
         board_from_table(height)
 
 
-@pytest.mark.parametrize("field", ["serial", "geometry_digest", "time_digest", "transform"])
+@pytest.mark.parametrize("field", ["geometry_digest", "time_digest", "transform"])
 def test_session_rejects_binding_and_content_changes(table_setup, field):
     """设备、几何、时间结果与变换内容均必须匹配桌面身份。"""
     profile, _, session, _ = table_setup

@@ -47,6 +47,12 @@ XROBO_PC_SERVICE_REPO="https://github.com/leoperezz/XRoboToolkit-PC-Service"
 XRT_PC_SERVICE_SCRIPT="/opt/apps/roboticsservice/runService.sh"
 XRT_PC_SERVICE_DEB="XRoboToolkit_PC_Service_1.0.1.0_ubuntu_22.04_amd64.deb"
 XRT_PC_SERVICE_URL="${XROBO_PC_SERVICE_REPO}/raw/main/releases/download/v1.0.1.0/${XRT_PC_SERVICE_DEB}"
+LIBSURVIVE_DIR="external_dependencies/libsurvive"
+SIBLING_LIBSURVIVE="$ROOT/../libsurvive"
+LIBSURVIVE_REPO="https://github.com/cntools/libsurvive.git"
+# 默认克隆已验证的上游分支/提交，可通过 LIBSURVIVE_REF 环境变量覆盖。
+LIBSURVIVE_REF="${LIBSURVIVE_REF:-master}"
+HANDUMI_SURVIVE_SRC="$ROOT/native/handumi_survive"
 ARCH="$(uname -m)"
 VENV_DIR=".venv"
 
@@ -208,8 +214,8 @@ ensure_venv() {
   if [[ -d "$VENV_DIR" && -f "$VENV_DIR/bin/activate" ]]; then
     echo "==> Reusing existing virtual environment ($VENV_DIR)"
   else
-    echo "==> Creating uv virtual environment (Python >= 3.12)"
-    uv venv --python ">=3.12"
+    echo "==> Creating uv virtual environment (Python 3.12)"
+    uv venv --python "3.12"
   fi
   # Activate for all subsequent uv pip commands in this session.
   activate_venv
@@ -279,9 +285,86 @@ ensure_xrobotoolkit_python_package() {
   uv pip install --no-build-isolation -e "$XROBO_DIR/"
 }
 
+# ── libsurvive (Vive) ─────────────────────────────────────────────────────────
+
+ensure_libsurvive_sources() {
+  if [[ -f "$LIBSURVIVE_DIR/CMakeLists.txt" ]]; then
+    echo "==> libsurvive sources already present, skipping fetch"
+    return 0
+  fi
+
+  mkdir -p external_dependencies
+
+  if [[ -f "$SIBLING_LIBSURVIVE/CMakeLists.txt" ]]; then
+    echo "==> Copying libsurvive sources from $SIBLING_LIBSURVIVE (excluding build/.git)"
+    mkdir -p "$LIBSURVIVE_DIR"
+    tar -C "$SIBLING_LIBSURVIVE" --exclude='./build' --exclude='./.git' -cf - . \
+      | tar -C "$LIBSURVIVE_DIR" -xf -
+    return 0
+  fi
+
+  if ! command -v git >/dev/null 2>&1; then
+    echo "error: missing dependency directory: $LIBSURVIVE_DIR" >&2
+    echo "       Install git or copy libsurvive into external_dependencies/libsurvive." >&2
+    exit 1
+  fi
+
+  echo "==> Cloning libsurvive ($LIBSURVIVE_REPO @ $LIBSURVIVE_REF)"
+  if [[ "$LIBSURVIVE_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    git clone --recurse-submodules "$LIBSURVIVE_REPO" "$LIBSURVIVE_DIR"
+    git -C "$LIBSURVIVE_DIR" checkout --detach "$LIBSURVIVE_REF"
+    git -C "$LIBSURVIVE_DIR" submodule update --init --recursive
+  else
+    git clone --depth 1 --branch "$LIBSURVIVE_REF" --recurse-submodules "$LIBSURVIVE_REPO" "$LIBSURVIVE_DIR"
+  fi
+}
+
+ensure_libsurvive_native_lib() {
+  local jobs
+  jobs="$(nproc 2>/dev/null || echo 4)"
+  local build_dir="$ROOT/$LIBSURVIVE_DIR/build"
+  local wrapper_build_dir="$build_dir/handumi_survive"
+
+  if ! command -v cmake >/dev/null 2>&1; then
+    echo "error: cmake is required to build libsurvive." >&2
+    echo "       Install system build dependencies:" >&2
+    echo "         sudo apt-get install -y build-essential cmake libeigen3-dev libusb-1.0-0-dev zlib1g-dev" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "$build_dir/libsurvive.so" || ! -f "$build_dir/plugins/driver_vive.so" ]]; then
+    echo "==> Building libsurvive native library and plugins (libusb backend)"
+    if ! cmake \
+      -S "$ROOT/$LIBSURVIVE_DIR" \
+      -B "$build_dir" \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DUSE_HIDAPI=OFF \
+      -DBUILD_APPLICATIONS=OFF; then
+      echo "error: failed to configure libsurvive. Ensure build dependencies are installed:" >&2
+      echo "       sudo apt-get install -y build-essential cmake libeigen3-dev libusb-1.0-0-dev zlib1g-dev" >&2
+      exit 1
+    fi
+    cmake --build "$build_dir" --target survive survive_plugins --parallel "$jobs"
+  else
+    echo "==> libsurvive native library already built, skipping"
+  fi
+
+  echo "==> Building HandUMI libsurvive wrapper (libhandumi_survive.so)"
+  cmake \
+    -S "$HANDUMI_SURVIVE_SRC" \
+    -B "$wrapper_build_dir" \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DLIBSURVIVE_SOURCE_DIR="$ROOT/$LIBSURVIVE_DIR" \
+    -DLIBSURVIVE_BUILD_DIR="$build_dir"
+  cmake --build "$wrapper_build_dir" --parallel "$jobs"
+}
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 ensure_rig_config
+if [[ "$TRACKING_DEVICE" == "vive" ]]; then
+  ensure_libsurvive_sources
+fi
 if [[ "$SKIP_XRT" -eq 1 ]]; then
   echo "==> --skip-xrt: skipping XRoboToolkit (PICO) sources/build/package"
 else
@@ -293,6 +376,9 @@ ensure_venv
 ensure_openarm_system_deps
 ensure_project_deps
 ensure_shell_completion
+if [[ "$TRACKING_DEVICE" == "vive" ]]; then
+  ensure_libsurvive_native_lib
+fi
 if [[ "$SKIP_XRT" -ne 1 ]]; then
   ensure_xrobotoolkit_python_package
 fi
@@ -303,7 +389,9 @@ echo ""
 
 # ── Runtime note: XRoboToolkit service ───────────────────────────────────────
 if [[ "$TRACKING_DEVICE" == "vive" ]]; then
-  echo "NOTE: Start SteamVR before using Vive. Run handumi calibrate umi --help for calibration."
+  echo "NOTE: Vive tracking uses libsurvive directly over Watchman USB (close SteamVR before running)."
+  echo "      If LIBUSB_ERROR_ACCESS occurs, grant permission to /dev/bus/usb/BUS/DEV or install udev rules."
+  echo "      Run 'handumi doctor --device vive' to verify tracking/battery or 'handumi calibrate umi --help'."
 elif [[ "$SKIP_XRT" -eq 1 ]]; then
   echo "NOTE: XRoboToolkit (PICO) was skipped (--skip-xrt). Using Meta Quest"
   echo "      tracking needs no PC service — see docs/README_quest.md."

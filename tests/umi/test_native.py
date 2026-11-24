@@ -232,7 +232,7 @@ def _assert_origin(record, label, color, *, static):
 
 @pytest.mark.parametrize("session", [{"table_from_device": []}, None])
 def test_preview_reference_axes_and_bounds(session):
-    """桌面和 OpenVR 使用原生名称与彩色坐标轴，保留原有初始取景范围。"""
+    """桌面和 libsurvive 世界系均使用右手 Z-up、原生名称与彩色坐标轴。"""
     import rerun as rr
 
     viewer = Mock(wraps=rr)
@@ -254,16 +254,14 @@ def test_preview_reference_axes_and_bounds(session):
     ] * 8
     vertices = np.asarray(bounds.positions.as_arrow_array().to_pylist())
     assert vertices.shape == (8, 3)
-    expected_max = [0.75, 0.75, 0.4] if session is not None else [0.75, 0.4, 0.75]
+    expected_max = [0.75, 0.75, 0.4]
     np.testing.assert_allclose(vertices.max(axis=0), expected_max)
     np.testing.assert_allclose(vertices.min(axis=0), -np.asarray(expected_max))
     assert isinstance(records["tracking/reference"].args[1], rr.Transform3D)
     _assert_axes(records["tracking/reference/axes"], 0.12, static=True)
     _assert_origin(records["tracking/reference/origin"],
-                   "Table" if session is not None else "OpenVR", [230, 230, 230], static=True)
-    coordinates = (rr.ViewCoordinates.RIGHT_HAND_Z_UP if session is not None
-                   else rr.ViewCoordinates.RIGHT_HAND_Y_UP)
-    assert records["tracking"].args[1] is coordinates
+                   "Table" if session is not None else "libsurvive", [230, 230, 230], static=True)
+    assert records["tracking"].args[1] is rr.ViewCoordinates.RIGHT_HAND_Z_UP
 
 
 @pytest.mark.parametrize("session", [{"table_from_device": []}, None])
