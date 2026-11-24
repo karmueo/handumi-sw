@@ -27,6 +27,7 @@ from handumi.calibration.control_tcp import (
 )
 from handumi.calibration.umi import estimator, pose7, verify
 from handumi.calibration.umi_table import session_core
+from handumi.calibration.vive_frame import desk_frame_metadata
 from handumi.cameras.opencv import CameraFrameUnavailable, OpenCVCameraDevice
 from handumi.dataset.raw import (
     HANDUMI_STATE_SEMANTICS,
@@ -58,6 +59,16 @@ from handumi.scripts._umi_session import (
 from handumi.scripts._umi_session import (
     calibration_paths,
     load_session,
+    resolve_umi_table_source,
+    umi_runtime_options,
+)
+from handumi.tracking.battery import (
+    DEFAULT_LOW_BATTERY_PERCENT,
+    TrackerBatteryMonitor,
+    format_battery_short,
+    format_battery_status_markdown,
+    format_terminal_alert,
+    parse_low_battery_percent,
 )
 from handumi.tracking.vive import ViveTrackingProvider
 
@@ -119,15 +130,23 @@ class NativeUmi:
 
     def __init__(
         self, snapshot, *, tracker=None, camera=None, session=None,
-        gripper_hold_ns=500_000_000,
+        survive_frame=None, gripper_hold_ns=500_000_000, survive_configfile=None,
     ):
         """注入设备便于测试；默认按已验证快照创建原生设备。"""
-        verify(snapshot, require_time=False)
+        if session is not None and survive_frame is not None:
+            raise ValueError("不能同时传入 AprilGrid session 和原生 desk.frame，请二选一避免双重变换")
+        snapshot = verify(snapshot, require_time=False)
         self.snapshot = snapshot
         self.offset_ns = round((snapshot.get("time") or {}).get("offset_s", 0) * 1e9)
         identity = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
         calibration = ControllerTcpCalibration(identity, pose7(snapshot["tracker_tcp"]))
-        self.tracker = tracker or ViveTrackingProvider(snapshot["serial"], calibration)
+        self.tracker = tracker or ViveTrackingProvider(
+            None,
+            calibration,
+            configfile=survive_configfile,
+            frame_file=survive_frame,
+            lock_scene=(session is not None or survive_frame is not None),
+        )
         if session is not None:
             self.tracker.set_workspace_from_device_pose(pose7(session["table_from_device"]))
         width, height = snapshot["resolution"]
@@ -183,8 +202,11 @@ class NativeUmi:
         return image, tracking, gripper, target, self.last_health.healthy
 
 
-def metadata(snapshot, session=None):
+def metadata(snapshot, session=None, desk_frame=None):
     """生成独立 UMI 身份和原始数据契约，不依赖目标机器人夹爪。"""
+    if session is not None and desk_frame is not None:
+        raise ValueError("不能同时记录 AprilGrid 会话和 Vive desk.frame")
+    has_table = session is not None or desk_frame is not None
     identity = np.array([0, 0, 0, 0, 0, 0, 1])
     tcp = calibration_to_dict(left=identity, right=pose7(snapshot["tracker_tcp"]))[
         "calibration"
@@ -195,16 +217,16 @@ def metadata(snapshot, session=None):
         "tracking_schema": HANDUMI_TRACKING_SCHEMA,
         "capture_schema": "synchronized_sources_v2",
         "state_semantics": HANDUMI_STATE_SEMANTICS,
-        "tracking_workspace": "table" if session is not None else "openvr_raw",
+        "tracking_workspace": "table" if has_table else "libsurvive_world",
         "tcp_pose": {
             "feature": "observation.tracking.right_tcp_pose",
-            "frame": "table" if session is not None else "openvr_raw",
+            "frame": "table" if has_table else "libsurvive_world",
             "sample_time_feature": "observation.tracking.aligned_time_ns",
         },
         "controller_tcp_calibration": {
             "schema_version": 2,
             "applied_to_state": False,
-            "source_tool": "fastumi",
+            "source_tool": "handumi",
             "source_gripper": "aruco",
             "tracking_device": "vive",
             "controller_mount": snapshot["geometry_digest"],
@@ -232,6 +254,8 @@ def metadata(snapshot, session=None):
     }
     if session is not None:
         result["umi_table_session"] = deepcopy(session)
+    if desk_frame is not None:
+        result["vive_desk_frame"] = desk_frame_metadata(desk_frame)
     return result
 
 
@@ -380,7 +404,7 @@ def _capture_issues(health, duplicate_frame):
 def capture_status_text(
     *, mode, health, tracking, gripper, healthy, duplicate_frame=False,
     recording=False, saving=False, exit_requested=False, frame_count=0, fps=30, saved=0, last_result="",
-    camera_status=None, total_episodes=0,
+    camera_status=None, total_episodes=0, battery=None, low_battery_percent=DEFAULT_LOW_BATTERY_PERCENT,
 ):
     """生成采集状态；总数仅包含已保存段，零起始 ID 对应当前或下一段。"""
     issues = _capture_issues(health, duplicate_frame)
@@ -415,6 +439,9 @@ def capture_status_text(
         camera += "、帧重复"
     tracker = "追踪正常" if tracking.right_tracked else "未追踪"
     pose = "位姿有效" if tracking.right_pose_valid else "位姿无效"
+    battery_text = format_battery_status_markdown(
+        battery, low_threshold_percent=low_battery_percent,
+    )
     gripper_status = (
         getattr(gripper, "reason", "") or ("检测正常" if gripper.valid else "检测无效")
     )
@@ -424,6 +451,7 @@ def capture_status_text(
         f"相机：{camera} · 帧龄 {health.camera_age_ns / 1e6:.0f} ms  ",
         "采集包含约 150 ms 同步缓冲  ",
         f"Tracker：{tracker} · {pose}  ",
+        f"电量：{battery_text}  ",
         f"夹爪：{gripper_status}  ",
         f"同步：{sync} · 偏差 {health.synchronization_error_ns / 1e6:+.0f} ms",
     ])
@@ -508,28 +536,23 @@ def log_live_preview(
 
 
 def init_tracking_preview(viewer, session):
-    """显示固定参考系三轴；未标定诊断明确使用 OpenVR 原始参考系。"""
-    viewer.log("tracking", (
-        viewer.ViewCoordinates.RIGHT_HAND_Z_UP if session is not None
-        else viewer.ViewCoordinates.RIGHT_HAND_Y_UP
-    ), static=True)
+    """显示固定参考系三轴；桌面与未标定 libsurvive 世界系均为右手 Z-up。"""
+    viewer.log("tracking", viewer.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     viewer.log("tracking/reference", viewer.Transform3D(translation=[0, 0, 0]), static=True)
     viewer.log("tracking/reference/axes", _coordinate_axes(viewer, 0.12), static=True)
     viewer.log(
         "tracking/reference/origin",
         viewer.Points3D(
             [[0, 0, 0]], radii=0.005, colors=[230, 230, 230],
-            labels=["Table" if session is not None else "OpenVR"], show_labels=True,
+            labels=["Table" if session is not None else "libsurvive"], show_labels=True,
         ),
         static=True,
     )
     # 低调角点稳定初始自动取景范围，不表示真实桌面边界。
-    if session is not None:
-        bounds = [[x * 0.75, y * 0.75, z * 0.4]
-                  for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
-    else:
-        bounds = [[x * 0.75, y * 0.4, z * 0.75]
-                  for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    bounds = [
+        [x * 0.75, y * 0.75, z * 0.4]
+        for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
+    ]
     viewer.log(
         "tracking/bounds",
         viewer.Points3D(
@@ -540,9 +563,17 @@ def init_tracking_preview(viewer, session):
     reference = (
         "Desktop frame: X right, Y away from operator, Z up"
         if session is not None
-        else "Raw OpenVR frame (desktop not calibrated)"
+        else "Raw libsurvive world frame (desktop not calibrated)"
     )
     viewer.log("reference_frame", viewer.TextDocument(reference), static=True)
+
+
+def _parse_low_battery_percent(value):
+    """校验低电量报警阈值为 0..100 整数；0 表示关闭报警。"""
+    try:
+        return parse_low_battery_percent(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def _parse_gripper_hold_ms(value):
@@ -707,8 +738,24 @@ def main(argv=None, *, mode="record"):
     parser.add_argument("--device", choices=["vive"], default="vive")
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--session-calibration", type=Path)
+    parser.add_argument(
+        "--survive-frame", type=Path,
+        help="可选 libsurvive 三点法桌面帧文件路径（默认 configs/calibration/umi/local/desk.frame）",
+    )
+    parser.add_argument(
+        "--survive-configfile", type=Path,
+        help="可选 libsurvive 基站配置文件路径（默认 ~/.config/libsurvive/config.json）",
+    )
+    parser.add_argument(
+        "--low-battery-percent", type=_parse_low_battery_percent, default=None,
+        metavar="PERCENT",
+        help="Tracker 低电量报警阈值（0-100 整数，默认 15；0 关闭报警）",
+    )
     parser.add_argument("--tcp-axis-length-m", type=float, default=0.08)
-    parser.add_argument("--rig-config", type=Path, default=Path("configs/rig.yaml"))
+    parser.add_argument(
+        "--rig-config", type=Path, default=None,
+        help="rig 配置文件路径（默认 configs/rig.yaml）",
+    )
     parser.add_argument("--side", choices=["right"], default="right")
     parser.add_argument("--fps", type=int, choices=[30], default=30)
     parser.add_argument(
@@ -740,21 +787,40 @@ def main(argv=None, *, mode="record"):
     if not np.isfinite(args.tcp_axis_length_m) or args.tcp_axis_length_m <= 0:
         parser.error("--tcp-axis-length-m 必须为正的有限数值")
     explicit_session = args.session_calibration is not None
+    explicit_frame = args.survive_frame is not None
     args.calibration, args.session_calibration = calibration_paths(args)
+    try:
+        survive_configfile, low_battery_percent = umi_runtime_options(args)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     snapshot = verify(
         yaml.safe_load(args.calibration.read_text()), require_time=mode != "visualize"
     )
     if mode == "record" and args.output_dir is None:
         parser.error("录制需要 --output-dir")
     try:
-        session = load_session(
-            args.session_calibration, snapshot, required=mode == "record",
-            explicit=explicit_session,
+        session, desk_frame = resolve_umi_table_source(
+            args,
+            snapshot,
+            required=mode == "record",
+            explicit_session=explicit_session,
+            explicit_frame=explicit_frame,
+            session_loader=load_session,
         )
-    except (ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         parser.error(str(exc))
-    recording_metadata = metadata(snapshot, session)
-    print("参考坐标系：桌面" if session else "参考坐标系：OpenVR 原始坐标系（尚未标定桌面）")
+    table_reference = session if session is not None else desk_frame
+    recording_metadata = (
+        metadata(snapshot, session, desk_frame)
+        if desk_frame is not None
+        else metadata(snapshot, session)
+    )
+    if desk_frame is not None:
+        print(f"参考坐标系：桌面（Vive 三点法：{desk_frame.path}）")
+    elif session is not None:
+        print(f"参考坐标系：桌面（AprilGrid 会话：{args.session_calibration}）")
+    else:
+        print("参考坐标系：libsurvive 世界坐标系（尚未标定桌面）")
     if mode == "record" and args.resume:
         try:
             recording_metadata = validate_resume_target(args.output_dir, recording_metadata)
@@ -807,17 +873,25 @@ def main(argv=None, *, mode="record"):
             from handumi.scripts._umi_spatial_preview import SpatialCameraPreview
 
             spatial_preview = SpatialCameraPreview(snapshot)
-        viewer = _start_camera_viewer(args, session)
+        viewer = _start_camera_viewer(args, table_reference)
         # 相机外参在会话内固定，首次初始化后供每次预览复用。
         tracker_from_camera = (
             np.asarray(snapshot["tracker_camera"], dtype=float)
             if viewer is not None else None
         )
+        battery_monitor = TrackerBatteryMonitor(
+            low_threshold_percent=low_battery_percent,
+        )
+        native_kwargs = dict(
+            session=session,
+            gripper_hold_ns=args.gripper_hold_ms * 1_000_000,
+        )
+        if desk_frame is not None:
+            native_kwargs["survive_frame"] = desk_frame.path
+        if survive_configfile is not None:
+            native_kwargs["survive_configfile"] = survive_configfile
         with (
-            NativeUmi(
-                snapshot, session=session,
-                gripper_hold_ns=args.gripper_hold_ms * 1_000_000,
-            ) as devices,
+            NativeUmi(snapshot, **native_kwargs) as devices,
             nullcontext(lambda: "") if mode == "doctor" else keyboard() as read_key,
         ):
             if mode == "record":
@@ -857,6 +931,12 @@ def main(argv=None, *, mode="record"):
                             raise RuntimeError("10 秒内相机未提供画面，请检查 USB 连接")
                         continue
                     camera_waiting_first_frame = False
+                    battery_reader = getattr(getattr(devices, "tracker", None), "battery", None)
+                    battery = battery_reader() if callable(battery_reader) else None
+                    battery_alert = battery_monitor.evaluate(battery, now_s=time.monotonic())
+                    if battery_alert is not None:
+                        print(format_terminal_alert(battery_alert), flush=True)
+                        next_preview = 0.0
                     camera_age_s = (time.monotonic_ns() - image.capture_time_ns) / 1e9
                     # NativeUmi 留下与健康判定相同的一次检查结果；可注入设备按相同规则计算。
                     health = getattr(devices, "last_health", None)
@@ -936,6 +1016,7 @@ def main(argv=None, *, mode="record"):
                         recording=recording, frame_count=frame_count, fps=args.fps,
                         saved=saved, last_result=last_result, total_episodes=total_episodes,
                         camera_status=getattr(getattr(devices, "camera", None), "status", None),
+                        battery=battery, low_battery_percent=low_battery_percent,
                     )
                     if dataset is not None:
                         if action == "start":
@@ -993,7 +1074,7 @@ def main(argv=None, *, mode="record"):
                         log_capture_status(viewer, **status)
                         log_live_preview(
                             viewer, image, tracking, gripper, healthy, camera_age_s,
-                            args.tcp_axis_length_m, session=session,
+                            args.tcp_axis_length_m, session=table_reference,
                             tracker_from_camera=tracker_from_camera,
                         )
                         if spatial_preview is not None:
@@ -1005,7 +1086,8 @@ def main(argv=None, *, mode="record"):
                         break
                     if mode == "doctor":
                         print(
-                            f"Tracker={tracking.right_tracked}; ArUco={gripper.valid}; synchronized={healthy}"
+                            f"Tracker={tracking.right_tracked}; Battery={format_battery_short(battery)}; "
+                            f"ArUco={gripper.valid}; synchronized={healthy}"
                         )
                         if healthy:
                             break

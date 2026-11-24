@@ -149,3 +149,36 @@ def test_status_document_is_static_and_serializable():
         assert len(memory.drain_as_bytes()) > 0
     finally:
         recording.disconnect()
+
+
+def test_status_displays_battery_and_low_battery_warning_without_blocking():
+    """状态面板显示电量与低电警告，且低电量不会计入不可录制原因。"""
+    from handumi.tracking.battery import TrackerBatteryStatus
+
+    _, tracking, gripper = _inputs()
+    health = CaptureHealth(True, True, 150_000_000, 0)
+
+    low_text = capture_status_text(
+        mode="record",
+        health=health,
+        tracking=tracking,
+        gripper=gripper,
+        healthy=True,
+        battery=TrackerBatteryStatus(percent=14, charging=False, serial="LHR-01"),
+        low_battery_percent=15,
+    )
+    assert "14%" in low_text
+    assert "低电量报警" in low_text
+    assert "不可录制原因" not in low_text
+
+    charging_text = capture_status_text(
+        mode="record",
+        health=health,
+        tracking=tracking,
+        gripper=gripper,
+        healthy=True,
+        battery=TrackerBatteryStatus(percent=10, charging=True, serial="LHR-01"),
+        low_battery_percent=15,
+    )
+    assert "充电中" in charging_text
+    assert "低电量报警" not in charging_text
