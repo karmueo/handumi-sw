@@ -600,9 +600,9 @@ handumi record \
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
-| `--output-dir` | 输出 LeRobot 数据集目录（`record` 必填） | 输出目录（`--resume` 时输入兼输出） | 必填，无默认值 |
-| `--repo-id` | 写入数据集元数据的仓库标识 | 输出标识 | 默认：`"local/umi"` |
-| `--task` | 写入每帧的任务描述文本 | 输入值 | 默认：`"UMI demonstration"` |
+| `--output-dir` | 输出 LeRobot 数据集目录（`--resume` 时必填） | 输出目录（`--resume` 时输入兼输出） | 默认：`outputs/umi_record_<年月日时分秒>` |
+| `--repo-id` | 写入数据集元数据的仓库标识 | 输出标识 | 默认：`"crystal/umi"` |
+| `--task` | 写入每帧的任务描述文本 | 输入值 | 默认：`"pick and place"` |
 | `--resume` | 在既有输出目录末尾追加录制新回合 | 行为控制项 | 默认关闭 |
 | `--num-episodes` | 计划录制回合上限（达到后自动退出） | 输入值 | 默认：`0`（不限回合数，手动退出）；支持：非负整数 |
 | `--encoder` | 独立进程视频编码策略；`gpu` 无硬编时直接报错，`auto` 回退软件编码 | 行为控制项 | 默认：`auto`；支持：`auto`、`cpu`、`gpu` |

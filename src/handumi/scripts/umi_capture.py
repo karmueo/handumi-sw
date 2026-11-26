@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -745,6 +746,12 @@ def _next_capture_deadline(deadline, now, fps):
     return max(deadline + 1 / fps, now)
 
 
+def _default_record_output_dir() -> Path:
+    """生成执行目录下 outputs/umi_record_<年月日时分秒> 默认录制输出目录。"""
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    return Path("outputs") / f"umi_record_{stamp}"
+
+
 def main(argv=None, *, mode="record"):
     """通过共享运行时执行诊断、图像预览或 LeRobot 录制。"""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -775,9 +782,13 @@ def main(argv=None, *, mode="record"):
         "--gripper-hold-ms", type=_parse_gripper_hold_ms, default=500, metavar="MS",
         help="ArUco 短暂漏检保持期限（整数毫秒，默认 500；0 关闭保持）",
     )
-    parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--repo-id", default="local/umi")
-    parser.add_argument("--task", default="UMI demonstration")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="输出 LeRobot 数据集目录（默认：outputs/umi_record_<年月日时分秒>；--resume 时必填）",
+    )
+    parser.add_argument("--repo-id", default="crystal/umi")
+    parser.add_argument("--task", default="pick and place")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--num-episodes", type=int, default=0)
     preview_options = parser.add_mutually_exclusive_group()
@@ -810,7 +821,9 @@ def main(argv=None, *, mode="record"):
         yaml.safe_load(args.calibration.read_text()), require_time=mode != "visualize"
     )
     if mode == "record" and args.output_dir is None:
-        parser.error("录制需要 --output-dir")
+        if args.resume:
+            parser.error("续录（--resume）需要指定 --output-dir")
+        args.output_dir = _default_record_output_dir()
     try:
         session, desk_frame = resolve_umi_table_source(
             args,

@@ -1,10 +1,12 @@
 """验证 Vive 纯数据采集入口及共享 Rerun 布局。"""
 
 import json
+import re
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -610,3 +612,131 @@ def test_doctor_times_out_when_battery_stays_unknown(tmp_path, monkeypatch):
             ],
             mode="doctor",
         )
+
+
+def test_record_default_output_dir_repo_id_and_task(tmp_path, monkeypatch, capsys):
+    """未指定 --output-dir、--repo-id、--task 时使用默认输出目录、仓库标识与任务描述。"""
+    default_dir = umi_capture._default_record_output_dir()
+    assert not default_dir.is_absolute()
+    assert re.fullmatch(r"outputs/umi_record_\d{14}", default_dir.as_posix())
+
+    monkeypatch.chdir(tmp_path)
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text("{}", encoding="utf-8")
+    fixed_dir = Path("outputs/umi_record_20261126193000")
+    monkeypatch.setattr(umi_capture, "_default_record_output_dir", lambda: fixed_dir)
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "metadata", lambda *a: {"recording_device": "vive"})
+    monkeypatch.setattr(umi_capture, "load_session", lambda *a, **k: {})
+
+    # 预演模式不创建目录也不打开硬件。
+    monkeypatch.setattr(umi_capture, "NativeUmi", Mock(side_effect=AssertionError))
+    umi_capture.main([
+        "--calibration", str(calibration),
+        "--rig-config", str(tmp_path / "missing-rig.yaml"),
+        "--dry-run",
+    ])
+    assert f"Recording plan: {fixed_dir} (new dataset)" in capsys.readouterr().out
+    assert not (tmp_path / "outputs").exists()
+
+    # 模拟一次完整录制，验证传入数据集的 output_dir、repo_id 与写入帧的 task。
+    opened = {}
+    frames = []
+    dataset = Mock()
+    dataset.add_frame.side_effect = frames.append
+    dataset.save_episode.side_effect = lambda: None
+    dataset.clear_episode_buffer.side_effect = lambda: None
+
+    def fake_open_dataset(args, snapshot, recording_metadata):
+        """记录默认解析结果并准备清理阶段所需的 info.json。"""
+        opened["output_dir"] = args.output_dir
+        opened["repo_id"] = args.repo_id
+        opened["task"] = args.task
+        (args.output_dir / "meta").mkdir(parents=True)
+        (args.output_dir / "meta/info.json").write_text(json.dumps({}), encoding="utf-8")
+        return dataset
+
+    base = umi_capture.time.monotonic_ns()
+    pose = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+    tracking = replace(
+        ControllerPairSample.empty("vive"),
+        right_tracked=True,
+        right_pose_valid=True,
+        right_controller_pose=pose,
+        right_tcp_pose=pose.copy(),
+    )
+    samples = iter([
+        (
+            CameraSample(np.zeros((4, 4, 3), dtype=np.uint8), base + i * 1_000_000, i + 1),
+            tracking,
+            GripperObservation(0.5, True, base + i * 1_000_000, i + 1),
+            base + i * 1_000_000,
+            True,
+        )
+        for i in range(4)
+    ])
+
+    class FakeRecordDevice:
+        """提供固定样本用于验证默认录制参数。"""
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def sample(self, now, *, after_sequence=None):
+            return next(samples)
+
+    @contextmanager
+    def fake_keyboard():
+        """模拟开始录制、录一帧、保存并退出。"""
+        keys = iter([" ", "", " ", "\x1b"])
+        yield lambda: next(keys)
+
+    monkeypatch.setattr(umi_capture, "ThreadPoolExecutor", ImmediateExecutor)
+    monkeypatch.setattr(umi_capture, "NativeUmi", FakeRecordDevice)
+    monkeypatch.setattr(umi_capture, "keyboard", fake_keyboard)
+    monkeypatch.setattr(
+        umi_capture, "_prepare_streaming_episode",
+        lambda *_: {"encoder_flush_s": 0.0, "video_verify_s": 0.0},
+    )
+    monkeypatch.setattr(umi_capture, "_open_recording_dataset", fake_open_dataset)
+
+    umi_capture.main([
+        "--calibration", str(calibration),
+        "--rig-config", str(tmp_path / "missing-rig.yaml"),
+        "--no-preview",
+    ])
+
+    assert opened == {
+        "output_dir": fixed_dir,
+        "repo_id": "crystal/umi",
+        "task": "pick and place",
+    }
+    assert len(frames) == 2
+    assert all(frame["task"] == "pick and place" for frame in frames)
+    assert (tmp_path / fixed_dir / "meta/info.json").is_file()
+
+
+def test_resume_without_output_dir_fails_before_device(tmp_path, monkeypatch):
+    """续录未传 --output-dir 时在打开设备前参数报错退出。"""
+    monkeypatch.chdir(tmp_path)
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "NativeUmi", Mock(side_effect=AssertionError))
+
+    with pytest.raises(SystemExit) as error:
+        umi_capture.main([
+            "--resume",
+            "--calibration", str(calibration),
+            "--rig-config", str(tmp_path / "missing-rig.yaml"),
+            "--no-preview",
+        ])
+
+    assert error.value.code == 2
+    assert not (tmp_path / "outputs").exists()
