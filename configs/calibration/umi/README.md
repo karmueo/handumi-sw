@@ -20,7 +20,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
    - **相机 ID（`camera_device`）**：填写非负整数相机 ID（例如 `0` 对应 `/dev/video0`），可通过 `ls -l /dev/video*` 或 `v4l2-ctl --list-devices` 确认目标相机的视频编号。
    - **相机分辨率与内参（`resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`）**：使用标准鱼眼相机标定工具（如 Kalibr / OpenCV fisheye）按 `equidistant`（Kannala-Brandt）模型标定当前分辨率下的 `[fx, fy, cx, cy]` 与 4 个畸变系数 `[k1, k2, k3, k4]`。
    - **刚体安装外参（`tracker_camera`、`tracker_tcp`）**：
-     - 通过手眼标定或 CAD 测量得到 Tracker 与相机、相机与夹爪抓握中心（TCP）之间的刚体变换（详见第 3 节）。
+     - 通过手眼标定或外部标定导入 `tracker_camera`（`handumi calibrate umi import-tracker-camera`），并通过双 ArUco 夹爪观测标定 `tracker_tcp`（`handumi calibrate umi vive-tcp --output configs/calibration/umi/local/tracker_tcp.yaml --apply-calibration`，详见第 3 节）。
    - **夹爪 ArUco 参数（`gripper`）**：
      - 实测打印 ArUco 标记黑色外框边长（`marker_size_mm`），确认字典与左右指 ID（`dictionary_name`、`left_finger_tag_id`、`right_finger_tag_id`）；
      - 将夹爪分别完全闭合与完全张开，测量（或由视觉 PnP 统计）两枚标记中心的三维距离（mm）作为 `min_marker_dist_mm` 与 `max_marker_dist_mm`。
@@ -33,15 +33,16 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 
    该命令会校验所有字段类型、鱼眼内参、SO(3) 刚体外参矩阵与 ArUco 估计器构造，并打印实时计算的 `geometry_digest`。
 
-4. **执行原生时间偏移标定并验收**：
+4. **导入外部外参与时间偏移并验收**：
+
+   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含 `tracker_camera` 与秒级 `time` 偏移），直接导入并校验：
 
    ```bash
-   handumi calibrate umi time --duration 30 \
-     --capture-output configs/calibration/umi/local/time-observations.json
+   handumi calibrate umi import-tracker-camera
    handumi calibrate umi verify
    ```
 
-   `time` 验收通过后会自动将 `time` 结果和绑定的 `geometry_digest` 写回 `calibration.yaml`。此后的桌面标定（`table` / `verify-table`）和采集（`record`）均直接读取该文件。
+   导入通过后会自动更新 `tracker_camera`、写入 `time` 结果（`acceptance: external`）并绑定最新的 `geometry_digest`。此后的桌面标定（`table` / `verify-table`）和采集（`record`）均直接读取该文件。
 
 ---
 
@@ -66,7 +67,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | `gripper.right_finger_tag_id` | `int` | 与左指不同 | 是 | 右指 ArUco 标记 ID。 |
 | `gripper.crop_reference` | `dict` | `{left_x, top_y, right_x, bottom_y}` | 否 | 可选像素检测框；设置时运行期自动向四周外扩 50 像素并裁剪到图像边界。 |
 | `geometry_digest` | `string \| null` | 64 位 SHA-256 十六进制串 | 自动 | 由程序根据当前几何与硬件配置实时计算，无需手工维护。 |
-| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由 `handumi calibrate umi time` 写入；含 `accepted`、`offset_s`（秒）与绑定的 `geometry_digest`。 |
+| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由 `handumi calibrate umi import-tracker-camera`（或 `time`）写入；含 `accepted`、`offset_s`（秒）与绑定的 `geometry_digest`。 |
 
 ---
 
@@ -88,6 +89,7 @@ $$
     ```python
     tracker_tcp = tracker_camera @ T_cam_tcp
     ```
+  - 可直接运行 `handumi calibrate umi vive-tcp --output configs/calibration/umi/local/tracker_tcp.yaml`（附带 `--apply-calibration` 同步写回 `calibration.yaml`），基于双 ArUco 标签观测与 `configs/calibration/T_u_tag_tcp.yaml` 自动计算 $T_{\text{cam}}^{\text{tcp}}$ 与 $T_{\text{tracker}}^{\text{tcp}}$。
 
 ---
 
@@ -97,4 +99,4 @@ $$
 
 - 若在完成时间标定后修改了任一几何或硬件字段（例如修改 `camera_device` 相机 ID、修改 `fps`、`resolution` 或外参矩阵）：
   - `handumi calibrate umi verify`、`table`、`verify-table` 和 `record` 会拒绝执行并提示几何配置已变更；
-  - 此时重新运行 `handumi calibrate umi time`（及之后的 `verify`）即可绑定新的 `geometry_digest` 与时间偏移，桌面标定（`table` / `verify-table`）也会按新摘要重新建立会话。
+  - 此时重新运行 `handumi calibrate umi import-tracker-camera`（及之后的 `verify`）即可绑定新的 `geometry_digest` 与时间偏移，桌面标定（`table` / `verify-table`）也会按新摘要重新建立会话。
