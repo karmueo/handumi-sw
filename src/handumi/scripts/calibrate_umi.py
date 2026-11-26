@@ -12,11 +12,14 @@ import numpy as np
 import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
-from handumi.calibration.umi import digest, verify
+from handumi.calibration.umi import digest, transform, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
 from handumi.calibration.umi_time import detect_board_details, solve_time
+from handumi.calibration.umi_vive_tcp import DEFAULT_IMAGE_TOPIC, DEFAULT_MIN_FRAMES
 from handumi.calibration.vive_frame import frame_from_points, load_desk_frame, save_desk_frame
 from handumi.scripts._umi_session import (
+    DEFAULT_TRACKER_CAMERA,
+    atomic_write_yaml,
     calibration_paths,
     load_session,
     save_session,
@@ -35,6 +38,11 @@ from handumi.scripts._umi_table_sampling import (
     TrackerJournal,
     image_quality,
     stationary,
+)
+from handumi.scripts._umi_vive_tcp_cmd import (
+    _log_vive_tcp_frames_3d,
+    collect_vive_tcp_camera,
+    vive_tcp_command,
 )
 from handumi.scripts.umi_capture import NativeUmi
 from handumi.tracking.battery import format_battery_short
@@ -636,11 +644,79 @@ def verify_vive_table_command(args, *, max_iterations: int | None = None) -> Non
         tracker.stop()
 
 
+def import_tracker_camera_command(args) -> Path:
+    """导入外部 Vive Tracker 与相机外参及时间偏移，并绑定写入 calibration.yaml。
+
+    Args:
+        args: 命令行参数对象，包含 ``input``（可选，默认 ``DEFAULT_TRACKER_CAMERA``）
+            与解析后的 ``calibration`` 目标路径。
+
+    Returns:
+        已更新并完成完整校验的 ``calibration.yaml`` 路径。
+    """
+    source_path = (
+        Path(args.input).expanduser()
+        if args.input is not None
+        else DEFAULT_TRACKER_CAMERA
+    )
+    if not source_path.exists():
+        raise FileNotFoundError(
+            f"未找到外部外参与时间标定文件 {source_path}；"
+            "请确认文件已放置到位或通过 --input 指定路径"
+        )
+    external = yaml.safe_load(source_path.read_text(encoding="utf-8"))
+    if not isinstance(external, dict):
+        raise ValueError(f"外部标定文件 {source_path} 顶层必须为 YAML 映射对象")
+    if "tracker_camera" not in external:
+        raise ValueError(f"外部标定文件 {source_path} 缺少 tracker_camera 字段")
+    if "time" not in external:
+        raise ValueError(f"外部标定文件 {source_path} 缺少 time 字段")
+
+    tracker_camera = transform(external["tracker_camera"])
+    raw_time = external["time"]
+    if (
+        isinstance(raw_time, bool)
+        or not isinstance(raw_time, (int, float))
+        or not np.isfinite(float(raw_time))
+    ):
+        raise ValueError(f"外部标定文件 {source_path} 中的 time 必须为有限数值（单位：秒）")
+    offset_s = float(raw_time)
+
+    if not args.calibration.exists():
+        raise FileNotFoundError(
+            f"未找到 UMI 标定配置文件 {args.calibration}；"
+            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
+        )
+    raw_snapshot = yaml.safe_load(args.calibration.read_text(encoding="utf-8"))
+    if not isinstance(raw_snapshot, dict):
+        raise TypeError("UMI 标定配置必须为 YAML 映射对象")
+
+    raw_snapshot["tracker_camera"] = tracker_camera.tolist()
+    snapshot = verify(raw_snapshot, require_time=False)
+    snapshot["time"] = {
+        "accepted": True,
+        "acceptance": "external",
+        "offset_s": offset_s,
+        "geometry_digest": snapshot["geometry_digest"],
+    }
+    snapshot = verify(snapshot, require_time=True)
+
+    atomic_write_yaml(args.calibration, snapshot)
+
+    print(f"已从 {source_path} 导入 tracker_camera 与时间偏移至 {args.calibration}")
+    print(f"时间偏移：{offset_s:.9f} s（{offset_s * 1000:.3f} ms）；采用方式：external")
+    print(f"绑定摘要：{snapshot['geometry_digest']}")
+    print("完整 UMI 标定配置校验通过。若 tracker_tcp 由 tracker_camera 推算，请确认其已同步更新。")
+    return args.calibration
+
+
 def main(argv=None):
     """命令失败不覆盖原标定；仅通过质量门后保存新时间结果。"""
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
+            "import-tracker-camera：导入外部 tracker_camera.yaml 中的外参与时间偏移并绑定摘要；"
+            "vive-tcp：基于双 ArUco 标签观测与 T_u_tag_tcp.yaml 计算 Vive Tracker 到 TCP 外参；"
             "table：预热 5 秒后按停稳视角采集，每个视角 15 帧，"
             "完成 15 个独立视角后自动结束并忽略 --duration；"
             "verify-table 默认仍按 --duration 连续采集，可加 --stationary 启用停稳收帧。"
@@ -649,7 +725,16 @@ def main(argv=None):
     )
     parser.add_argument(
         "command",
-        choices=["verify", "time", "table", "verify-table", "vive-table", "verify-vive-table"],
+        choices=[
+            "verify",
+            "time",
+            "import-tracker-camera",
+            "vive-tcp",
+            "table",
+            "verify-table",
+            "vive-table",
+            "verify-vive-table",
+        ],
     )
     parser.add_argument("--calibration", type=Path)
     parser.add_argument("--session-calibration", type=Path)
@@ -659,7 +744,51 @@ def main(argv=None):
     )
     parser.add_argument(
         "--output", type=Path,
-        help="仅用于 vive-table：输出 desk.frame 文件路径（默认 configs/calibration/umi/local/desk.frame）",
+        help=(
+            "用于 vive-table（输出 desk.frame，默认 configs/calibration/umi/local/desk.frame）"
+            "或 vive-tcp（输出 tracker_tcp YAML，默认 configs/calibration/umi/local/tracker_tcp.yaml）"
+        ),
+    )
+    parser.add_argument(
+        "--u-tag-tcp",
+        type=Path,
+        default=None,
+        help="仅用于 vive-tcp：双 tag 坐标系到 TCP 的外参 YAML 路径（默认 configs/calibration/T_u_tag_tcp.yaml）",
+    )
+    parser.add_argument(
+        "--tracker-camera",
+        type=Path,
+        default=None,
+        help="仅用于 vive-tcp：可选外部 tracker_camera.yaml 路径（省略时使用 calibration.yaml 中的 tracker_camera）",
+    )
+    parser.add_argument(
+        "--min-frames",
+        type=int,
+        default=None,
+        help=f"仅用于 vive-tcp：所需最少有效内点帧数（默认 {DEFAULT_MIN_FRAMES}）",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="仅用于 vive-tcp：有效观测帧数上限（收满后提前结束）",
+    )
+    parser.add_argument(
+        "--frame-stride",
+        type=int,
+        default=None,
+        help="仅用于 vive-tcp 离线输入：视频或 MCAP 抽帧步长（默认 1，逐帧处理）",
+    )
+    parser.add_argument(
+        "--image-topic",
+        type=str,
+        default=None,
+        help=f"仅用于 vive-tcp 的 MCAP 输入：压缩图像 topic 名称（默认 {DEFAULT_IMAGE_TOPIC}）",
+    )
+    parser.add_argument(
+        "--apply-calibration",
+        action="store_true",
+        help="仅用于 vive-tcp：同步将标定得到的 tracker_tcp 写入 calibration.yaml 并刷新摘要绑定",
     )
     parser.add_argument(
         "--frame-height", type=float, default=None,
@@ -667,7 +796,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--survive-configfile", type=Path,
-        help="可选 libsurvive 基站配置文件路径（默认 ~/.config/libsurvive/config.json）",
+        help="可选 libsurvive 基站配置文件路径（默认 configs/calibration/lighthouse_config.json）",
     )
     parser.add_argument(
         "--rig-config", type=Path, default=None,
@@ -677,11 +806,19 @@ def main(argv=None):
         "--board-height-m", type=float,
         help="table 必填：标签印刷平面距真实桌面的高度（米，非负有限值）",
     )
-    parser.add_argument("--input", type=Path)
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help=(
+            "import-tracker-camera 外部标定 YAML 路径（默认 configs/calibration/umi/local/tracker_camera.yaml）；"
+            "vive-tcp 离线视频或 ROS2 MCAP 目录/文件路径（省略时实时打开相机采集）；"
+            "或 time 离线观测 JSON 路径"
+        ),
+    )
     parser.add_argument("--capture-output", type=Path)
     parser.add_argument(
-        "--duration", type=float, default=30,
-        help="time/verify-table 的采集时长（秒）；table 忽略此参数",
+        "--duration", type=float, default=None,
+        help="采集时长（秒）：vive-tcp 实时模式默认 5 秒；time/verify-table 默认 30 秒；table 忽略此参数",
     )
     parser.add_argument("--no-preview", action="store_true", help="采集时关闭实时预览")
     parser.add_argument(
@@ -697,14 +834,31 @@ def main(argv=None):
         parser.error("--stationary 仅用于 table 和 verify-table")
     if args.geometry_only and args.command != "verify":
         parser.error("--geometry-only 仅用于 verify")
-    if args.output is not None and args.command != "vive-table":
-        parser.error("--output 仅用于 vive-table")
+    if args.output is not None and args.command not in {"vive-table", "vive-tcp"}:
+        parser.error("--output 仅用于 vive-table 和 vive-tcp")
     if args.survive_frame is not None and args.command != "verify-vive-table":
         parser.error("--survive-frame 仅用于 verify-vive-table")
     if args.frame_height is not None and args.command not in {"vive-table", "verify-vive-table"}:
         parser.error("--frame-height 仅用于 vive-table 和 verify-vive-table")
-    if args.board_height_m is not None and args.command in {"vive-table", "verify-vive-table"}:
+    if args.board_height_m is not None and args.command != "table":
         parser.error("--board-height-m 仅用于 AprilGrid table；vive-table 请使用 --frame-height")
+    if args.command != "vive-tcp" and any(
+        value is not None
+        for value in (
+            args.u_tag_tcp,
+            args.tracker_camera,
+            args.min_frames,
+            args.max_frames,
+            args.frame_stride,
+            args.image_topic,
+        )
+    ):
+        parser.error(
+            "--u-tag-tcp、--tracker-camera、--min-frames、--max-frames、"
+            "--frame-stride 和 --image-topic 仅用于 vive-tcp"
+        )
+    if args.apply_calibration and args.command != "vive-tcp":
+        parser.error("--apply-calibration 仅用于 vive-tcp")
     args.calibration, args.session_calibration = calibration_paths(args)
     try:
         args.survive_configfile, _ = umi_runtime_options(args)
@@ -722,6 +876,16 @@ def main(argv=None):
         except (FileNotFoundError, TypeError, ValueError) as exc:
             parser.error(str(exc))
         return
+    if args.command == "import-tracker-camera":
+        import_tracker_camera_command(args)
+        return
+    if args.command == "vive-tcp":
+        if args.duration is not None and (not np.isfinite(args.duration) or args.duration <= 0):
+            parser.error("vive-tcp 实时采集时长必须为正有限数值")
+        vive_tcp_command(args)
+        return
+    if args.duration is None:
+        args.duration = 30.0
     if args.command != "table" and (
         not np.isfinite(args.duration) or args.duration < 4
     ):
@@ -784,7 +948,4 @@ def main(argv=None):
         snapshot,
     )
     print(json.dumps(snapshot["time"], indent=2))
-    args.calibration.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.calibration.with_suffix(".tmp")
-    temporary.write_text(yaml.safe_dump(snapshot, sort_keys=False))
-    temporary.replace(args.calibration)
+    atomic_write_yaml(args.calibration, snapshot)

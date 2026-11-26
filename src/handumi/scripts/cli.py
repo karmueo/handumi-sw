@@ -19,6 +19,9 @@ class Command:
 
 COMMANDS = {
     ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "校验与执行原生 UMI 标定"),
+    ("calibrate", "import"): Command(
+        "handumi.scripts.calibrate_import", "导入外部相机内参标定文件至 UMI calibration.yaml"
+    ),
     ("doctor",): Command("handumi.scripts.doctor", "Check recording readiness"),
     ("setup",): Command("handumi.scripts.setup.setup_hardware", "Run guided setup"),
     ("setup", "ports"): Command(

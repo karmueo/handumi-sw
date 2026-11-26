@@ -153,6 +153,56 @@ def encode_compressed_image(
     return cdr.to_bytes()
 
 
+def decode_compressed_image(payload: bytes) -> tuple[str, bytes]:
+    """解码 ROS2 XCDR1 小端 ``sensor_msgs/msg/CompressedImage`` 字节流。
+
+    Args:
+        payload: 包含 4 字节 XCDR1 封装头的 CDR 消息字节串。
+
+    Returns:
+        二元组 ``(format_str, image_bytes)``，分别为压缩格式名与原始图像字节串。
+
+    Raises:
+        ValueError: CDR 头部或字段长度无效、消息截断时抛出。
+    """
+    if len(payload) < 16:
+        raise ValueError("CompressedImage CDR 消息长度不足")
+    if payload[0] != 0x00 or payload[1] != 0x01:
+        raise ValueError(f"仅支持小端 XCDR1 封装头，当前为 {payload[:4].hex()}")
+
+    offset = 4  # 跳过 4 字节封装头。
+
+    def _align4(pos: int) -> int:
+        rem = (pos - 4) % 4
+        return pos + (4 - rem if rem else 0)
+
+    def _read_u32(pos: int) -> tuple[int, int]:
+        pos = _align4(pos)
+        if pos + 4 > len(payload):
+            raise ValueError("CompressedImage CDR 数据意外截断")
+        return struct.unpack_from("<I", payload, pos)[0], pos + 4
+
+    # 跳过 builtin_interfaces/Time (int32 sec + uint32 nanosec)。
+    offset = _align4(offset) + 8
+    # 跳过 header.frame_id 字符串（长度含 NUL 终止符）。
+    frame_id_len, offset = _read_u32(offset)
+    if offset + frame_id_len > len(payload):
+        raise ValueError("CompressedImage header.frame_id 长度超出消息边界")
+    offset += frame_id_len
+    # 读取 format 字符串。
+    fmt_len, offset = _read_u32(offset)
+    if offset + fmt_len > len(payload):
+        raise ValueError("CompressedImage format 长度超出消息边界")
+    fmt_raw = payload[offset : offset + fmt_len]
+    fmt = fmt_raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+    offset += fmt_len
+    # 读取 uint8[] data。
+    data_len, offset = _read_u32(offset)
+    if offset + data_len > len(payload):
+        raise ValueError("CompressedImage 图像负载长度超出消息边界")
+    return fmt, payload[offset : offset + data_len]
+
+
 def encode_pose_stamped(
     stamp_ns: int,
     frame_id: str,

@@ -9,6 +9,10 @@ from tempfile import NamedTemporaryFile
 import yaml
 
 from handumi.calibration.umi_table import validate_session
+from handumi.calibration.umi_vive_tcp import (
+    DEFAULT_TRACKER_TCP_OUTPUT as DEFAULT_TRACKER_TCP,
+    DEFAULT_U_TAG_TCP,
+)
 from handumi.calibration.vive_frame import (
     DEFAULT_SURVIVE_FRAME,
     DeskFrame,
@@ -20,7 +24,9 @@ from handumi.tracking.battery import (
 )
 
 DEFAULT_CALIBRATION = Path("configs/calibration/umi/local/calibration.yaml")
+DEFAULT_CAMERA_CALIB = Path("configs/calibration/umi/local/calib.yaml")
 DEFAULT_SESSION = Path("configs/calibration/umi/local/session.yaml")
+DEFAULT_TRACKER_CAMERA = Path("configs/calibration/umi/local/tracker_camera.yaml")
 DEFAULT_RIG_CONFIG = Path("configs/rig.yaml")
 
 
@@ -53,9 +59,11 @@ def _load_umi_rig_section(rig_config: Path | None) -> dict:
 def calibration_paths(args):
     """按命令行、rig、默认路径的优先级返回几何与桌面标定路径。"""
     config = _load_umi_rig_section(_effective_rig_config(args))
+    explicit_calibration = getattr(args, "calibration", None)
+    explicit_session = getattr(args, "session_calibration", None)
     return (
-        args.calibration or Path(config.get("calibration", DEFAULT_CALIBRATION)),
-        args.session_calibration or Path(config.get("session_calibration", DEFAULT_SESSION)),
+        explicit_calibration or Path(config.get("calibration", DEFAULT_CALIBRATION)),
+        explicit_session or Path(config.get("session_calibration", DEFAULT_SESSION)),
     )
 
 
@@ -156,15 +164,28 @@ def resolve_umi_table_source(
     return session_loader(session_path, snapshot, required=required, explicit=False), None
 
 
-def save_session(path, session):
-    """同目录写入临时文件并替换会话，写入失败时保留原文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
+def atomic_write_yaml(path: Path, payload: dict) -> Path:
+    """使用同目录临时文件原子写入 YAML，失败时自动清理临时文件并保留原文件。"""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
     try:
-        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
             temporary = Path(stream.name)
-            stream.write(yaml.safe_dump(session, sort_keys=False))
-        temporary.replace(path)
+            stream.write(yaml.safe_dump(payload, sort_keys=False))
+        temporary.replace(target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+    return target
+
+
+def save_session(path, session):
+    """同目录写入临时文件并替换会话，写入失败时保留原文件。"""
+    atomic_write_yaml(Path(path), session)
