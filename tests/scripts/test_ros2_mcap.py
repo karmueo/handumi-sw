@@ -639,6 +639,9 @@ def test_rerun_viewer_reuses_jpeg_and_caches_static_tracker_children() -> None:
     )
     logged_paths = [call.args[0] for call in stream.log.call_args_list]
     assert "camera" in logged_paths
+    camera_calls = [call for call in stream.log.call_args_list if call.args[0] == "camera"]
+    assert len(camera_calls) == 1
+    assert not camera_calls[0].kwargs.get("static", False)
     assert "tracking/tracker" in logged_paths
     assert "tracking/tracker/axes" in logged_paths
     assert "tracking/tracker/origin" in logged_paths

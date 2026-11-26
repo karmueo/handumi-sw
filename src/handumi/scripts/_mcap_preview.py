@@ -101,10 +101,10 @@ class RerunMcapViewer:
         if jpeg_bytes is None and image is not None:
             jpeg_bytes = encode_preview_jpeg(image)
         if jpeg_bytes is not None:
+            # 相机画面必须按时间轴记录，避免 Rerun 将其当作静态实体缓存导致预览画面停滞。
             self._stream.log(
                 "camera",
                 rr.EncodedImage(contents=jpeg_bytes, media_type="image/jpeg"),
-                static=True,
             )
         if pose_sample is not None and pose_sample.right_tracked:
             pose = pose_sample.right_device_controller_pose
