@@ -182,3 +182,19 @@ def test_status_displays_battery_and_low_battery_warning_without_blocking():
     )
     assert "充电中" in charging_text
     assert "低电量报警" not in charging_text
+
+
+def test_mode_controls_hint_matches_mode():
+    """终端操作提示仅在录制模式展示空格录制说明，避免预览与诊断模式误导。"""
+    from handumi.scripts.umi_capture import _mode_controls_hint
+
+    record_hint = _mode_controls_hint("record")
+    assert "空格开始/保存" in record_hint and "Esc" in record_hint
+
+    visualize_hint = _mode_controls_hint("visualize")
+    assert "预览模式" in visualize_hint and "handumi record" in visualize_hint
+    assert "空格" not in visualize_hint
+
+    doctor_hint = _mode_controls_hint("doctor")
+    assert "检查设备状态" in doctor_hint
+    assert "空格" not in doctor_hint

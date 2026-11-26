@@ -480,6 +480,15 @@ def log_capture_status(viewer, **status):
     )
 
 
+def _mode_controls_hint(mode: str) -> str:
+    """按运行模式返回终端操作提示，避免预览和诊断模式误导用户按空格录制。"""
+    if mode == "record":
+        return "空格开始/保存；Esc 取消/退出；Ctrl+C 退出。无效帧立即丢弃当前段。"
+    if mode == "doctor":
+        return "正在检查设备状态，就绪后自动退出；Ctrl+C 退出。"
+    return "当前为预览模式（不会录制）；在终端按 Esc 或 Ctrl+C 退出。如需录制请运行 handumi record。"
+
+
 def log_live_preview(
     viewer, image, tracking, gripper, healthy, camera_age_s, axis_length=0.08,
     *, session=None, tracker_from_camera=None,
@@ -744,7 +753,7 @@ def main(argv=None, *, mode="record"):
     )
     parser.add_argument(
         "--survive-configfile", type=Path,
-        help="可选 libsurvive 基站配置文件路径（默认 ~/.config/libsurvive/config.json）",
+        help="可选 libsurvive 基站配置文件路径（默认 configs/calibration/lighthouse_config.json）",
     )
     parser.add_argument(
         "--low-battery-percent", type=_parse_low_battery_percent, default=None,
@@ -907,7 +916,7 @@ def main(argv=None, *, mode="record"):
                 info = getattr(dataset, "_handumi_encoding", None)
                 if isinstance(info, dict):
                     encoding_info = info
-            print("空格开始/保存；Esc 取消/退出；Ctrl+C 退出。无效帧立即丢弃当前段。")
+            print(_mode_controls_hint(mode))
             deadline = time.monotonic()
             readiness_deadline = deadline + 10
             while True:
