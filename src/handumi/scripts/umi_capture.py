@@ -210,6 +210,7 @@ def metadata(snapshot, session=None, desk_frame=None):
     if session is not None and desk_frame is not None:
         raise ValueError("不能同时记录 AprilGrid 会话和 Vive desk.frame")
     has_table = session is not None or desk_frame is not None
+    config_digest = geometry_digest(snapshot)
     identity = np.array([0, 0, 0, 0, 0, 0, 1])
     tcp = calibration_to_dict(left=identity, right=pose7(snapshot["tracker_tcp"]))[
         "calibration"
@@ -232,8 +233,8 @@ def metadata(snapshot, session=None, desk_frame=None):
             "source_tool": "handumi",
             "source_gripper": "aruco",
             "tracking_device": "vive",
-            "controller_mount": snapshot["geometry_digest"],
-            "sha256": snapshot["geometry_digest"],
+            "controller_mount": config_digest,
+            "sha256": config_digest,
             **tcp,
         },
         "umi_calibration": snapshot,
@@ -921,7 +922,9 @@ def main(argv=None, *, mode="record"):
                     encoding_info = info
             print(_mode_controls_hint(mode))
             deadline = time.monotonic()
-            readiness_deadline = deadline + 10
+            readiness_deadline = deadline + DOCTOR_READINESS_TIMEOUT_S
+            battery_deadline = deadline + DOCTOR_BATTERY_TIMEOUT_S
+            doctor_ever_healthy = False
             while True:
                 try:
                     now = time.monotonic_ns()
@@ -1097,15 +1100,30 @@ def main(argv=None, *, mode="record"):
                             viewer.flush()
                         break
                     if mode == "doctor":
+                        battery_supported = callable(battery_reader)
+                        battery_ready = (not battery_supported) or (
+                            battery is not None and battery.known
+                        )
+                        if healthy:
+                            doctor_ever_healthy = True
                         print(
                             f"Tracker={tracking.right_tracked}; Battery={format_battery_short(battery)}; "
                             f"ArUco={gripper.valid}; synchronized={healthy}"
                         )
-                        if healthy:
+                        if healthy and battery_ready:
                             break
-                        if time.monotonic() > readiness_deadline:
+                        now_mono = time.monotonic()
+                        if not doctor_ever_healthy and now_mono > readiness_deadline:
                             raise RuntimeError(
                                 "10 秒内设备未达到可录制状态，请检查 Tracker、双标签和同步"
+                            )
+                        if now_mono > battery_deadline:
+                            if healthy and not battery_ready:
+                                raise RuntimeError(
+                                    f"{int(DOCTOR_BATTERY_TIMEOUT_S)} 秒内未收到 Tracker 电量上报，请检查 Vive Tracker 连接状态"
+                                )
+                            raise RuntimeError(
+                                f"{int(DOCTOR_BATTERY_TIMEOUT_S)} 秒内设备未同时满足同步与电量就绪状态，请检查 Tracker、双标签和同步"
                             )
                     loop_end = time.monotonic()
                     deadline = _next_capture_deadline(deadline, loop_end, 30)

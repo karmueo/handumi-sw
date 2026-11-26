@@ -496,3 +496,117 @@ def test_low_battery_alerts_without_discarding_and_forwards_survive_config(
     assert "12%" in terminal and "LHR-LOW" in terminal
     dataset.save_episode.assert_called_once()
     dataset.clear_episode_buffer.assert_not_called()
+
+
+def test_doctor_waits_for_known_battery_before_exiting(tmp_path, monkeypatch, capsys):
+    """doctor 模式在同步就绪但电量仍为 unknown 时继续等待，直到收到有效电量才退出。"""
+    from handumi.tracking.battery import TrackerBatteryStatus
+
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text("{}", encoding="utf-8")
+    battery_sequence = iter([
+        TrackerBatteryStatus(percent=None, charging=None, serial="LHR-DOC"),
+        TrackerBatteryStatus(percent=None, charging=None, serial="LHR-DOC"),
+        TrackerBatteryStatus(percent=82, charging=False, serial="LHR-DOC"),
+    ])
+
+    class FakeDoctorDevice:
+        def __init__(self, *args, **kwargs):
+            self.sequence = 0
+            self.tracker = SimpleNamespace(battery=lambda: next(battery_sequence))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def sample(self, now, *, after_sequence=None):
+            self.sequence += 1
+            stamp = now - 150_000_000
+            image = CameraSample(np.zeros((4, 4, 3), dtype=np.uint8), stamp, self.sequence)
+            pose = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+            tracking = replace(
+                ControllerPairSample.empty("vive"), right_tracked=True,
+                right_pose_valid=True, right_controller_pose=pose, right_tcp_pose=pose.copy(),
+            )
+            gripper = GripperObservation(0.5, True, stamp, self.sequence)
+            return image, tracking, gripper, stamp, True
+
+    monotonic_values = count()
+    monkeypatch.setattr(umi_capture.time, "monotonic", lambda: next(monotonic_values) * 0.5)
+    monkeypatch.setattr(umi_capture.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "metadata", lambda *a, **k: {"recording_device": "vive"})
+    monkeypatch.setattr(umi_capture, "load_session", lambda *a, **k: None)
+    monkeypatch.setattr(umi_capture, "NativeUmi", FakeDoctorDevice)
+
+    umi_capture.main(
+        [
+            "--calibration", str(calibration),
+            "--rig-config", str(tmp_path / "missing-rig.yaml"),
+            "--no-preview",
+        ],
+        mode="doctor",
+    )
+
+    lines = [
+        line for line in capsys.readouterr().out.splitlines()
+        if line.startswith("Tracker=")
+    ]
+    assert len(lines) == 3
+    assert "Battery=unknown; ArUco=True; synchronized=True" in lines[0]
+    assert "Battery=unknown; ArUco=True; synchronized=True" in lines[1]
+    assert "Battery=82%; ArUco=True; synchronized=True" in lines[2]
+
+
+def test_doctor_times_out_when_battery_stays_unknown(tmp_path, monkeypatch):
+    """doctor 模式在同步正常但超过电量超时仍未收到有效电量时报错退出。"""
+    from handumi.tracking.battery import TrackerBatteryStatus
+
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text("{}", encoding="utf-8")
+
+    class FakeUnknownBatteryDevice:
+        def __init__(self, *args, **kwargs):
+            self.sequence = 0
+            self.tracker = SimpleNamespace(
+                battery=lambda: TrackerBatteryStatus(percent=None, charging=None, serial="LHR-DOC")
+            )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def sample(self, now, *, after_sequence=None):
+            self.sequence += 1
+            stamp = now - 150_000_000
+            image = CameraSample(np.zeros((4, 4, 3), dtype=np.uint8), stamp, self.sequence)
+            pose = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+            tracking = replace(
+                ControllerPairSample.empty("vive"), right_tracked=True,
+                right_pose_valid=True, right_controller_pose=pose, right_tcp_pose=pose.copy(),
+            )
+            gripper = GripperObservation(0.5, True, stamp, self.sequence)
+            return image, tracking, gripper, stamp, True
+
+    # 模拟时间从 0 快速推进超过 DOCTOR_BATTERY_TIMEOUT_S。
+    monotonic_values = iter([0.0, 1.0, 5.0, 11.0, 15.0, 21.0, 22.0])
+    monkeypatch.setattr(umi_capture.time, "monotonic", lambda: next(monotonic_values, 25.0))
+    monkeypatch.setattr(umi_capture.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "metadata", lambda *a, **k: {"recording_device": "vive"})
+    monkeypatch.setattr(umi_capture, "load_session", lambda *a, **k: None)
+    monkeypatch.setattr(umi_capture, "NativeUmi", FakeUnknownBatteryDevice)
+
+    with pytest.raises(RuntimeError, match="未收到 Tracker 电量上报"):
+        umi_capture.main(
+            [
+                "--calibration", str(calibration),
+                "--rig-config", str(tmp_path / "missing-rig.yaml"),
+                "--no-preview",
+            ],
+            mode="doctor",
+        )
