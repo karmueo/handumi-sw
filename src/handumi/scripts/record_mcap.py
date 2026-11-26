@@ -670,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--survive-configfile",
         type=Path,
         default=None,
-        help="可选 libsurvive 基站配置文件路径",
+        help="可选 libsurvive 基站配置文件路径（默认 configs/calibration/lighthouse_config.json）",
     )
     frame_group = parser.add_mutually_exclusive_group()
     frame_group.add_argument(

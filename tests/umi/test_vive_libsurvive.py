@@ -18,9 +18,12 @@ from handumi.calibration.umi_table import (
     validate_session,
 )
 from handumi.tracking._libsurvive import (
+    DEFAULT_SURVIVE_CONFIGFILE,
+    LibsurviveBackend,
     SurviveStepSample,
     _bind_library,
     find_handumi_survive_library,
+    resolve_survive_configfile_path,
     survive_pose_to_pose7,
 )
 from handumi.tracking.battery import (
@@ -407,3 +410,61 @@ def test_native_wrapper_library_can_be_loaded_if_built(monkeypatch, tmp_path):
         assert callable(lib.handumi_survive_open)
         assert callable(lib.handumi_survive_step)
         assert callable(lib.handumi_survive_close)
+
+
+def test_default_survive_configfile_resolves_to_project_calibration_dir(monkeypatch, tmp_path):
+    """未指定 configfile 时默认解析到项目 configs/calibration/lighthouse_config.json 绝对路径。"""
+    assert DEFAULT_SURVIVE_CONFIGFILE == Path("configs/calibration/lighthouse_config.json")
+    repo_root = Path(__file__).resolve().parents[2]
+    expected = (repo_root / "configs/calibration/lighthouse_config.json").resolve()
+
+    assert resolve_survive_configfile_path(None) == expected
+    assert resolve_survive_configfile_path("") == expected
+
+    # 从非仓库根目录调用时，仍能回退定位到仓库内的 configs/calibration/lighthouse_config.json。
+    monkeypatch.chdir(tmp_path)
+    assert resolve_survive_configfile_path(None) == expected
+
+    # 相对路径会展开为绝对路径，避免原生 libsurvive 拼接到 ~/.config/libsurvive/ 下。
+    rel = Path("nested/custom_lighthouse.json")
+    assert resolve_survive_configfile_path(rel) == (tmp_path / rel).resolve()
+
+
+def test_libsurvive_backend_open_passes_resolved_configfile(monkeypatch, tmp_path):
+    """LibsurviveBackend.open 默认及显式传参时均向底层传递绝对路径并创建父目录。"""
+    recorded_calls = []
+
+    class _FakeCLib:
+        def handumi_survive_open(self, serial, configfile, lock_scene, verbosity, err_buf, err_size):
+            recorded_calls.append(("open", serial, configfile, lock_scene, verbosity))
+            return 101
+
+        def handumi_survive_close(self, handle):
+            recorded_calls.append(("close", handle))
+
+    monkeypatch.chdir(tmp_path)
+    backend = LibsurviveBackend()
+    backend._lib = _FakeCLib()
+
+    backend.open("")
+    expected_default = resolve_survive_configfile_path(None)
+    assert recorded_calls[0] == (
+        "open",
+        None,
+        str(expected_default).encode("utf-8"),
+        0,
+        0,
+    )
+    backend.close()
+
+    custom_rel = Path("sub/lighthouse.json")
+    backend.open("LHR-01", configfile=custom_rel, lock_scene=True, verbosity=2)
+    assert (tmp_path / "sub").is_dir()
+    assert recorded_calls[2] == (
+        "open",
+        b"LHR-01",
+        str((tmp_path / custom_rel).resolve()).encode("utf-8"),
+        1,
+        2,
+    )
+    backend.close()

@@ -17,6 +17,7 @@ _ENV_LIBRARY_PATH = "HANDUMI_SURVIVE_LIB"
 _DEFAULT_RELATIVE_LIB = Path(
     "external_dependencies/libsurvive/build/handumi_survive/libhandumi_survive.so"
 )
+DEFAULT_SURVIVE_CONFIGFILE = Path("configs/calibration/lighthouse_config.json")
 
 
 class _CHandumiSurviveSample(ctypes.Structure):
@@ -105,6 +106,28 @@ def find_handumi_survive_library(explicit_path: str | Path | None = None) -> Pat
         f"（已检查：{searched}）。请先运行 `bash install.sh --device vive` 构建原生库，"
         f"或通过环境变量 {_ENV_LIBRARY_PATH} 指定动态库路径。"
     )
+
+
+def resolve_survive_configfile_path(
+    configfile: str | Path | None = None,
+) -> Path:
+    """解析 libsurvive 基站配置文件的绝对路径，默认指向项目内的 lighthouse_config.json。
+
+    原生 libsurvive 在接收到首字符为字母的相对路径时会拼接到 ``~/.config/libsurvive/`` 下，
+    因此此处统一展开用户目录并转为绝对路径，确保读写预期文件。
+    """
+    if configfile is not None and str(configfile).strip():
+        return Path(configfile).expanduser().resolve()
+
+    cwd_candidate = Path.cwd() / DEFAULT_SURVIVE_CONFIGFILE
+    if (Path.cwd() / "configs" / "calibration").is_dir():
+        return cwd_candidate.resolve()
+
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "configs" / "calibration").is_dir():
+            return (parent / DEFAULT_SURVIVE_CONFIGFILE).resolve()
+
+    return cwd_candidate.resolve()
 
 
 def _bind_library(library_path: Path) -> ctypes.CDLL:
@@ -197,7 +220,9 @@ class LibsurviveBackend:
 
         err_buf = ctypes.create_string_buffer(_ERROR_BUFFER_SIZE)
         serial_bytes = serial.encode("utf-8") if serial else None
-        config_bytes = str(configfile).encode("utf-8") if configfile else None
+        resolved_config = resolve_survive_configfile_path(configfile)
+        resolved_config.parent.mkdir(parents=True, exist_ok=True)
+        config_bytes = str(resolved_config).encode("utf-8")
         frame_bytes = str(frame_file).encode("utf-8") if frame_file else None
         if frame_bytes is not None:
             if not hasattr(self._lib, "handumi_survive_open_with_frame"):
@@ -272,8 +297,10 @@ class LibsurviveBackend:
 
 
 __all__ = [
+    "DEFAULT_SURVIVE_CONFIGFILE",
     "LibsurviveBackend",
     "SurviveStepSample",
     "find_handumi_survive_library",
+    "resolve_survive_configfile_path",
     "survive_pose_to_pose7",
 ]

@@ -43,7 +43,7 @@ umi:
   # UMI 设备放平到桌面时，所安装的 Vive Tracker 底部距离桌面的固定垂直高度（单位：米；178 mm = 0.178 m）。
   # 运行 handumi calibrate umi vive-table 时默认采用此高度，命令行 --frame-height 可临时覆盖。
   vive_table_height_m: 0.178
-  # 可选：显式指定 libsurvive 基站标定配置路径（默认 ~/.config/libsurvive/config.json）。
-  # survive_configfile: ~/.config/libsurvive/config.json
+  # 可选：显式指定 libsurvive 基站标定配置路径（默认 configs/calibration/lighthouse_config.json）。
+  # survive_configfile: configs/calibration/lighthouse_config.json
   # 可选：Tracker 低电量报警阈值（0-100 整数，默认 15；0 表示关闭报警）。
   # low_battery_percent: 15
