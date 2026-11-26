@@ -1,4 +1,4 @@
-"""校验独立 UMI 几何与硬件配置，维护配置摘要并绑定原生采集链路。"""
+"""校验独立 UMI 几何与硬件配置，计算配置指纹并绑定原生采集链路。"""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def transform(value):
 
 
 def digest(value):
-    """计算标定内容摘要，用于防止时间结果与几何配置混用。"""
+    """计算配置或会话内容的 SHA-256 摘要，用于下游元数据指纹与会话身份校验。"""
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
@@ -195,8 +195,8 @@ def estimator(snapshot):
 
 
 def verify(snapshot, *, require_time=True):
-    """核对独立标定配置及时间结果的绑定；无有效时间标定时禁止正式采集。"""
-    payload, normalized = geometry_payload(snapshot)
+    """核对独立标定配置及时间结果有效性；无有效时间标定时禁止正式采集。"""
+    _, normalized = geometry_payload(snapshot)
     _validate_camera_fields(normalized)
     if "tracker_camera" not in normalized or "tracker_tcp" not in normalized:
         raise ValueError("缺少外参矩阵 tracker_camera 或 tracker_tcp")
@@ -205,18 +205,15 @@ def verify(snapshot, *, require_time=True):
     _validate_gripper_fields(normalized)
     estimator(normalized)
 
-    expected = digest(payload)
-    recorded_digest = normalized.get("geometry_digest")
+    # 静默剔除历史配置或 time 中残留的 geometry_digest，兼容旧文件且不再落盘。
+    normalized.pop("geometry_digest", None)
+    timing = normalized.get("time")
+    if isinstance(timing, dict):
+        timing.pop("geometry_digest", None)
+
     if require_time:
-        if recorded_digest is not None and recorded_digest != expected:
-            raise ValueError("几何或设备配置已变化，需要重新执行时间标定")
-        timing = normalized.get("time") or {}
-        if (
-            not isinstance(timing, dict)
-            or not timing.get("accepted")
-            or timing.get("geometry_digest") != expected
-        ):
-            raise ValueError("缺少与当前配置绑定且通过验收的时间标定")
+        if not isinstance(timing, dict) or timing.get("accepted") is not True:
+            raise ValueError("缺少通过验收的时间标定")
         offset_s = timing.get("offset_s", float("nan"))
         if (
             isinstance(offset_s, bool)
@@ -224,13 +221,5 @@ def verify(snapshot, *, require_time=True):
             or not np.isfinite(offset_s)
         ):
             raise ValueError("时间偏移无效")
-    else:
-        timing = normalized.get("time")
-        if timing is not None and (
-            not isinstance(timing, dict) or timing.get("geometry_digest") != expected
-        ):
-            # 几何配置变更后丢弃过期的时间标定，避免重标定或预览误用旧偏移。
-            normalized["time"] = None
 
-    normalized["geometry_digest"] = expected
     return normalized

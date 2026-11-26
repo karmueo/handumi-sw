@@ -11,7 +11,7 @@ import pytest
 import yaml
 from scipy.spatial.transform import Rotation
 
-from handumi.calibration.umi import geometry_digest, verify
+from handumi.calibration.umi import verify
 from handumi.calibration.umi_vive_tcp import (
     DEFAULT_GRIPPER_ARUCO,
     DualTagObservation,
@@ -452,15 +452,12 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
 
 
 def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsys):
-    """实时相机采集模式结合 --apply-calibration 更新 tracker_tcp 并自动刷新有效时间绑定。"""
+    """实时相机采集模式结合 --apply-calibration 更新 tracker_tcp 并保留原有有效时间标定。"""
     snapshot = _make_snapshot(width=640, height=480, distortion=[0.0, 0.0, 0.0, 0.0])
-    digest_before = geometry_digest(snapshot)
-    snapshot["geometry_digest"] = digest_before
     snapshot["time"] = {
         "accepted": True,
         "acceptance": "external",
         "offset_s": -0.0398,
-        "geometry_digest": digest_before,
     }
     calibration_path = tmp_path / "calibration.yaml"
     calibration_path.write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding="utf-8")
@@ -531,12 +528,12 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
     assert fake_camera.connected and fake_camera.disconnected
 
     out_text = capsys.readouterr().out
-    assert "已自动刷新 time.geometry_digest" in out_text
+    assert "已保留原有时间标定" in out_text
 
     updated_cal = yaml.safe_load(calibration_path.read_text(encoding="utf-8"))
     verified = verify(updated_cal, require_time=True)
-    assert verified["geometry_digest"] != digest_before
-    assert verified["time"]["geometry_digest"] == verified["geometry_digest"]
+    assert "geometry_digest" not in updated_cal
+    assert "geometry_digest" not in updated_cal["time"]
     assert verified["time"]["offset_s"] == pytest.approx(-0.0398)
     applied_mat = np.asarray(verified["tracker_tcp"], dtype=np.float64)
     assert float(np.linalg.norm(applied_mat[:3, 3] - gt_tracker_tcp[:3, 3]) * 1000.0) < 6.0

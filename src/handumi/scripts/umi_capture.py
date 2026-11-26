@@ -25,7 +25,7 @@ from handumi.calibration.control_tcp import (
     ControllerTcpCalibration,
     calibration_to_dict,
 )
-from handumi.calibration.umi import estimator, pose7, verify
+from handumi.calibration.umi import estimator, geometry_digest, pose7, verify
 from handumi.calibration.umi_table import session_core
 from handumi.calibration.vive_frame import desk_frame_metadata
 from handumi.cameras.opencv import CameraFrameUnavailable, OpenCVCameraDevice
@@ -71,6 +71,9 @@ from handumi.tracking.battery import (
     parse_low_battery_percent,
 )
 from handumi.tracking.vive import ViveTrackingProvider
+
+DOCTOR_READINESS_TIMEOUT_S = 10.0  # 诊断模式下等待追踪、双标签和同步就绪的超时秒数。
+DOCTOR_BATTERY_TIMEOUT_S = 20.0  # 诊断模式下等待 Tracker 上报有效电量的总超时秒数（覆盖约 10 秒心跳周期）。
 
 
 @dataclass(frozen=True)

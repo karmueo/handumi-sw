@@ -9,7 +9,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
-from handumi.calibration.umi import digest, pose7
+from handumi.calibration.umi import pose7
 from handumi.cameras.base import CameraSample
 from handumi.dataset.reader import load_raw_episode
 from handumi.grippers.base import GripperObservation
@@ -38,13 +38,10 @@ def snapshot():
             "left_finger_tag_id": 0,
             "right_finger_tag_id": 1,
         },
-        "time": None,
-    }
-    value["geometry_digest"] = digest({k: v for k, v in value.items() if k != "time"})
-    value["time"] = {
-        "accepted": True,
-        "offset_s": 0,
-        "geometry_digest": value["geometry_digest"],
+        "time": {
+            "accepted": True,
+            "offset_s": 0,
+        },
     }
     return value
 
@@ -294,10 +291,6 @@ def test_convert_resolves_bound_tool_and_robot_calibrations(identity_key, identi
 
     profile = snapshot()
     profile["tracker_tcp"][0][3] = 0.125
-    profile["geometry_digest"] = digest(
-        {k: v for k, v in profile.items() if k not in ("time", "geometry_digest")}
-    )
-    profile["time"]["geometry_digest"] = profile["geometry_digest"]
     source_info = {"handumi": metadata(profile)}
     source_calibration = source_info["handumi"]["controller_tcp_calibration"]
     source_calibration.pop("source_tool")

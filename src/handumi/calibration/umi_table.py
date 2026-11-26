@@ -53,17 +53,15 @@ def session_core(session):
 
 
 def validate_session(session, snapshot, *, require_verified=True):
-    """校验桌面会话、几何/时间绑定和独立验证状态；失败抛出 ValueError。"""
+    """校验桌面会话、设备追踪后端和独立验证状态；失败抛出 ValueError。"""
     verify(snapshot)
     if not isinstance(session, dict) or session.get("schema") != "umi_table_session_v1":
         raise ValueError("缺少有效的 Vive 桌面标定，请运行 calibrate umi table")
     if (
         session.get("tracking_device") != "vive"
         or session.get("tracking_origin") != TRACKING_ORIGIN
-        or session.get("geometry_digest") != snapshot["geometry_digest"]
-        or session.get("time_digest") != digest(snapshot["time"])
     ):
-        raise ValueError("桌面标定与当前设备、追踪后端、几何或时间标定不一致，需要重新标定")
+        raise ValueError("桌面标定与当前设备或追踪后端不一致，需要重新标定")
     if (
         not session.get("session_id")
         or session.get("board") != BOARD_SPEC
@@ -83,10 +81,6 @@ def validate_session(session, snapshot, *, require_verified=True):
 
 def _observations(data, snapshot):
     """检查同步观测、板几何与多视角覆盖，返回原始设备相机和板位姿。"""
-    if data.get("geometry_digest") != snapshot["geometry_digest"]:
-        raise ValueError("桌面观测与几何标定不一致")
-    if data.get("time_digest") != digest(snapshot["time"]):
-        raise ValueError("桌面观测与时间标定不一致")
     poses = np.asarray(data["tracker_poses"], float)
     observations = data["observations"]
     times = np.asarray(data["camera_times"], float)
@@ -184,8 +178,7 @@ def solve_table(data, snapshot, height_m):
         "created_at": datetime.now(UTC).isoformat(),
         "tracking_device": "vive",
         "tracking_origin": TRACKING_ORIGIN,
-        "geometry_digest": snapshot["geometry_digest"],
-        "time_digest": digest(snapshot["time"]), "board": deepcopy(BOARD_SPEC),
+        "board": deepcopy(BOARD_SPEC),
         "board_height_m": float(height_m), "frame_convention": FRAME_CONVENTION,
         "table_from_device": np.linalg.inv(device_board @ board_table).tolist(),
         "solve_metrics": metrics,

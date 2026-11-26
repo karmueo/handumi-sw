@@ -173,7 +173,6 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     snapshot = {
         "intrinsics": [1, 1, 0, 0],
         "distortion": [0] * 4,
-        "geometry_digest": "g",
     }
 
     preview_data = calibrate_umi.collect(snapshot, 0.016)
@@ -231,9 +230,8 @@ def test_preview_disconnects_when_device_open_fails(monkeypatch):
 def test_time_command_no_preview_and_offline(monkeypatch, tmp_path, offline):
     """无预览采集和离线重算均不会打开预览或额外设备。"""
     calibration = tmp_path / "calibration.yaml"
-    calibration.write_text(yaml.safe_dump({"geometry_digest": "g"}))
+    calibration.write_text(yaml.safe_dump({"schema": "umi_calibration_v1"}))
     data = {
-        "geometry_digest": "g",
         "camera_times": [],
         "observations": [],
         "tracker_times": [],

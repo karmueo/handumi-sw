@@ -1,4 +1,4 @@
-"""验证独立 UMI 标定配置校验、实时摘要计算与时间标定失效规则。"""
+"""验证独立 UMI 标定配置校验、手动编辑兼容性与向后兼容规则。"""
 
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import yaml
 
-from handumi.calibration.umi import geometry_digest, verify
+from handumi.calibration.umi import verify
 from handumi.scripts import calibrate_import, calibrate_umi, cli
 
 
@@ -36,14 +36,14 @@ def _minimal_config():
     }
 
 
-def test_manual_config_verifies_geometry_and_invalidates_stale_time():
-    """手写配置无需预先计算摘要；几何变动后旧时间标定自动失效。"""
+def test_manual_config_verifies_and_allows_manual_edits():
+    """手写配置无需摘要；手动修改参数或携带历史残留摘要均可通过校验且不落盘摘要。"""
     raw = _minimal_config()
     checked = verify(raw, require_time=False)
     assert checked["fps"] == 30
     assert checked["fourcc"] == "MJPG"
     assert checked["time"] is None
-    assert checked["geometry_digest"] == geometry_digest(raw)
+    assert "geometry_digest" not in checked
 
     with pytest.raises(ValueError, match="时间标定"):
         verify(checked)
@@ -51,20 +51,34 @@ def test_manual_config_verifies_geometry_and_invalidates_stale_time():
     checked["time"] = {
         "accepted": True,
         "offset_s": -0.02,
-        "geometry_digest": checked["geometry_digest"],
     }
     verified = verify(checked)
     assert verified["time"]["offset_s"] == -0.02
+    assert "geometry_digest" not in verified
 
-    # 模拟用户修改硬件或几何参数，未重跑时间标定。
+    # 模拟用户手动修改硬件或几何参数，无需重跑时间标定即可通过校验。
     verified["fps"] = 60
-    with pytest.raises(ValueError, match="配置已变化"):
-        verify(verified)
+    verified["camera_device"] = 2
+    reverified = verify(verified)
+    assert reverified["fps"] == 60
+    assert reverified["camera_device"] == 2
+    assert reverified["time"]["offset_s"] == -0.02
+    assert "geometry_digest" not in reverified
 
-    # require_time=False（用于预检或重做时间标定）会清除过期时间结果。
-    rechecked = verify(verified, require_time=False)
-    assert rechecked["time"] is None
-    assert rechecked["geometry_digest"] != checked["geometry_digest"]
+    # 兼容历史配置文件中残留的顶层 geometry_digest 与 time.geometry_digest，且返回时自动剔除。
+    legacy = {
+        **reverified,
+        "geometry_digest": "legacy_stale_digest",
+        "time": {
+            "accepted": True,
+            "offset_s": -0.02,
+            "geometry_digest": "legacy_stale_digest",
+        },
+    }
+    compat = verify(legacy)
+    assert "geometry_digest" not in compat
+    assert "geometry_digest" not in compat["time"]
+    assert compat["time"]["offset_s"] == -0.02
 
 
 @pytest.mark.parametrize(
@@ -131,18 +145,16 @@ def test_cli_verify_geometry_only_and_full_verify(tmp_path, capsys):
     with pytest.raises(ValueError, match="时间标定"):
         calibrate_umi.main(["verify", "--calibration", str(calibration)])
 
-    # 写入绑定时间结果后完整 verify 通过。
-    digest_value = geometry_digest(cfg)
-    cfg["geometry_digest"] = digest_value
-    cfg["time"] = {"accepted": True, "offset_s": 0.015, "geometry_digest": digest_value}
+    # 写入有效时间结果后完整 verify 通过。
+    cfg["time"] = {"accepted": True, "offset_s": 0.015}
     calibration.write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定绑定检查通过" in capsys.readouterr().out
+    assert "几何与时间标定检查通过" in capsys.readouterr().out
 
 
 def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsys):
-    """import-tracker-camera 导入外部外参与时间偏移并绑定摘要，随后完整 verify 通过。"""
+    """import-tracker-camera 导入外部外参与时间偏移，随后完整 verify 通过且不写回摘要。"""
     calibration = tmp_path / "calibration.yaml"
     external_file = tmp_path / "tracker_camera.yaml"
     cfg = _minimal_config()
@@ -179,30 +191,20 @@ def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsy
 
     saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
     assert np.allclose(saved["tracker_camera"], external_matrix)
+    assert "geometry_digest" not in saved
     assert saved["time"]["accepted"] is True
     assert saved["time"]["acceptance"] == "external"
     assert saved["time"]["offset_s"] == pytest.approx(external_offset_s)
-    assert saved["time"]["geometry_digest"] == saved["geometry_digest"]
+    assert "geometry_digest" not in saved["time"]
 
     calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定绑定检查通过" in capsys.readouterr().out
+    assert "几何与时间标定检查通过" in capsys.readouterr().out
 
-    # 修改几何项后原绑定失效；重新导入可恢复通过。
+    # 手动修改几何或设备项后无需重新导入即可通过 verify。
     saved["fps"] = 60
     calibration.write_text(yaml.safe_dump(saved, sort_keys=False), encoding="utf-8")
-    with pytest.raises(ValueError, match="配置已变化"):
-        calibrate_umi.main(["verify", "--calibration", str(calibration)])
-
-    calibrate_umi.main(
-        [
-            "import-tracker-camera",
-            "--input",
-            str(external_file),
-            "--calibration",
-            str(calibration),
-        ]
-    )
     calibrate_umi.main(["verify", "--calibration", str(calibration)])
+    assert "几何与时间标定检查通过" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -274,18 +276,15 @@ def test_cli_import_tracker_camera_missing_source_raises(tmp_path):
 
 
 def test_cli_calibrate_import_updates_intrinsics_distortion_and_resolution(tmp_path, capsys):
-    """handumi calibrate import 导入 cam0 鱼眼内参、畸变与分辨率并刷新摘要。"""
+    """handumi calibrate import 导入 cam0 鱼眼内参、畸变与分辨率并保留有效时间偏移。"""
     calibration = tmp_path / "calibration.yaml"
     calib_file = tmp_path / "calib.yaml"
 
     cfg = _minimal_config()
-    digest_before = geometry_digest(cfg)
-    cfg["geometry_digest"] = digest_before
     cfg["time"] = {
         "accepted": True,
         "acceptance": "external",
         "offset_s": -0.02,
-        "geometry_digest": digest_before,
     }
     calibration.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 
@@ -311,32 +310,20 @@ def test_cli_calibrate_import_updates_intrinsics_distortion_and_resolution(tmp_p
     )
     out = capsys.readouterr().out
     assert "节点：cam0" in out
-    assert "原时间偏移绑定已失效" in out
+    assert "几何与硬件配置校验通过" in out
 
     saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
     assert saved["intrinsics"] == pytest.approx([601.35, 601.20, 908.37, 533.27])
     assert saved["distortion"] == pytest.approx([0.2266, 0.5028, -0.4819, 0.1765])
     assert saved["resolution"] == [1920, 1080]
-    assert saved["time"] is None
-    assert saved["geometry_digest"] != digest_before
+    assert saved["time"]["accepted"] is True
+    assert saved["time"]["offset_s"] == pytest.approx(-0.02)
+    assert "geometry_digest" not in saved
 
     calibrate_umi.main(["verify", "--geometry-only", "--calibration", str(calibration)])
     assert "几何与硬件配置检查通过" in capsys.readouterr().out
-
-    # 绑定时间后使用相同内参重复导入，应保留有效 time 绑定。
-    saved["time"] = {
-        "accepted": True,
-        "acceptance": "external",
-        "offset_s": -0.03,
-        "geometry_digest": saved["geometry_digest"],
-    }
-    calibration.write_text(yaml.safe_dump(saved, sort_keys=False), encoding="utf-8")
-
-    calibrate_import.main([str(calib_file), "--calibration", str(calibration)])
-    re_saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
-    assert re_saved["time"]["accepted"] is True
-    assert re_saved["time"]["offset_s"] == pytest.approx(-0.03)
-    assert re_saved["time"]["geometry_digest"] == re_saved["geometry_digest"]
+    calibrate_umi.main(["verify", "--calibration", str(calibration)])
+    assert "几何与时间标定检查通过" in capsys.readouterr().out
 
 
 def test_cli_calibrate_import_supports_camera_key_flat_json_and_optional_resolution(

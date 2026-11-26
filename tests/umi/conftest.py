@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from handumi.calibration.umi import digest, pose7
+from handumi.calibration.umi import pose7
 from handumi.calibration.umi_table import solve_table, verify_table
 
 
@@ -29,10 +29,8 @@ def table_setup():
             "marker_size_mm": 16, "dictionary_name": "DICT_4X4_50",
             "left_finger_tag_id": 0, "right_finger_tag_id": 1,
         },
-        "time": None,
+        "time": {"accepted": True, "offset_s": 0.02},
     }
-    profile["geometry_digest"] = digest({k: v for k, v in profile.items() if k != "time"})
-    profile["time"] = {"accepted": True, "offset_s": 0.02, "geometry_digest": profile["geometry_digest"]}
     device_board = np.eye(4)
     device_board[:3, :3] = Rotation.from_euler("xyz", [170, 7, 22], degrees=True).as_matrix()
     device_board[:3, 3] = [0.05, 0.12, 1.2]
@@ -43,8 +41,7 @@ def table_setup():
     ])
     data = {
         "camera_times": np.linspace(0, 8, 40).tolist(), "tracker_poses": [],
-        "observations": [], "geometry_digest": profile["geometry_digest"],
-        "time_digest": digest(profile["time"]),
+        "observations": [],
     }
     for index in range(40):
         tracker = np.eye(4)

@@ -313,7 +313,6 @@ def solve_time(
     return {
         "accepted": True,
         "offset_s": float(result.x[6]),
-        "geometry_digest": snapshot["geometry_digest"],
         "median_px": float(median),
         "p95_px": float(p95),
         "position_rmse_m": position_rmse,

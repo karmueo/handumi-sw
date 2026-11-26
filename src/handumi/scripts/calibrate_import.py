@@ -181,10 +181,6 @@ def import_camera_calibration(args) -> Path:
     if not isinstance(raw_snapshot, dict):
         raise TypeError("UMI 标定配置必须为 YAML 映射对象")
 
-    had_valid_time = (
-        isinstance(raw_snapshot.get("time"), dict)
-        and raw_snapshot["time"].get("accepted") is True
-    )
     updated = deepcopy(raw_snapshot)
     updated["intrinsics"] = imported["intrinsics"]
     updated["distortion"] = imported["distortion"]
@@ -205,14 +201,7 @@ def import_camera_calibration(args) -> Path:
         )
     print(f"内参 [fx, fy, cx, cy]：{checked['intrinsics']}")
     print(f"鱼眼畸变 [k1, k2, k3, k4]：{checked['distortion']}")
-    print(f"几何摘要：{checked['geometry_digest']}")
-    if had_valid_time and checked.get("time") is None:
-        print(
-            "注意：内参或分辨率变更导致原时间偏移绑定已失效，请重新执行 "
-            "handumi calibrate umi import-tracker-camera（或 handumi calibrate umi time）。"
-        )
-    else:
-        print("几何与硬件配置校验通过；可运行 handumi calibrate umi verify --geometry-only 复核。")
+    print("几何与硬件配置校验通过；可运行 handumi calibrate umi verify 复核。")
     return calibration_path
 
 

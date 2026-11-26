@@ -12,7 +12,7 @@ import numpy as np
 import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
-from handumi.calibration.umi import digest, transform, verify
+from handumi.calibration.umi import transform, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
 from handumi.calibration.umi_time import detect_board_details, solve_time
 from handumi.calibration.umi_vive_tcp import DEFAULT_IMAGE_TOPIC, DEFAULT_MIN_FRAMES
@@ -202,7 +202,6 @@ def collect(snapshot, duration, *, preview=True, survive_configfile=None):
         "tracker_times": [stamp / 1e9 for stamp in stamps],
         "tracker_poses": [tracks[stamp][0] for stamp in stamps],
         "tracker_valid": [tracks[stamp][1] for stamp in stamps],
-        "geometry_digest": snapshot["geometry_digest"],
     }
 
 
@@ -246,8 +245,6 @@ def collect_table(
     distortion = np.array(snapshot["distortion"], float)
     data = {
         "camera_times": [], "observations": [], "tracker_poses": [],
-        "geometry_digest": snapshot["geometry_digest"],
-        "time_digest": digest(snapshot["time"]),
     }
     if diagnostics is not None:
         diagnostics.data = data
@@ -697,7 +694,6 @@ def import_tracker_camera_command(args) -> Path:
         "accepted": True,
         "acceptance": "external",
         "offset_s": offset_s,
-        "geometry_digest": snapshot["geometry_digest"],
     }
     snapshot = verify(snapshot, require_time=True)
 
@@ -705,7 +701,6 @@ def import_tracker_camera_command(args) -> Path:
 
     print(f"已从 {source_path} 导入 tracker_camera 与时间偏移至 {args.calibration}")
     print(f"时间偏移：{offset_s:.9f} s（{offset_s * 1000:.3f} ms）；采用方式：external")
-    print(f"绑定摘要：{snapshot['geometry_digest']}")
     print("完整 UMI 标定配置校验通过。若 tracker_tcp 由 tracker_camera 推算，请确认其已同步更新。")
     return args.calibration
 
@@ -715,7 +710,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "import-tracker-camera：导入外部 tracker_camera.yaml 中的外参与时间偏移并绑定摘要；"
+            "import-tracker-camera：导入外部 tracker_camera.yaml 中的外参与时间偏移；"
             "vive-tcp：基于双 ArUco 标签观测与 T_u_tag_tcp.yaml 计算 Vive Tracker 到 TCP 外参；"
             "table：预热 5 秒后按停稳视角采集，每个视角 15 帧，"
             "完成 15 个独立视角后自动结束并忽略 --duration；"
@@ -918,14 +913,11 @@ def main(argv=None):
             print(
                 f"Tracker：自动绑定单台 Vive Tracker；"
                 f"相机：ID={snapshot['camera_device']}（/dev/video{snapshot['camera_device']}）；"
-                f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}；"
-                f"摘要：{snapshot['geometry_digest']}"
+                f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
             )
-            if isinstance(raw_snapshot, dict) and raw_snapshot.get("time") is not None and snapshot.get("time") is None:
-                print("注意：检测到几何或设备配置已变更，原有时间标定已失效，请重新运行 handumi calibrate umi time。")
-            print("几何与硬件配置检查通过；时间标定前请确认实物安装，随后运行 handumi calibrate umi time。")
+            print("几何与硬件配置检查通过；如需标定时间偏移，请确认实物安装后运行 handumi calibrate umi time。")
         else:
-            print("几何与时间标定绑定检查通过；实物安装仍需按操作文档核验。")
+            print("几何与时间标定检查通过；实物安装仍需按操作文档核验。")
         return
     if args.duration < 4:
         parser.error("采集至少需要 4 秒")
@@ -937,8 +929,6 @@ def main(argv=None):
         if args.input
         else collect(snapshot, args.duration, **collect_kwargs)
     )
-    if data.get("geometry_digest") != snapshot["geometry_digest"]:
-        raise ValueError("标定观测与当前设备配置不一致")
     if args.capture_output:
         args.capture_output.parent.mkdir(parents=True, exist_ok=True)
         args.capture_output.write_text(json.dumps(data))

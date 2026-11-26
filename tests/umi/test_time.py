@@ -65,7 +65,6 @@ def fixture_data(offset=0.025, stationary=False, uniform=False):
         "tracker_camera": np.eye(4).tolist(),
         "intrinsics": [600, 600, 960, 540],
         "distortion": [0] * 4,
-        "geometry_digest": "test",
     }
     return (
         camera_times,

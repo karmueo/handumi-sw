@@ -531,7 +531,6 @@ def vive_tcp_command(args, *, camera=None) -> Path:
     )
 
     if getattr(args, "apply_calibration", False):
-        old_digest = snapshot["geometry_digest"]
         old_time = raw_snapshot.get("time")
         updated = deepcopy(raw_snapshot)
         updated["tracker_tcp"] = solution.tracker_tcp.tolist()
@@ -541,31 +540,31 @@ def vive_tcp_command(args, *, camera=None) -> Path:
         if tracker_camera_arg is not None:
             updated["tracker_camera"] = tracker_camera.tolist()
 
-        checked = verify(updated, require_time=False)
-        time_rebound = False
+        time_preserved = False
         if (
             not tracker_camera_changed
             and isinstance(old_time, dict)
             and old_time.get("accepted") is True
-            and old_time.get("geometry_digest") == old_digest
         ):
-            rebound_time = deepcopy(old_time)
-            rebound_time["geometry_digest"] = checked["geometry_digest"]
-            checked["time"] = rebound_time
-            checked = verify(checked, require_time=True)
-            time_rebound = True
+            updated["time"] = deepcopy(old_time)
+            checked = verify(updated, require_time=True)
+            time_preserved = True
+        else:
+            if tracker_camera_changed:
+                updated["time"] = None
+            checked = verify(updated, require_time=False)
 
         atomic_write_yaml(args.calibration, checked)
-        print(f"已同步更新 {args.calibration} 中的 tracker_tcp（新摘要：{checked['geometry_digest']}）")
-        if time_rebound:
-            print("已自动刷新 time.geometry_digest，完整 UMI 标定配置校验通过。")
+        print(f"已同步更新 {args.calibration} 中的 tracker_tcp")
+        if time_preserved:
+            print("已保留原有时间标定，完整 UMI 标定配置校验通过。")
         else:
             print(
-                "注意：当前 calibration.yaml 尚未绑定有效时间偏移（或 tracker_camera 已变更），"
-                "请执行 handumi calibrate umi import-tracker-camera 完成时间绑定。"
+                "注意：当前 calibration.yaml 尚未包含有效时间偏移（或 tracker_camera 已变更），"
+                "请执行 handumi calibrate umi import-tracker-camera 完成时间标定或导入。"
             )
     else:
         print(
-            "未修改 calibration.yaml；如需同步写入并刷新摘要绑定，请附加 --apply-calibration。"
+            "未修改 calibration.yaml；如需同步写入，请附加 --apply-calibration。"
         )
     return saved_path

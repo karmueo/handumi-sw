@@ -45,9 +45,9 @@ def test_invalid_board_height(height):
         board_from_table(height)
 
 
-@pytest.mark.parametrize("field", ["geometry_digest", "time_digest", "transform"])
+@pytest.mark.parametrize("field", ["tracking_origin", "transform"])
 def test_session_rejects_binding_and_content_changes(table_setup, field):
-    """设备、几何、时间结果与变换内容均必须匹配桌面身份。"""
+    """设备追踪后端与变换内容均必须匹配桌面身份；修改 calibration 参数或兼容旧摘要仍可通过。"""
     profile, _, session, _ = table_setup
     changed = deepcopy(session)
     if field == "transform":
@@ -56,6 +56,19 @@ def test_session_rejects_binding_and_content_changes(table_setup, field):
         changed[field] = "other"
     with pytest.raises(ValueError, match="不一致|摘要无效"):
         validate_session(changed, profile)
+
+    # 手动调整 calibration.yaml 中的字段，或加载含历史摘要字段的旧 session，仍可通过校验。
+    edited_profile = deepcopy(profile)
+    edited_profile["fps"] = 60
+    edited_profile["camera_device"] = 2
+    assert validate_session(session, edited_profile) is session
+
+    legacy_session = deepcopy(session)
+    legacy_session["geometry_digest"] = "legacy"
+    legacy_session["time_digest"] = "legacy"
+    legacy_session["core_digest"] = digest(session_core(legacy_session))
+    legacy_session["verification"]["core_digest"] = legacy_session["core_digest"]
+    assert validate_session(legacy_session, edited_profile) is legacy_session
 
 
 def test_table_rejects_sparse_static_and_displaced_observations(table_setup):
@@ -138,7 +151,7 @@ def test_record_failure_precedes_directory_and_hardware(table_setup, tmp_path, m
     if problem == "unverified":
         session["verification"]["accepted"] = False
     if problem == "wrong_binding":
-        session["time_digest"] = "different"
+        session["tracking_origin"] = "openvr"
     if problem != "missing":
         save_session(target, session)
     root = tmp_path / "recording"

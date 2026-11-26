@@ -39,7 +39,7 @@ cp configs/calibration/umi/example.yaml configs/calibration/umi/local/calibratio
 handumi calibrate umi verify --geometry-only
 ```
 
-更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，更新 `calibration.yaml` 对应字段并重新执行下一节时间标定；程序会实时计算 `geometry_digest`，配置变动后旧时间标定会自动失效。
+更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，可直接编辑 `calibration.yaml` 对应字段（如变更了相机与 Tracker 之间的安装或同步参数，再按需重新执行时间标定）。
 
 可先运行 `handumi visualize --device vive` 检查图像、双标签开度和定位。窗口使用 Rerun；键盘命令在启动程序的终端中输入。真实净宽尚未测量，界面显示 0～1 开度。
 

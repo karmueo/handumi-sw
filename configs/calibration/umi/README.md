@@ -31,7 +31,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
    handumi calibrate umi verify --geometry-only
    ```
 
-   该命令会校验所有字段类型、鱼眼内参、SO(3) 刚体外参矩阵与 ArUco 估计器构造，并打印实时计算的 `geometry_digest`。
+   该命令会校验所有字段类型、鱼眼内参、SO(3) 刚体外参矩阵与 ArUco 估计器构造。
 
 4. **导入外部外参与时间偏移并验收**：
 
@@ -42,7 +42,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
    handumi calibrate umi verify
    ```
 
-   导入通过后会自动更新 `tracker_camera`、写入 `time` 结果（`acceptance: external`）并绑定最新的 `geometry_digest`。此后的桌面标定（`table` / `verify-table`）和采集（`record`）均直接读取该文件。
+   导入通过后会自动更新 `tracker_camera` 并写入 `time` 结果（`acceptance: external`）。此后的桌面标定（`table` / `verify-table`）和采集（`record`）均直接读取该文件。
 
 ---
 
@@ -66,8 +66,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | `gripper.left_finger_tag_id` | `int` | 与右指不同 | 是 | 左指 ArUco 标记 ID。 |
 | `gripper.right_finger_tag_id` | `int` | 与左指不同 | 是 | 右指 ArUco 标记 ID。 |
 | `gripper.crop_reference` | `dict` | `{left_x, top_y, right_x, bottom_y}` | 否 | 可选像素检测框；设置时运行期自动向四周外扩 50 像素并裁剪到图像边界。 |
-| `geometry_digest` | `string \| null` | 64 位 SHA-256 十六进制串 | 自动 | 由程序根据当前几何与硬件配置实时计算，无需手工维护。 |
-| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由 `handumi calibrate umi import-tracker-camera`（或 `time`）写入；含 `accepted`、`offset_s`（秒）与绑定的 `geometry_digest`。 |
+| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由 `handumi calibrate umi import-tracker-camera`（或 `time`）写入；含 `accepted` 与 `offset_s`（秒）。 |
 
 ---
 
@@ -93,10 +92,9 @@ $$
 
 ---
 
-## 4. 摘要校验与时间标定自动失效规则
+## 4. 手动编辑配置文件说明
 
-程序在每次读取 `calibration.yaml` 时都会按当前硬件、相机、外参与夹爪字段**实时计算**内容摘要 `geometry_digest`：
+`calibration.yaml` 不再使用或校验 `geometry_digest` 字段，可直接手动编辑其中的硬件、相机、外参与夹爪参数：
 
-- 若在完成时间标定后修改了任一几何或硬件字段（例如修改 `camera_device` 相机 ID、修改 `fps`、`resolution` 或外参矩阵）：
-  - `handumi calibrate umi verify`、`table`、`verify-table` 和 `record` 会拒绝执行并提示几何配置已变更；
-  - 此时重新运行 `handumi calibrate umi import-tracker-camera`（及之后的 `verify`）即可绑定新的 `geometry_digest` 与时间偏移，桌面标定（`table` / `verify-table`）也会按新摘要重新建立会话。
+- 修改 `camera_device`、`fps`、`fourcc`、`gripper` 等参数后，无需重新执行时间标定或桌面标定，可直接运行 `handumi calibrate umi verify`、`handumi doctor --device vive` 或 `record`。
+- 仅当真实相机与 Tracker 的物理安装关系或采集同步特性改变时，才需要按需重新运行 `handumi calibrate umi import-tracker-camera` / `time` 或 `vive-tcp`。
