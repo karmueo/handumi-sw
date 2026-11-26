@@ -476,13 +476,13 @@ handumi mcap \
 
 完成外部标定后，将标定结果文件放置于 `configs/calibration/umi/local/tracker_camera.yaml`（`local/` 不纳入版本控制），文件包含以下两个字段：
 
-- `tracker_camera`：Vive Tracker 到相机的 4×4 米制 SE(3) 外参矩阵，与 `calibration.yaml` 的 `tracker_camera` 约定一致，直接导入无需取逆；
+- `tracker_camera`：外部手眼标定输出的 Tracker 到相机的 4×4 米制 SE(3) 变换矩阵 $T_{\text{cam}}^{\text{tracker}}$（即 Tracker 在相机坐标系下的位姿，$p_{\text{cam}} = T_{\text{cam}}^{\text{tracker}} \, p_{\text{tracker}}$）。导入命令 `import-tracker-camera` 默认自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（$p_{\text{tracker}} = T_{\text{tracker}}^{\text{cam}} \, p_{\text{cam}}$）；若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，请附加 `--no-invert`；
 - `time`：Vive Tracker 到相机的时间偏移（单位：秒），负数表示 Vive Tracker 时间戳早于相机同位姿时间戳（$t_{\text{tracker}} = t_{\text{cam}} + \text{time}$），与项目运行时的 `time.offset_s` 符号一致，直接导入无需取反。
 
 完成第 2.2 节基础硬件配置后，执行导入命令将外参与时间偏移合并写入 `configs/calibration/umi/local/calibration.yaml`，并自动计算绑定 `geometry_digest`（无需额外执行原生时间标定；命令定义见 [calibrate_umi.py](src/handumi/scripts/calibrate_umi.py)）：
 
 ```bash
-# 将外部 tracker_camera.yaml 中的外参与时间偏移导入 calibration.yaml 并绑定摘要
+# 将外部 tracker_camera.yaml 中的外参（默认 T_cam_tracker 自动求逆为 T_tracker_cam）与时间偏移导入 calibration.yaml
 handumi calibrate umi import-tracker-camera
 ```
 
@@ -491,6 +491,7 @@ handumi calibrate umi import-tracker-camera
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
 | `--input` | 指定外部外参与时间标定 YAML 文件路径 | 输入文件 | 默认：`configs/calibration/umi/local/tracker_camera.yaml` |
+| `--no-invert` | 若外部 `tracker_camera.yaml` 已是 $T_{\text{tracker}}^{\text{cam}}$，跳过默认的矩阵求逆 | 行为控制项 | 默认关闭（自动将 $T_{\text{cam}}^{\text{tracker}}$ 求逆为 $T_{\text{tracker}}^{\text{cam}}$） |
 | `--calibration` | 指定待写入的 UMI 标定配置文件路径 | 输入兼输出 | 默认：读取 `rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
 | `--rig-config` | 指定 rig 配置文件路径 | 输入文件 | 默认：`configs/rig.yaml` |
 
@@ -535,7 +536,8 @@ handumi calibrate umi vive-tcp \
 | `--input` | 可选离线视频文件、`.mcap` 文件或 rosbag2 目录路径；省略时打开相机实时采集 | 输入文件/目录 | 默认：未设置（实时采集相机画面） |
 | `--u-tag-tcp` | 指定双 tag 坐标系 `u_tag` 到 TCP 的外参 YAML 文件路径 | 输入文件 | 默认：`configs/calibration/T_u_tag_tcp.yaml` |
 | `--aruco-config` | 指定夹爪双 ArUco 标签定义 YAML 文件路径（字典、标签尺寸与左右指 ID） | 输入文件 | 默认：`configs/calibration/gripper_aruco.yaml` |
-| `--tracker-camera` | 可选外部 `tracker_camera.yaml` 路径；省略时使用 `calibration.yaml` 中的 `tracker_camera` | 输入文件 | 默认：未设置（读取 `calibration.yaml`） |
+| `--tracker-camera` | 可选外部 `tracker_camera.yaml` 路径（默认按 $T_{\text{cam}}^{\text{tracker}}$ 自动求逆转换为 $T_{\text{tracker}}^{\text{cam}}$）；省略时使用 `calibration.yaml` 中的 `tracker_camera` | 输入文件 | 默认：未设置（读取 `calibration.yaml`） |
+| `--no-invert` | 配合 `--tracker-camera` 使用：若外部文件已是 $T_{\text{tracker}}^{\text{cam}}$，跳过默认求逆 | 行为控制项 | 默认关闭 |
 | `--calibration` | 指定读取相机内参/ArUco 参数（及 `--apply-calibration` 写回目标）的 UMI 标定文件 | 输入（加开关时兼输出） | 默认：读取 `rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
 | `--rig-config` | 指定 rig 配置文件路径 | 输入文件 | 默认：`configs/rig.yaml` |
 | `--duration` | 实时相机采集持续时长（s，仅未传 `--input` 时生效） | 输入值 | 默认：`5`；支持：正有限浮点数 |

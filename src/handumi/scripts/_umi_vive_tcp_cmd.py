@@ -348,7 +348,10 @@ def vive_tcp_command(args, *, camera=None) -> Path:
     tracker_camera_arg = getattr(args, "tracker_camera", None)
     if tracker_camera_arg is not None:
         tracker_camera_path = Path(tracker_camera_arg).expanduser()
-        tracker_camera = load_tracker_camera_yaml(tracker_camera_path)
+        tracker_camera = load_tracker_camera_yaml(
+            tracker_camera_path,
+            invert=not bool(getattr(args, "no_invert", False)),
+        )
         tracker_camera_source = str(tracker_camera_path)
     else:
         tracker_camera = transform(snapshot["tracker_camera"])

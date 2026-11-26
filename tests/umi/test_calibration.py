@@ -187,10 +187,11 @@ def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsy
     )
     out = capsys.readouterr().out
     assert "external" in out
+    assert "自动求逆" in out
     assert "完整 UMI 标定配置校验通过" in out
 
     saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
-    assert np.allclose(saved["tracker_camera"], external_matrix)
+    assert np.allclose(saved["tracker_camera"], np.linalg.inv(external_matrix))
     assert "geometry_digest" not in saved
     assert saved["time"]["accepted"] is True
     assert saved["time"]["acceptance"] == "external"
@@ -205,6 +206,46 @@ def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsy
     calibration.write_text(yaml.safe_dump(saved, sort_keys=False), encoding="utf-8")
     calibrate_umi.main(["verify", "--calibration", str(calibration)])
     assert "几何与时间标定检查通过" in capsys.readouterr().out
+
+
+def test_cli_import_tracker_camera_no_invert_and_invalid_flag(tmp_path, capsys):
+    """传入 --no-invert 时保留原外参矩阵；非支持子命令使用 --no-invert 会报错退出。"""
+    calibration = tmp_path / "calibration.yaml"
+    external_file = tmp_path / "tracker_camera.yaml"
+    cfg = _minimal_config()
+    calibration.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    external_matrix = [
+        [1.0, 0.0, 0.0, 0.001],
+        [0.0, 0.0, -1.0, -0.080],
+        [0.0, 1.0, 0.0, -0.015],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    external_file.write_text(
+        yaml.safe_dump(
+            {"tracker_camera": external_matrix, "time": -0.02},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    calibrate_umi.main(
+        [
+            "import-tracker-camera",
+            "--input",
+            str(external_file),
+            "--calibration",
+            str(calibration),
+            "--no-invert",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "--no-invert" in out
+    saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
+    assert np.allclose(saved["tracker_camera"], external_matrix)
+
+    with pytest.raises(SystemExit):
+        calibrate_umi.main(["verify", "--no-invert", "--calibration", str(calibration)])
 
 
 @pytest.mark.parametrize(

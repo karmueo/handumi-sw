@@ -225,14 +225,21 @@ def load_u_tag_tcp(path: Path) -> np.ndarray:
     return transform(data["T_u_tag_tcp"])
 
 
-def load_tracker_camera_yaml(path: Path) -> np.ndarray:
-    """从外部 ``tracker_camera.yaml`` 加载并校验 Vive Tracker 到相机外参。
+def load_tracker_camera_yaml(path: Path, *, invert: bool = True) -> np.ndarray:
+    """从外部 ``tracker_camera.yaml`` 加载并校验相机-Tracker 外参。
+
+    外部手眼标定文件默认保存 $T_{\\text{cam}}^{\\text{tracker}}$（Tracker 系到相机系，
+    $p_{\\text{cam}} = T_{\\text{cam}}^{\\text{tracker}} p_{\\text{tracker}}$）；
+    加载时默认求逆转换为项目内部约定的 $T_{\\text{tracker}}^{\\text{cam}}$。
 
     Args:
         path: 外部 ``tracker_camera.yaml`` 文件路径。
+        invert: 是否对读取到的矩阵求逆。默认为 ``True``；若外部文件已保存
+            $T_{\\text{tracker}}^{\\text{cam}}$，请传入 ``False``。
 
     Returns:
-        经校验的 4x4 米制 SE(3) 齐次变换矩阵 $T_{\\text{tracker}}^{\\text{cam}}$。
+        经校验的 4x4 米制 SE(3) 齐次变换矩阵 $T_{\\text{tracker}}^{\\text{cam}}$
+        （当 ``invert=False`` 时原样返回文件中的合法 SE(3) 矩阵）。
 
     Raises:
         FileNotFoundError: 指定文件不存在时抛出。
@@ -249,7 +256,8 @@ def load_tracker_camera_yaml(path: Path) -> np.ndarray:
         raise ValueError(f"外部外参文件 {source} 顶层必须为 YAML 映射对象")
     if "tracker_camera" not in data:
         raise ValueError(f"外部外参文件 {source} 缺少 tracker_camera 字段")
-    return transform(data["tracker_camera"])
+    raw_matrix = transform(data["tracker_camera"])
+    return transform(np.linalg.inv(raw_matrix)) if invert else raw_matrix
 
 
 class DualTagPoseEstimator:

@@ -19,6 +19,7 @@ from handumi.calibration.umi_vive_tcp import (
     GripperArucoConfig,
     decode_compressed_image_cdr,
     load_gripper_aruco_config,
+    load_tracker_camera_yaml,
     load_u_tag_tcp,
     solve_vive_tcp,
 )
@@ -546,9 +547,16 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         < 5.0
     )
 
-    # 通过 --tracker-camera 替换 tracker_camera 并 --apply-calibration 时，不自动沿用旧 time 绑定。
-    alt_tracker_camera = np.eye(4, dtype=np.float64)
-    alt_tracker_camera[:3, 3] = [0.01, -0.02, -0.09]
+    # 通过 --tracker-camera 替换外部 tracker_camera（默认按 T_cam_tracker 求逆）并 --apply-calibration 时，不自动沿用旧 time 绑定。
+    alt_tracker_camera = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.01],
+            [0.0, 0.0, 1.0, -0.02],
+            [0.0, -1.0, 0.0, -0.09],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
     alt_tc_path = tmp_path / "alt_tracker_camera.yaml"
     alt_tc_path.write_text(
         yaml.safe_dump({"tracker_camera": alt_tracker_camera.tolist()}, sort_keys=False),
@@ -573,7 +581,7 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
     calibrate_umi.vive_tcp_command(args_alt, camera=fake_camera_2)
     reloaded = yaml.safe_load(calibration_path.read_text(encoding="utf-8"))
     assert reloaded["time"] is None
-    assert np.allclose(reloaded["tracker_camera"], alt_tracker_camera)
+    assert np.allclose(reloaded["tracker_camera"], np.linalg.inv(alt_tracker_camera))
 
 
 def test_vive_tcp_rejects_resolution_mismatch_and_invalid_cli_flags(tmp_path):
@@ -1012,3 +1020,93 @@ def test_vive_tcp_defaults_to_repo_gripper_aruco_config(tmp_path):
         float(np.rad2deg(Rotation.from_matrix(mat[:3, :3].T @ gt_tracker_tcp[:3, :3]).magnitude()))
         < 7.0
     )
+
+
+def test_load_tracker_camera_yaml_inverts_by_default_and_supports_no_invert(tmp_path):
+    """load_tracker_camera_yaml 默认将 T_cam_tracker 求逆为 T_tracker_cam，invert=False 时保留原值。"""
+    raw_mat = np.array(
+        [
+            [1.0, 0.0, 0.0, -0.002],
+            [0.0, 0.0, 1.0, 0.017],
+            [0.0, -1.0, 0.0, -0.080],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    tc_path = tmp_path / "tracker_camera.yaml"
+    tc_path.write_text(
+        yaml.safe_dump({"tracker_camera": raw_mat.tolist()}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    assert np.allclose(load_tracker_camera_yaml(tc_path), np.linalg.inv(raw_mat))
+    assert np.allclose(load_tracker_camera_yaml(tc_path, invert=False), raw_mat)
+
+
+def test_vive_tcp_cli_tracker_camera_no_invert_and_validation(tmp_path):
+    """vive-tcp 传入 --tracker-camera --no-invert 时保留原矩阵，未传 --tracker-camera 时拒绝 --no-invert。"""
+    snapshot = _make_snapshot(width=1280, height=720, distortion=[0.0, 0.0, 0.0, 0.0])
+    snapshot["intrinsics"] = [1200.0, 1200.0, 640.0, 360.0]
+    calibration_path = tmp_path / "calibration.yaml"
+    calibration_path.write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        calibrate_umi.main(["vive-tcp", "--calibration", str(calibration_path), "--no-invert"])
+
+    render_snap = _make_snapshot(width=1280, height=720, distortion=[0.0, 0.0, 0.0, 0.0])
+    render_snap["intrinsics"] = [1200.0, 1200.0, 640.0, 360.0]
+    render_snap["gripper"].update(
+        {
+            "dictionary_name": "DICT_4X4_50",
+            "marker_size_mm": 16.0,
+            "left_finger_tag_id": 48,
+            "right_finger_tag_id": 47,
+        }
+    )
+    gt_camera_u_tag = _sample_camera_u_tag()
+    frame_rgb = _render_dual_aruco_fisheye(render_snap, gt_camera_u_tag, tag_distance_m=0.08)
+    ok, png_buf = cv2.imencode(".png", cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+    assert ok
+    png_bytes = png_buf.tobytes()
+
+    bag_dir = tmp_path / "bag_no_invert"
+    with Ros2McapBagWriter(bag_dir) as writer:
+        for i in range(8):
+            writer.write_compressed_image(
+                1_700_000_000_000_000_000 + i * 33_333_333, "camera", png_bytes
+            )
+
+    ext_tc = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.003],
+            [0.0, 0.0, -1.0, -0.075],
+            [0.0, 1.0, 0.0, -0.014],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ext_tc_path = tmp_path / "ext_tracker_camera.yaml"
+    ext_tc_path.write_text(
+        yaml.safe_dump({"tracker_camera": ext_tc.tolist()}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    out_path = tmp_path / "tracker_tcp_no_invert.yaml"
+    calibrate_umi.main(
+        [
+            "vive-tcp",
+            "--calibration",
+            str(calibration_path),
+            "--input",
+            str(bag_dir),
+            "--tracker-camera",
+            str(ext_tc_path),
+            "--no-invert",
+            "--output",
+            str(out_path),
+            "--min-frames",
+            "8",
+        ]
+    )
+    saved = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+    assert np.allclose(saved["tracker_camera"], ext_tc)

@@ -669,7 +669,11 @@ def import_tracker_camera_command(args) -> Path:
     if "time" not in external:
         raise ValueError(f"外部标定文件 {source_path} 缺少 time 字段")
 
-    tracker_camera = transform(external["tracker_camera"])
+    raw_tracker_camera = transform(external["tracker_camera"])
+    no_invert = bool(getattr(args, "no_invert", False))
+    tracker_camera = (
+        raw_tracker_camera if no_invert else transform(np.linalg.inv(raw_tracker_camera))
+    )
     raw_time = external["time"]
     if (
         isinstance(raw_time, bool)
@@ -700,6 +704,10 @@ def import_tracker_camera_command(args) -> Path:
     atomic_write_yaml(args.calibration, snapshot)
 
     print(f"已从 {source_path} 导入 tracker_camera 与时间偏移至 {args.calibration}")
+    if no_invert:
+        print("外参方向：已按 --no-invert 保留原始 T_tracker_cam（未求逆）。")
+    else:
+        print("外参方向：已将外部 T_cam_tracker 自动求逆转换为项目约定的 T_tracker_cam。")
     print(f"时间偏移：{offset_s:.9f} s（{offset_s * 1000:.3f} ms）；采用方式：external")
     print("完整 UMI 标定配置校验通过。若 tracker_tcp 由 tracker_camera 推算，请确认其已同步更新。")
     return args.calibration
@@ -760,7 +768,18 @@ def main(argv=None):
         "--tracker-camera",
         type=Path,
         default=None,
-        help="仅用于 vive-tcp：可选外部 tracker_camera.yaml 路径（省略时使用 calibration.yaml 中的 tracker_camera）",
+        help=(
+            "仅用于 vive-tcp：可选外部 tracker_camera.yaml 路径"
+            "（默认按 T_cam_tracker 自动求逆为 T_tracker_cam；省略时使用 calibration.yaml 中的 tracker_camera）"
+        ),
+    )
+    parser.add_argument(
+        "--no-invert",
+        action="store_true",
+        help=(
+            "仅用于 import-tracker-camera，或 vive-tcp 配合 --tracker-camera："
+            "若外部 tracker_camera.yaml 已是 T_tracker_cam 则跳过默认求逆"
+        ),
     )
     parser.add_argument(
         "--min-frames",
@@ -861,6 +880,10 @@ def main(argv=None):
         )
     if args.apply_calibration and args.command != "vive-tcp":
         parser.error("--apply-calibration 仅用于 vive-tcp")
+    if args.no_invert and args.command not in {"import-tracker-camera", "vive-tcp"}:
+        parser.error("--no-invert 仅用于 import-tracker-camera 或 vive-tcp（配合 --tracker-camera）")
+    if args.no_invert and args.command == "vive-tcp" and args.tracker_camera is None:
+        parser.error("vive-tcp 使用 --no-invert 时必须同时指定 --tracker-camera")
     args.calibration, args.session_calibration = calibration_paths(args)
     try:
         args.survive_configfile, _ = umi_runtime_options(args)

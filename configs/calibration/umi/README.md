@@ -35,7 +35,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 
 4. **导入外部外参与时间偏移并验收**：
 
-   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含 `tracker_camera` 与秒级 `time` 偏移），直接导入并校验：
+   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含外部手眼标定矩阵 $T_{\text{cam}}^{\text{tracker}}$ 与秒级 `time` 偏移），直接导入并校验；命令默认会对 `tracker_camera` 自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，可附加 `--no-invert`）：
 
    ```bash
    handumi calibrate umi import-tracker-camera
