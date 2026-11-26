@@ -505,9 +505,9 @@ handumi calibrate umi verify
 
 ### 2.5 vivetracker到TCP标定
 
-与相机固连的 UMI 夹爪左右指上贴有两枚 ArUco 标签（默认 ID `0` 与 ID `1`），标定流程按以下刚体链计算 Vive Tracker 到夹爪抓取中心（TCP）的外参（统一采用列向量右乘、米制 SE(3) 约定）：
+与相机固连的 UMI 夹爪左右指上贴有两枚 ArUco 标签（默认配置见 [gripper_aruco.yaml](configs/calibration/gripper_aruco.yaml)：`DICT_4X4_50`、边长 `16 mm`、左指 ID `48`、右指 ID `47`），标定流程按以下刚体链计算 Vive Tracker 到夹爪抓取中心（TCP）的外参（统一采用列向量右乘、米制 SE(3) 约定）：
 
-1. 通过实时采集视频或离线视频 / ROS2 MCAP 观测两枚 ArUco 标签，估计双标签中心坐标系 `u_tag` 到相机坐标系的变换 $T_{\text{cam}}^{\text{u\_tag}}$（原点为两标签中心中点，`+X` 由 ID 0 指向 ID 1，`+Z` 指出标签正面朝向相机，`+Y = Z × X` 指向 TCP）；
+1. 通过实时采集视频或离线视频 / ROS2 MCAP 观测两枚 ArUco 标签，估计双标签中心坐标系 `u_tag` 到相机坐标系的变换 $T_{\text{cam}}^{\text{u\_tag}}$（原点为两标签中心中点，`+X` 由左指指向右指，`+Z` 指出标签正面朝向相机，`+Y = Z × X` 指向 TCP）；
 2. 结合 [T_u_tag_tcp.yaml](configs/calibration/T_u_tag_tcp.yaml) 中 TCP 在双 tag 坐标系 `u_tag` 中的位姿 $T_{\text{u\_tag}}^{\text{tcp}}$，计算相机到 TCP 的外参：$T_{\text{cam}}^{\text{tcp}} = T_{\text{cam}}^{\text{u\_tag}} \, T_{\text{u\_tag}}^{\text{tcp}}$；
 3. 结合第 2.4 节得到的 Vive Tracker 到相机外参 $T_{\text{tracker}}^{\text{cam}}$（默认取自 `calibration.yaml`，亦可通过 `--tracker-camera` 显式指定），计算 Vive Tracker 到 TCP 的外参：$T_{\text{tracker}}^{\text{tcp}} = T_{\text{tracker}}^{\text{cam}} \, T_{\text{cam}}^{\text{tcp}}$。
 
@@ -534,6 +534,7 @@ handumi calibrate umi vive-tcp \
 | `--output` | 指定输出的 Vive Tracker 到 TCP 外参 YAML 文件路径 | 输出文件 | 默认：`configs/calibration/umi/local/tracker_tcp.yaml` |
 | `--input` | 可选离线视频文件、`.mcap` 文件或 rosbag2 目录路径；省略时打开相机实时采集 | 输入文件/目录 | 默认：未设置（实时采集相机画面） |
 | `--u-tag-tcp` | 指定双 tag 坐标系 `u_tag` 到 TCP 的外参 YAML 文件路径 | 输入文件 | 默认：`configs/calibration/T_u_tag_tcp.yaml` |
+| `--aruco-config` | 指定夹爪双 ArUco 标签定义 YAML 文件路径（字典、标签尺寸与左右指 ID） | 输入文件 | 默认：`configs/calibration/gripper_aruco.yaml` |
 | `--tracker-camera` | 可选外部 `tracker_camera.yaml` 路径；省略时使用 `calibration.yaml` 中的 `tracker_camera` | 输入文件 | 默认：未设置（读取 `calibration.yaml`） |
 | `--calibration` | 指定读取相机内参/ArUco 参数（及 `--apply-calibration` 写回目标）的 UMI 标定文件 | 输入（加开关时兼输出） | 默认：读取 `rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
 | `--rig-config` | 指定 rig 配置文件路径 | 输入文件 | 默认：`configs/rig.yaml` |

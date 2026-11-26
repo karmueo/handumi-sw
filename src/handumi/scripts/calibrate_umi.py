@@ -756,6 +756,12 @@ def main(argv=None):
         help="仅用于 vive-tcp：双 tag 坐标系到 TCP 的外参 YAML 路径（默认 configs/calibration/T_u_tag_tcp.yaml）",
     )
     parser.add_argument(
+        "--aruco-config",
+        type=Path,
+        default=None,
+        help="仅用于 vive-tcp：夹爪双 ArUco 标签定义 YAML 路径（默认 configs/calibration/gripper_aruco.yaml）",
+    )
+    parser.add_argument(
         "--tracker-camera",
         type=Path,
         default=None,
@@ -846,6 +852,7 @@ def main(argv=None):
         value is not None
         for value in (
             args.u_tag_tcp,
+            args.aruco_config,
             args.tracker_camera,
             args.min_frames,
             args.max_frames,
@@ -854,7 +861,7 @@ def main(argv=None):
         )
     ):
         parser.error(
-            "--u-tag-tcp、--tracker-camera、--min-frames、--max-frames、"
+            "--u-tag-tcp、--aruco-config、--tracker-camera、--min-frames、--max-frames、"
             "--frame-stride 和 --image-topic 仅用于 vive-tcp"
         )
     if args.apply_calibration and args.command != "vive-tcp":

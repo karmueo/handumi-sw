@@ -1,0 +1,12 @@
+# UMI 夹爪双 ArUco 标签定义配置文件
+# 用于 handumi calibrate umi vive-tcp（通过 --aruco-config 指定，默认加载本文件）。
+#
+# 标签坐标系约定（与 configs/calibration/T_u_tag_tcp.yaml 一致）：
+#   - left_finger_tag_id：相机视角下夹爪左指正面的 ArUco 标签 ID；
+#   - right_finger_tag_id：相机视角下夹爪右指正面的 ArUco 标签 ID；
+#   - u_tag 原点为左右标签中心中点，+X 由左指指向右指，+Z 为标签正面法向（朝向相机），+Y = Z × X 指向 TCP。
+
+dictionary_name: DICT_4X4_50
+marker_size_mm: 16.0
+left_finger_tag_id: 48
+right_finger_tag_id: 47

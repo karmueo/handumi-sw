@@ -16,6 +16,7 @@ from handumi.calibration.umi_vive_tcp import (
     DualTagPoseEstimator,
     build_vive_tcp_payload,
     iter_video_or_mcap_frames,
+    load_gripper_aruco_config,
     load_tracker_camera_yaml,
     load_u_tag_tcp,
     save_vive_tcp_yaml,
@@ -23,6 +24,7 @@ from handumi.calibration.umi_vive_tcp import (
 )
 from handumi.cameras.opencv import OpenCVCameraDevice
 from handumi.scripts._umi_session import (
+    DEFAULT_GRIPPER_ARUCO,
     DEFAULT_TRACKER_TCP,
     DEFAULT_U_TAG_TCP,
     atomic_write_yaml,
@@ -246,7 +248,7 @@ def collect_vive_tcp_camera(
         end = time.monotonic() + float(duration_s)
         print(
             f"开始实时采集双 ArUco 夹爪画面（最长 {duration_s:g} 秒），"
-            "请保持左右指标签（ID 0 / ID 1）清晰无遮挡..."
+            f"请保持左右指标签（左 ID {estimator.left_marker_id} / 右 ID {estimator.right_marker_id}）清晰无遮挡..."
         )
         while time.monotonic() < end:
             sample = device.sample_at()
@@ -336,6 +338,13 @@ def vive_tcp_command(args, *, camera=None) -> Path:
     )
     u_tag_tcp = load_u_tag_tcp(u_tag_tcp_path)
 
+    aruco_config_path = (
+        Path(args.aruco_config).expanduser()
+        if getattr(args, "aruco_config", None) is not None
+        else DEFAULT_GRIPPER_ARUCO
+    )
+    aruco_config = load_gripper_aruco_config(aruco_config_path)
+
     tracker_camera_arg = getattr(args, "tracker_camera", None)
     if tracker_camera_arg is not None:
         tracker_camera_path = Path(tracker_camera_arg).expanduser()
@@ -371,7 +380,7 @@ def vive_tcp_command(args, *, camera=None) -> Path:
     if max_frames is not None and max_frames < min_frames:
         raise ValueError(f"--max-frames ({max_frames}) 不能小于 --min-frames ({min_frames})")
 
-    estimator = DualTagPoseEstimator(snapshot)
+    estimator = DualTagPoseEstimator(snapshot, aruco_config=aruco_config)
     input_arg = getattr(args, "input", None)
     reject_counts: dict[str, int] = {}
     last_valid_snapshot = None
@@ -399,6 +408,7 @@ def vive_tcp_command(args, *, camera=None) -> Path:
                 "frame_stride": frame_stride,
                 "calibration": str(args.calibration),
                 "u_tag_tcp": str(u_tag_tcp_path),
+                "aruco_config": str(aruco_config_path),
                 "tracker_camera_source": tracker_camera_source,
             }
             if mode == "mcap":
@@ -426,6 +436,7 @@ def vive_tcp_command(args, *, camera=None) -> Path:
                 "duration_s": duration_s,
                 "calibration": str(args.calibration),
                 "u_tag_tcp": str(u_tag_tcp_path),
+                "aruco_config": str(aruco_config_path),
                 "tracker_camera_source": tracker_camera_source,
             }
 

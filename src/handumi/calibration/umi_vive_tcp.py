@@ -19,8 +19,9 @@ from handumi.calibration.spatial import mean_transform
 from handumi.calibration.umi import transform, verify
 from handumi.utils.ros2_mcap import decode_compressed_image
 
-# 默认双 tag 到 TCP 外参路径、输出路径及 ROS2 MCAP 图像 topic。
+# 默认双 tag 到 TCP 外参路径、夹爪 ArUco 配置文件路径、输出路径及 ROS2 MCAP 图像 topic。
 DEFAULT_U_TAG_TCP = Path("configs/calibration/T_u_tag_tcp.yaml")
+DEFAULT_GRIPPER_ARUCO = Path("configs/calibration/gripper_aruco.yaml")
 DEFAULT_TRACKER_TCP_OUTPUT = Path("configs/calibration/umi/local/tracker_tcp.yaml")
 DEFAULT_IMAGE_TOPIC = "/camera/image_raw/compressed"
 
@@ -49,13 +50,34 @@ class _TagCandidate:
 
 
 @dataclass(frozen=True)
+class GripperArucoConfig:
+    """保存夹爪双 ArUco 标签定义参数。
+
+    Attributes:
+        dictionary_name: OpenCV ArUco 预定义字典名称（如 ``DICT_4X4_50``）。
+        marker_size_mm: ArUco 方形标签黑色外框边长（毫米）。
+        left_finger_tag_id: 左指 ArUco 标签 ID。
+        right_finger_tag_id: 右指 ArUco 标签 ID。
+    """
+
+    # OpenCV ArUco 预定义字典名称。
+    dictionary_name: str
+    # 标签黑色外框边长（毫米）。
+    marker_size_mm: float
+    # 左指目标标签 ID。
+    left_finger_tag_id: int
+    # 右指目标标签 ID。
+    right_finger_tag_id: int
+
+
+@dataclass(frozen=True)
 class DualTagObservation:
     """保存单帧有效双 ArUco 标签观测及其构造的 ``u_tag`` 坐标系位姿。
 
     Attributes:
         camera_u_tag: 4x4 米制齐次变换矩阵 $T_{\\text{cam}}^{\\text{u\\_tag}}$。
-        left_center_px: 左指（ID 0）标记在原图中的中心像素坐标。
-        right_center_px: 右指（ID 1）标记在原图中的中心像素坐标。
+        left_center_px: 左指标记在原图中的中心像素坐标。
+        right_center_px: 右指标记在原图中的中心像素坐标。
         left_corners_px: 左指标记在原图中的四角点坐标，形状为 ``(4, 2)``。
         right_corners_px: 右指标记在原图中的四角点坐标，形状为 ``(4, 2)``。
         distance_mm: 两枚标记中心的三维距离（毫米）。
@@ -94,6 +116,86 @@ class ViveTcpSolution:
     u_tag_tcp: np.ndarray
     tracker_camera: np.ndarray
     metrics: dict[str, float | int]
+
+
+def load_gripper_aruco_config(path: Path) -> GripperArucoConfig:
+    """加载并校验夹爪双 ArUco 标签配置文件。
+
+    Args:
+        path: 夹爪 ArUco 配置 YAML 文件路径。
+
+    Returns:
+        经校验的 :class:`GripperArucoConfig` 实例。
+
+    Raises:
+        FileNotFoundError: 指定文件不存在时抛出。
+        ValueError: YAML 结构、字典名称、标签尺寸或标签 ID 不合法时抛出。
+    """
+    source = Path(path).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(
+            f"未找到夹爪 ArUco 配置文件 {source}；"
+            "请确认文件存在或通过 --aruco-config 指定路径"
+        )
+    data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"夹爪 ArUco 配置文件 {source} 顶层必须为 YAML 映射对象")
+
+    required = (
+        "dictionary_name",
+        "marker_size_mm",
+        "left_finger_tag_id",
+        "right_finger_tag_id",
+    )
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise ValueError(f"夹爪 ArUco 配置文件 {source} 缺少必填字段：{', '.join(missing)}")
+
+    raw_dict_name = data["dictionary_name"]
+    if not isinstance(raw_dict_name, str) or not raw_dict_name.strip():
+        raise ValueError(f"夹爪 ArUco 配置文件 {source} 中的 dictionary_name 必须为非空字符串")
+    dictionary_name = raw_dict_name.strip()
+    if not hasattr(cv2.aruco, dictionary_name):
+        raise ValueError(f"不支持的 ArUco 字典：{dictionary_name}")
+    dictionary_id = getattr(cv2.aruco, dictionary_name)
+    if isinstance(dictionary_id, bool) or not isinstance(dictionary_id, int):
+        raise ValueError(f"不支持的 ArUco 字典：{dictionary_name}")
+    dictionary = cv2.aruco.getPredefinedDictionary(dictionary_id)
+    max_tag_count = int(len(dictionary.bytesList))
+
+    raw_size = data["marker_size_mm"]
+    if isinstance(raw_size, bool) or not isinstance(raw_size, (int, float)):
+        raise ValueError(f"夹爪 ArUco 配置文件 {source} 中的 marker_size_mm 必须为正有限数值")
+    marker_size_mm = float(raw_size)
+    if not np.isfinite(marker_size_mm) or marker_size_mm <= 0.0:
+        raise ValueError(f"夹爪 ArUco 配置文件 {source} 中的 marker_size_mm 必须大于 0")
+
+    def _parse_tag_id(field_name: str) -> int:
+        raw_id = data[field_name]
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+            raise ValueError(
+                f"夹爪 ArUco 配置文件 {source} 中的 {field_name} 必须为非负整数"
+            )
+        if raw_id >= max_tag_count:
+            raise ValueError(
+                f"夹爪 ArUco 配置文件 {source} 中的 {field_name}={raw_id} "
+                f"超出字典 {dictionary_name} 允许的 ID 范围 [0, {max_tag_count - 1}]"
+            )
+        return int(raw_id)
+
+    left_id = _parse_tag_id("left_finger_tag_id")
+    right_id = _parse_tag_id("right_finger_tag_id")
+    if left_id == right_id:
+        raise ValueError(
+            f"夹爪 ArUco 配置文件 {source} 中的 left_finger_tag_id 与 right_finger_tag_id 不能相同（均为 {left_id}）"
+        )
+
+    return GripperArucoConfig(
+        dictionary_name=dictionary_name,
+        marker_size_mm=marker_size_mm,
+        left_finger_tag_id=left_id,
+        right_finger_tag_id=right_id,
+    )
 
 
 def load_u_tag_tcp(path: Path) -> np.ndarray:
@@ -154,7 +256,7 @@ class DualTagPoseEstimator:
     """从原始鱼眼图像估计双 ArUco 标签中心坐标系 ``u_tag`` 相对相机的位姿。
 
     坐标系严格遵循 ``configs/calibration/T_u_tag_tcp.yaml`` 定义：
-    原点为左右指两枚标记中心的中点；``+X`` 由左指（ID 0）指向右指（ID 1）；
+    原点为左右指两枚标记中心的中点；``+X`` 由左指指向右指；
     ``+Z`` 为标记正面法向（朝向相机一侧）；``+Y = Z × X`` 位于标记平面内并指向 TCP。
     """
 
@@ -162,6 +264,7 @@ class DualTagPoseEstimator:
         self,
         snapshot: dict[str, Any],
         *,
+        aruco_config: GripperArucoConfig | None = None,
         max_normal_angle_deg: float = MAX_NORMAL_ANGLE_DEG,
         max_coplanar_angle_deg: float = MAX_COPLANAR_ANGLE_DEG,
         max_reproj_error_px: float = MAX_REPROJ_ERROR_PX,
@@ -170,6 +273,7 @@ class DualTagPoseEstimator:
 
         Args:
             snapshot: UMI ``calibration.yaml`` 配置字典。
+            aruco_config: 可选外部夹爪 ArUco 配置；传入时覆盖 ``snapshot["gripper"]`` 中的标签定义。
             max_normal_angle_deg: 单帧允许的两标记法向最大夹角（度）。
             max_coplanar_angle_deg: 单帧允许的连线与法向偏离正交的最大角度（度）。
             max_reproj_error_px: 单帧允许的最大平均鱼眼重投影误差（像素）。
@@ -186,11 +290,17 @@ class DualTagPoseEstimator:
         self.resolution = (int(checked["resolution"][0]), int(checked["resolution"][1]))
 
         gripper = checked["gripper"]
-        # 标记边长（米）及左右指目标 ID。
-        self.marker_size_m = float(gripper["marker_size_mm"]) / 1000.0
-        self.left_marker_id = int(gripper["left_finger_tag_id"])
-        self.right_marker_id = int(gripper["right_finger_tag_id"])
-        self.dictionary_name = str(gripper["dictionary_name"])
+        # 标记边长（米）及左右指目标 ID（优先采用外部 ArUco 配置）。
+        if aruco_config is not None:
+            self.marker_size_m = float(aruco_config.marker_size_mm) / 1000.0
+            self.left_marker_id = int(aruco_config.left_finger_tag_id)
+            self.right_marker_id = int(aruco_config.right_finger_tag_id)
+            self.dictionary_name = str(aruco_config.dictionary_name)
+        else:
+            self.marker_size_m = float(gripper["marker_size_mm"]) / 1000.0
+            self.left_marker_id = int(gripper["left_finger_tag_id"])
+            self.right_marker_id = int(gripper["right_finger_tag_id"])
+            self.dictionary_name = str(gripper["dictionary_name"])
 
         # 与 umi.estimator 一致的 ROI 逻辑：存在 crop_reference 时四周外扩 50 px。
         width, height = self.resolution

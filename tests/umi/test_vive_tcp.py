@@ -13,9 +13,12 @@ from scipy.spatial.transform import Rotation
 
 from handumi.calibration.umi import geometry_digest, verify
 from handumi.calibration.umi_vive_tcp import (
+    DEFAULT_GRIPPER_ARUCO,
     DualTagObservation,
     DualTagPoseEstimator,
+    GripperArucoConfig,
     decode_compressed_image_cdr,
+    load_gripper_aruco_config,
     load_u_tag_tcp,
     solve_vive_tcp,
 )
@@ -335,6 +338,20 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
     original_cal_text = yaml.safe_dump(snapshot, sort_keys=False)
     calibration_path.write_text(original_cal_text, encoding="utf-8")
 
+    aruco_config_path = tmp_path / "aruco.yaml"
+    aruco_config_path.write_text(
+        yaml.safe_dump(
+            {
+                "dictionary_name": snapshot["gripper"]["dictionary_name"],
+                "marker_size_mm": snapshot["gripper"]["marker_size_mm"],
+                "left_finger_tag_id": snapshot["gripper"]["left_finger_tag_id"],
+                "right_finger_tag_id": snapshot["gripper"]["right_finger_tag_id"],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
     frame_rgb = _render_dual_aruco_fisheye(snapshot, gt_camera_u_tag, tag_distance_m=0.08)
     ok, jpeg_buf = cv2.imencode(".jpg", cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
     assert ok
@@ -358,6 +375,8 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
             "vive-tcp",
             "--calibration",
             str(calibration_path),
+            "--aruco-config",
+            str(aruco_config_path),
             "--input",
             str(bag_dir),
             "--output",
@@ -372,6 +391,7 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
     saved_mcap = yaml.safe_load(mcap_out.read_text(encoding="utf-8"))
     assert saved_mcap["schema"] == "umi_vive_tcp_v1"
     assert saved_mcap["source"]["mode"] == "mcap"
+    assert saved_mcap["source"]["aruco_config"] == str(aruco_config_path)
     mcap_mat = np.asarray(saved_mcap["tracker_tcp"], dtype=np.float64)
     assert float(np.linalg.norm(mcap_mat[:3, 3] - gt_tracker_tcp[:3, 3]) * 1000.0) < 6.0
     assert (
@@ -403,6 +423,8 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
             "vive-tcp",
             "--calibration",
             str(calibration_path),
+            "--aruco-config",
+            str(aruco_config_path),
             "--input",
             str(video_path),
             "--output",
@@ -415,6 +437,7 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
     )
     saved_video = yaml.safe_load(video_out.read_text(encoding="utf-8"))
     assert saved_video["source"]["mode"] == "video"
+    assert saved_video["source"]["aruco_config"] == str(aruco_config_path)
     assert saved_video["metrics"]["total_frames"] == 6
     video_mat = np.asarray(saved_video["tracker_tcp"], dtype=np.float64)
     assert float(np.linalg.norm(video_mat[:3, 3] - gt_tracker_tcp[:3, 3]) * 1000.0) < 6.0
@@ -472,6 +495,20 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
                 sequence=self._seq,
             )
 
+    aruco_config_path = tmp_path / "aruco.yaml"
+    aruco_config_path.write_text(
+        yaml.safe_dump(
+            {
+                "dictionary_name": snapshot["gripper"]["dictionary_name"],
+                "marker_size_mm": snapshot["gripper"]["marker_size_mm"],
+                "left_finger_tag_id": snapshot["gripper"]["left_finger_tag_id"],
+                "right_finger_tag_id": snapshot["gripper"]["right_finger_tag_id"],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
     fake_camera = FakeCamera(frame_rgb)
     output_path = tmp_path / "tracker_tcp.yaml"
     args = SimpleNamespace(
@@ -479,6 +516,7 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         output=output_path,
         input=None,
         u_tag_tcp=None,
+        aruco_config=aruco_config_path,
         tracker_camera=None,
         min_frames=5,
         max_frames=6,
@@ -525,6 +563,7 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         output=tmp_path / "tracker_tcp_alt.yaml",
         input=None,
         u_tag_tcp=None,
+        aruco_config=aruco_config_path,
         tracker_camera=alt_tc_path,
         min_frames=5,
         max_frames=6,
@@ -550,6 +589,8 @@ def test_vive_tcp_rejects_resolution_mismatch_and_invalid_cli_flags(tmp_path):
 
     with pytest.raises(SystemExit):
         calibrate_umi.main(["verify", "--apply-calibration"])
+    with pytest.raises(SystemExit):
+        calibrate_umi.main(["verify", "--aruco-config", "configs/calibration/gripper_aruco.yaml"])
     with pytest.raises(SystemExit):
         calibrate_umi.main(["verify", "--board-height-m", "0.01"])
     with pytest.raises(SystemExit):
@@ -684,6 +725,7 @@ def test_vive_tcp_early_validation_and_viewer_cleanup_on_connect_error(tmp_path,
         "output": tmp_path / "out.yaml",
         "input": None,
         "u_tag_tcp": None,
+        "aruco_config": None,
         "tracker_camera": None,
         "min_frames": 0,
         "max_frames": None,
@@ -799,3 +841,177 @@ def test_vive_tcp_rerun_3d_frames_logging_includes_calibrated_tcp():
     assert cleared["calibration/frames/u_tag"][0] == "Clear"
     assert cleared["calibration/frames/tcp"][0] == "Clear"
     assert cleared["calibration/frames/chain"][0] == "Clear"
+
+
+def test_load_gripper_aruco_config_valid_and_invalid(tmp_path):
+    """验证默认夹爪 ArUco 配置加载与各类非法参数校验。"""
+    default_cfg = load_gripper_aruco_config(DEFAULT_GRIPPER_ARUCO)
+    assert default_cfg == GripperArucoConfig(
+        dictionary_name="DICT_4X4_50",
+        marker_size_mm=16.0,
+        left_finger_tag_id=48,
+        right_finger_tag_id=47,
+    )
+
+    with pytest.raises(FileNotFoundError, match="--aruco-config"):
+        load_gripper_aruco_config(tmp_path / "missing_aruco.yaml")
+
+    invalid_cases = [
+        ([], "YAML 映射对象"),
+        ({"dictionary_name": "DICT_4X4_50"}, "缺少必填字段"),
+        (
+            {
+                "dictionary_name": "",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "dictionary_name",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_UNKNOWN",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "不支持的 ArUco 字典",
+        ),
+        (
+            {
+                "dictionary_name": "ArucoDetector",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "不支持的 ArUco 字典",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": 0.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "marker_size_mm",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": True,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "marker_size_mm",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": float("nan"),
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 47,
+            },
+            "marker_size_mm",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": -1,
+                "right_finger_tag_id": 47,
+            },
+            "left_finger_tag_id",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": True,
+            },
+            "right_finger_tag_id",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 50,
+                "right_finger_tag_id": 47,
+            },
+            "超出字典",
+        ),
+        (
+            {
+                "dictionary_name": "DICT_4X4_50",
+                "marker_size_mm": 16.0,
+                "left_finger_tag_id": 48,
+                "right_finger_tag_id": 48,
+            },
+            "不能相同",
+        ),
+    ]
+    for idx, (payload, pattern) in enumerate(invalid_cases):
+        bad_file = tmp_path / f"bad_{idx}.yaml"
+        bad_file.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+        with pytest.raises(ValueError, match=pattern):
+            load_gripper_aruco_config(bad_file)
+
+
+def test_vive_tcp_defaults_to_repo_gripper_aruco_config(tmp_path):
+    """未传入 --aruco-config 时默认加载 configs/calibration/gripper_aruco.yaml（左 48 / 右 47 / 16mm）。"""
+    # calibration.yaml 仍保留旧的 ID 0 / ID 1 / 24mm，验证 vive-tcp 优先使用默认 aruco_config。
+    snapshot = _make_snapshot(width=1280, height=720, distortion=[0.0, 0.0, 0.0, 0.0])
+    snapshot["intrinsics"] = [1200.0, 1200.0, 640.0, 360.0]
+    calibration_path = tmp_path / "calibration.yaml"
+    calibration_path.write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding="utf-8")
+
+    render_snap = _make_snapshot(width=1280, height=720, distortion=[0.0, 0.0, 0.0, 0.0])
+    render_snap["intrinsics"] = [1200.0, 1200.0, 640.0, 360.0]
+    render_snap["gripper"].update(
+        {
+            "dictionary_name": "DICT_4X4_50",
+            "marker_size_mm": 16.0,
+            "left_finger_tag_id": 48,
+            "right_finger_tag_id": 47,
+        }
+    )
+    gt_camera_u_tag = _sample_camera_u_tag()
+    gt_u_tag_tcp = load_u_tag_tcp(Path("configs/calibration/T_u_tag_tcp.yaml"))
+    gt_tracker_tcp = np.asarray(snapshot["tracker_camera"], dtype=np.float64) @ (
+        gt_camera_u_tag @ gt_u_tag_tcp
+    )
+    frame_rgb = _render_dual_aruco_fisheye(render_snap, gt_camera_u_tag, tag_distance_m=0.08)
+    ok, png_buf = cv2.imencode(".png", cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+    assert ok
+    png_bytes = png_buf.tobytes()
+
+    bag_dir = tmp_path / "bag_default_aruco"
+    with Ros2McapBagWriter(bag_dir) as writer:
+        for i in range(8):
+            writer.write_compressed_image(
+                1_700_000_000_000_000_000 + i * 33_333_333, "camera", png_bytes
+            )
+
+    out_path = tmp_path / "tracker_tcp_default_aruco.yaml"
+    calibrate_umi.main(
+        [
+            "vive-tcp",
+            "--calibration",
+            str(calibration_path),
+            "--input",
+            str(bag_dir),
+            "--output",
+            str(out_path),
+            "--min-frames",
+            "8",
+        ]
+    )
+    saved = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+    assert saved["source"]["aruco_config"] == str(DEFAULT_GRIPPER_ARUCO)
+    mat = np.asarray(saved["tracker_tcp"], dtype=np.float64)
+    # 16 mm 小标签经合成透视栅格化后存在轻微角点离散误差，允许 8 mm / 7° 容差。
+    assert float(np.linalg.norm(mat[:3, 3] - gt_tracker_tcp[:3, 3]) * 1000.0) < 8.0
+    assert (
+        float(np.rad2deg(Rotation.from_matrix(mat[:3, :3].T @ gt_tracker_tcp[:3, :3]).magnitude()))
+        < 7.0
+    )

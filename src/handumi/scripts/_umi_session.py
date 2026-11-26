@@ -10,6 +10,7 @@ import yaml
 
 from handumi.calibration.umi_table import validate_session
 from handumi.calibration.umi_vive_tcp import (
+    DEFAULT_GRIPPER_ARUCO,
     DEFAULT_TRACKER_TCP_OUTPUT as DEFAULT_TRACKER_TCP,
     DEFAULT_U_TAG_TCP,
 )
