@@ -435,7 +435,7 @@ def vive_tcp_command(args, *, camera=None) -> Path:
             )
             source_info = {
                 "mode": "camera",
-                "camera_device": int(snapshot["camera_device"]),
+                "camera_device": snapshot["camera_device"],
                 "duration_s": duration_s,
                 "calibration": str(args.calibration),
                 "u_tag_tcp": str(u_tag_tcp_path),

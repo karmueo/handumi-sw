@@ -423,6 +423,13 @@ def collect_table(
     return data
 
 
+def _format_camera_device(device: int | str) -> str:
+    """将整数索引或设备路径格式化为便于阅读的相机描述。"""
+    if isinstance(device, int):
+        return f"ID={device}（/dev/video{device}）"
+    return f"路径={device}"
+
+
 def table_command(args, snapshot):
     """求解新会话或独立复验；验证中断/失败立即使已有会话不可用于录制。"""
     if args.command == "table":
@@ -436,7 +443,7 @@ def table_command(args, snapshot):
         save_session(args.session_calibration, session)
     print(f"实际标定文件：{getattr(args, 'calibration', None)}；桌面文件：{args.session_calibration.resolve()}")
     print(
-        f"相机：ID={snapshot['camera_device']}（/dev/video{snapshot['camera_device']}）；"
+        f"相机：{_format_camera_device(snapshot['camera_device'])}；"
         f"Tracker：自动绑定单台 Vive Tracker；分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
     )
     print(f"实际时间偏移：{snapshot['time']['offset_s'] * 1000:.6f} ms；采用方式：{snapshot['time'].get('acceptance', 'automatic')}")
@@ -935,7 +942,7 @@ def main(argv=None):
         if args.geometry_only:
             print(
                 f"Tracker：自动绑定单台 Vive Tracker；"
-                f"相机：ID={snapshot['camera_device']}（/dev/video{snapshot['camera_device']}）；"
+                f"相机：{_format_camera_device(snapshot['camera_device'])}；"
                 f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
             )
             print("几何与硬件配置检查通过；如需标定时间偏移，请确认实物安装后运行 handumi calibrate umi time。")

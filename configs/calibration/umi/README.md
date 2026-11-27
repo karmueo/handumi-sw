@@ -17,7 +17,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 
 2. **获取并填入本机硬件与标定参数**：
    - **Vive Tracker 绑定**：实际使用时一台设备仅接入单个 Vive Tracker，系统会自动绑定，无需填写序列号。
-   - **相机 ID（`camera_device`）**：填写非负整数相机 ID（例如 `0` 对应 `/dev/video0`），可通过 `ls -l /dev/video*` 或 `v4l2-ctl --list-devices` 确认目标相机的视频编号。
+   - **相机设备（`camera_device`）**：支持非负整数相机 ID（例如 `0` 对应 `/dev/video0`）或显式 Linux 设备路径字符串；**推荐优先填写稳定路径**（如 `/dev/v4l/by-path/...-video-index0` 或唯一的 `/dev/v4l/by-id/...-video-index0`），避免 USB 重连后 `/dev/videoN` 编号漂移导致自动重连失败。可通过 `ls -l /dev/v4l/by-path/* /dev/v4l/by-id/*`、`ls -l /dev/video*` 或 `v4l2-ctl --list-devices` 确认目标相机路径。
    - **相机分辨率与内参（`resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`）**：使用标准鱼眼相机标定工具（如 Kalibr / OpenCV fisheye）按 `equidistant`（Kannala-Brandt）模型标定当前分辨率下的 `[fx, fy, cx, cy]` 与 4 个畸变系数 `[k1, k2, k3, k4]`。
    - **刚体安装外参（`tracker_camera`、`tracker_tcp`）**：
      - 通过手眼标定或外部标定导入 `tracker_camera`（`handumi calibrate umi import-tracker-camera`），并通过双 ArUco 夹爪观测标定 `tracker_tcp`（`handumi calibrate umi vive-tcp --output configs/calibration/umi/local/tracker_tcp.yaml --apply-calibration`，详见第 3 节）。
@@ -51,7 +51,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | 配置项 | 类型 / 格式 | 单位 / 约束 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | `schema` | `string` | 固定为 `"umi_calibration_v1"` | 是 | 配置文件格式版本号。 |
-| `camera_device` | `int` | 非负整数，如 `0`（对应 `/dev/video0`） | 是 | USB 相机视频设备 ID。 |
+| `camera_device` | `int \| string` | 非负整数（如 `0`）或非空设备路径（推荐 `/dev/v4l/by-path/...` 或 `/dev/v4l/by-id/...`） | 是 | USB 相机视频设备 ID 或稳定路径。 |
 | `resolution` | `list[int]` | `[width, height]`，正整数（像素） | 是 | 相机采集图像宽高；须与内参标定及可选 `crop_reference` 一致。 |
 | `fps` | `number` | 正数（Hz），默认 `30` | 否 | 相机采集帧率。 |
 | `fourcc` | `string` | 4 字符编码，默认 `"MJPG"` | 否 | OpenCV V4L2 图像采集格式编码。 |

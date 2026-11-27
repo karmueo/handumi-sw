@@ -5,7 +5,8 @@
 
 schema: umi_calibration_v1
 
-# USB 相机 ID（非负整数，例如 0 对应 /dev/video0；实际使用一台设备仅接入单个 Vive Tracker 并自动绑定）
+# USB 相机设备标识：非负整数 ID（如 0 对应 /dev/video0）或稳定 Linux 设备路径（推荐 /dev/v4l/by-path/... 或 /dev/v4l/by-id/...，避免 USB 重连后编号漂移）
+# 实际使用一台设备仅接入单个 Vive Tracker 并自动绑定
 camera_device: 0
 
 # 相机采集参数

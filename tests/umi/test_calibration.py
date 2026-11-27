@@ -65,6 +65,12 @@ def test_manual_config_verifies_and_allows_manual_edits():
     assert reverified["time"]["offset_s"] == -0.02
     assert "geometry_digest" not in reverified
 
+    # 支持稳定 V4L2 设备路径字符串（并自动去除首尾空白）。
+    by_path = "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0"
+    reverified["camera_device"] = f" {by_path} "
+    path_verified = verify(reverified)
+    assert path_verified["camera_device"] == by_path
+
     # 兼容历史配置文件中残留的顶层 geometry_digest 与 time.geometry_digest，且返回时自动剔除。
     legacy = {
         **reverified,
@@ -87,7 +93,8 @@ def test_manual_config_verifies_and_allows_manual_edits():
         (lambda cfg: cfg.update({"serial": "LHR-OLD"}), "serial"),
         (lambda cfg: cfg.update({"tracker_clock": "host_query_midpoint"}), "tracker_clock"),
         (lambda cfg: cfg.update({"camera_clock": "opencv_host_capture"}), "camera_clock"),
-        (lambda cfg: cfg.update({"camera_device": "/dev/video0"}), "camera_device"),
+        (lambda cfg: cfg.update({"camera_device": ""}), "camera_device"),
+        (lambda cfg: cfg.update({"camera_device": "   "}), "camera_device"),
         (lambda cfg: cfg.update({"camera_device": -1}), "camera_device"),
         (lambda cfg: cfg.update({"camera_device": True}), "camera_device"),
         (lambda cfg: cfg.update({"resolution": [640, -480]}), "resolution"),

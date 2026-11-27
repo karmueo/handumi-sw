@@ -162,11 +162,23 @@ v4l2-ctl \
   --list-devices
 ```
 
-记录鱼眼相机的数字 ID（如 `0` 对应 `/dev/video0`），供后续填入配置文件使用。若需自定义原生库或基站配置路径，可通过环境变量 `HANDUMI_SURVIVE_LIB` 或在命令行传入 `--survive-configfile <PATH>`（或在 [configs/rig.example.yaml](configs/rig.example.yaml) 对应的 `configs/rig.yaml` 中设置 `umi.survive_configfile`）。
-
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
 | `--list-devices` | 打印所有 V4L2 设备及关联节点路径 | 行为控制项 | 必填，无默认值 |
+
+```bash
+# 查看相机对应的稳定 V4L2 符号链接路径（by-path 按物理 USB 接口绑定，by-id 按设备标识绑定）
+ls \
+  -l \
+  /dev/v4l/by-path/* \
+  /dev/v4l/by-id/*
+```
+
+记录鱼眼相机的稳定路径（推荐优先选用 `/dev/v4l/by-path/...-video-index0` 或唯一的 `/dev/v4l/by-id/...-video-index0`），供后续填入 `configs/rig.yaml`（`cameras.right_wrist.index_or_path`）与 `configs/calibration/umi/local/calibration.yaml`（`camera_device`），避免 USB 断线重连后 `/dev/videoN` 编号漂移导致自动重连失败；亦可回退填写数字 ID（如 `0` 对应 `/dev/video0`）。同时建议将相机尽量直连主机 USB 口或使用独立供电 Hub，减少多级无源 Hub 供电不足引发的掉线。若需自定义原生库或基站配置路径，可通过环境变量 `HANDUMI_SURVIVE_LIB` 或在命令行传入 `--survive-configfile <PATH>`（或在 [configs/rig.example.yaml](configs/rig.example.yaml) 对应的 `configs/rig.yaml` 中设置 `umi.survive_configfile`）。
+
+| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
+| --- | --- | --- | --- |
+| 设备通配路径（位置参数） | 匹配本机 V4L2 按物理接口与设备 ID 生成的稳定软链接 | 输入目录/文件 | `/dev/v4l/by-path/*`、`/dev/v4l/by-id/*` |
 
 ## 2 标定
 
@@ -281,7 +293,7 @@ cp \
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
 | `schema` | 标定配置格式版本号 | 输入值 | 必填，固定字符串 `"umi_calibration_v1"` |
-| `camera_device` | USB 相机视频设备数字 ID | 输入值 | 必填，非负整数（如 `0` 对应 `/dev/video0`） |
+| `camera_device` | USB 相机视频设备 ID 或稳定设备路径 | 输入值 | 必填，非负整数（如 `0` 对应 `/dev/video0`）或非空路径字符串（推荐 `/dev/v4l/by-path/...` 或 `/dev/v4l/by-id/...`） |
 | `resolution` | 相机采集宽高 `[width, height]`（px） | 输入值 | 必填，2 个正整数列表 |
 | `fps` | 相机采集帧率（Hz） | 输入值 | 默认：`30`；支持：正数 |
 | `fourcc` | V4L2 四字符像素编码格式 | 输入值 | 默认：`"MJPG"`；支持：4 字符编码串 |

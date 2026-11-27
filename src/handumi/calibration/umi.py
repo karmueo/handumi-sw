@@ -73,8 +73,26 @@ def _validate_camera_fields(snapshot):
             f"calibration.yaml 已移除 {joined} 配置项，请删除对应字段"
         )
     camera_device = snapshot.get("camera_device")
-    if isinstance(camera_device, bool) or not isinstance(camera_device, int) or camera_device < 0:
-        raise ValueError("camera_device 必须为非负整数相机 ID（如 0 对应 /dev/video0）")
+    if isinstance(camera_device, bool):
+        raise ValueError(
+            "camera_device 必须为非负整数相机 ID（如 0）或非空设备路径字符串（如 /dev/v4l/by-path/...）"
+        )
+    if isinstance(camera_device, int):
+        if camera_device < 0:
+            raise ValueError(
+                "camera_device 必须为非负整数相机 ID（如 0）或非空设备路径字符串（如 /dev/v4l/by-path/...）"
+            )
+    elif isinstance(camera_device, str):
+        normalized_device = camera_device.strip()
+        if not normalized_device:
+            raise ValueError(
+                "camera_device 必须为非负整数相机 ID（如 0）或非空设备路径字符串（如 /dev/v4l/by-path/...）"
+            )
+        snapshot["camera_device"] = normalized_device
+    else:
+        raise ValueError(
+            "camera_device 必须为非负整数相机 ID（如 0）或非空设备路径字符串（如 /dev/v4l/by-path/...）"
+        )
 
     resolution = snapshot.get("resolution")
     if (
