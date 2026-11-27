@@ -100,6 +100,7 @@ def test_vive_create_and_resume_enable_strict_streaming(tmp_path, monkeypatch, r
     args = SimpleNamespace(resume=resume, repo_id="local/test", output_dir=tmp_path, encoder="cpu", fps=30)
     assert umi_capture._open_recording_dataset(args, {"resolution": [64, 48]}, {}) is dataset
     kwargs = factory.call_args.kwargs
+    assert kwargs["video_backend"] == "pyav"
     assert kwargs["streaming_encoding"] is True
     assert kwargs["encoder_queue_maxsize"] == 30
     assert kwargs["image_writer_threads"] == 0

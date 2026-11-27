@@ -222,7 +222,12 @@ def _build_merged_dataset(
     from handumi.dataset.lerobot_compat import DatasetCardInfo
 
     datasets = [
-        LeRobotDataset(repo_id=source.repo_id, root=source.root, download_videos=True)
+        LeRobotDataset(
+            repo_id=source.repo_id,
+            root=source.root,
+            download_videos=True,
+            video_backend="pyav",
+        )
         for source in plan.sources
     ]
     merged = merge_datasets(datasets, plan.output_repo_id, output_dir=build_root)

@@ -689,6 +689,7 @@ def _open_recording_dataset(args, snapshot, recording_metadata):
     print(f"视频编码：{selection.vcodec}（{kind}，流式）；策略：{args.encoder}。", flush=True)
     options = dict(
         rgb_encoder=_vive_rgb_encoder_config(selection.vcodec),
+        video_backend="pyav",
         streaming_encoding=True, encoder_queue_maxsize=30,
         encoder_threads=selection.threads, image_writer_threads=0,
     )

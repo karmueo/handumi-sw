@@ -561,6 +561,7 @@ def open_dataset(
         revision=resolved.revision,
         episodes=resolved_episodes,
         download_videos=download_videos,
+        video_backend="pyav",
     )
 
 
@@ -590,6 +591,7 @@ def download_dataset(
         episodes=_parse_episodes(episodes),
         download_videos=True,
         force_cache_sync=force_cache_sync,
+        video_backend="pyav",
     )
 
     return DatasetDownloadResult(

@@ -327,6 +327,7 @@ def validate_dataset_integrity(
             repo_id=repo_id or f"local/{dataset_root.name}",
             root=dataset_root,
             download_videos=False,
+            video_backend="pyav",
         )
         if len(loaded) != total_frames or loaded.meta.total_episodes != total_episodes:
             raise RuntimeError("LeRobotDataset load disagrees with dataset metadata")
@@ -378,6 +379,7 @@ def _build_curated_dataset(
         repo_id=plan.source_repo_id,
         root=plan.source_root,
         download_videos=True,
+        video_backend="pyav",
     )
     episode_mapping = {
         old_index: new_index

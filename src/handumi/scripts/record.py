@@ -1693,6 +1693,7 @@ def main() -> None:
     dataset_kwargs = {
         "repo_id": args.repo_id,
         "root": args.output_dir,
+        "video_backend": "pyav",
         "image_writer_processes": 0,
         "image_writer_threads": 0 if use_videos else max(1, 4 * len(cam_names)),
         "rgb_encoder": RGBEncoderConfig(vcodec=dataset_vcodec) if use_videos else None,

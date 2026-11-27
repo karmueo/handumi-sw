@@ -343,6 +343,7 @@ def _run_shard(args: dict, report) -> None:
             features=args["features"],
             root=args["root"],
             robot_type="umi",
+            video_backend="pyav",
             streaming_encoding=True,
             rgb_encoder=config,
             encoder_queue_maxsize=30,

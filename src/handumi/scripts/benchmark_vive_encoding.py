@@ -52,7 +52,7 @@ def _worker(args):
     }
     dataset = LeRobotDataset.create(
         "local/vive-encoding-benchmark", fps=args.fps, features=features,
-        root=args.run_dir / "dataset", use_videos=True,
+        root=args.run_dir / "dataset", use_videos=True, video_backend="pyav",
         rgb_encoder=(
             _vive_rgb_encoder_config(selection.vcodec)
             if streaming else RGBEncoderConfig(vcodec=selection.vcodec)
