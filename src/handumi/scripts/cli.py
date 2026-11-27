@@ -81,6 +81,10 @@ COMMANDS = {
     ("dataset", "export-tcp"): Command(
         "handumi.scripts.export_tcp", "Export Vive TCP demonstrations for DP training"
     ),
+    ("dataset", "viz"): Command(
+        "handumi.scripts.visualize_dataset",
+        "Replay a recorded episode in Rerun with a dedicated gripper openness view",
+    ),
     ("replay",): Command(
         "handumi.scripts.replay.replay_in_sim", "Replay a dataset in simulation"
     ),

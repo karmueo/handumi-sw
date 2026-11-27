@@ -670,7 +670,47 @@ handumi validate \
 | `--dry-run` | 仅打印校验计划，不加载数据 | 行为控制项 | 默认关闭 |
 | `--help-advanced` | 显示高级选项帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 4.2 关节可达性与共享摆放检查
+### 4.2 录制数据回放
+
+录制生成的原始 LeRobot 数据集可通过 `handumi dataset viz` 在 Rerun 中同步回放相机画面、**独立的夹爪开合度面板**（`Gripper openness`，0–1 归一化曲线）以及 `state`、`action` 曲线（命令实现见 [visualize_dataset.py](src/handumi/scripts/visualize_dataset.py)）。不指定区间参数时默认加载整个数据集的所有回合，可通过 Rerun 左侧 Recordings 列表按回合切换查看；也可使用 `--start-episode` / `--end-episode` 指定闭区间 `[start, end]`：
+
+```bash
+# 默认加载数据集下全部回合，在 Rerun 中按回合切换回放
+handumi dataset viz \
+  outputs/umi-demo \
+  --repo-id crystal/umi
+
+# 仅加载闭区间 [0, 10] 内的回合（共 11 个回合）
+handumi dataset viz \
+  outputs/umi-demo \
+  --start-episode 0 \
+  --end-episode 10 \
+  --repo-id crystal/umi
+```
+
+Rerun 模式会先按回合生成完整的 `.rrd` 数据（本地 MP4 数据集在系统具备 `FFmpeg >= 5.1` 时使用无损视频直引实现秒级加载；在较旧 FFmpeg 如 Ubuntu 22.04 / Jetson 默认 FFmpeg 4.4 下会自动切换为多线程 JPEG 帧写入，确保 Rerun 正常解码显示），全部准备就绪后再一次性打开 Rerun 窗口或远程服务，且默认处于暂停状态，避免加载过程中因新回合到达而抢焦点或覆盖暂停状态。本地窗口会在前台等待关闭（或按 `Ctrl-C` 主动退出），退出后自动清理 `~/.cache/handumi/viz/` 下的临时会话缓存。
+
+若在无桌面环境的远程机器（如 Jetson 无显示器）上查看，可追加 `--mode distant` 并在本地执行 `rerun rerun+http://<IP>:9876/proxy`（或浏览器访问 `http://<IP>:9090`），或追加 `--save --output-dir outputs/viz` 按回合导出 `.rrd` 文件后在本地用 `rerun outputs/viz/*.rrd` 打开；如需在 Viser 中以 3D 方式查看 TCP 轨迹与 RM75B 仿真运动，可去掉第 4.3 节 `handumi replay` 命令中的 `--headless`。
+
+| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
+| --- | --- | --- | --- |
+| `dataset`（位置参数） | 本地 LeRobot 数据集目录路径或 Hub repo id | 输入目录 | 必填，无默认值 |
+| `--start-episode` | 回放起始回合索引（0-based，含该回合） | 输入值 | 默认：`None`（不指定则从第 `0` 回合开始）；支持：非负整数 |
+| `--end-episode` | 回放结束回合索引（0-based，含该回合） | 输入值 | 默认：`None`（不指定则加载至最后回合，超出总回合数时自动截断）；二者均不指定时加载全部回合 |
+| `--repo-id` | 覆盖 Rerun 会话名与导出 `.rrd` 文件名使用的仓库标识 | 输入标识 | 默认：自动从本地目录推导（如 `local/<目录名>`），可显式传入 `crystal/umi` |
+| `--revision` | Hub 数据集修订分支 | 输入值 | 默认：`"main"` |
+| `--mode` | Rerun 查看模式（`local` 写完临时 `.rrd` 后前台打开窗口并清理缓存，`distant` 通过 Web/gRPC 托管临时 `.rrd`） | 行为控制项 | 默认：`local`；支持：`local`、`distant` |
+| `--save` | 按回合导出 `.rrd` 文件至 `--output-dir` 而不启动本地窗口 | 行为控制项 | 默认关闭 |
+| `--output-dir` | 启用 `--save` 时的 `.rrd` 保存目录 | 输出目录 | 默认：未设置 |
+| `--display-mode` | 可视化后端选择（`foxglove` 仅支持单个回合回放） | 行为控制项 | 默认：`rerun`；支持：`rerun`、`foxglove` |
+| `--web-port` / `--grpc-port` / `--host` | 远程 Rerun 或 Foxglove 服务端口与绑定地址 | 输入值 | 默认：`9090`（Foxglove 为 `8765`） / `9876` / `127.0.0.1` |
+| `--display-compressed-images` | 回退逐帧解码并以 JPEG 压缩图像写入（本地 MP4 默认走无损视频直引，无需开启） | 行为控制项 | 默认关闭 |
+| `--batch-size` / `--num-workers` | DataLoader 读取批大小与工作进程数 | 输入值 | 默认：`32` / `4` |
+| `--tolerance-s` | 时间戳对齐容差（s） | 输入值 | 默认：`1e-4` |
+| `--video-backend` | 视频解码后端 | 输入值 | 默认：`pyav`；支持：`pyav`、`torchcodec` |
+| `--autoplay` / `--no-autoplay` | 控制加载完成后是否自动播放，对 Rerun 与 Foxglove 均生效 | 行为控制项 | 默认：Rerun 暂停、Foxglove 自动播放；支持显式覆盖 |
+
+### 4.3 关节可达性与共享摆放检查
 
 先完成第 4.1 节检查。下列命令为整个数据集搜索仿真用共享机器人底座摆放并验证每回合逐帧位置误差 ≤ 5 mm、旋转误差 ≤ 5° 与夹爪-连杆安全间距 ≥ 1 mm（不检查桌面/环境/连杆间碰撞及接触动力学）。
 
@@ -710,7 +750,7 @@ handumi replay \
 | `--scene` / `--clean-view` / `--hide-trajectories` | 渲染场景 XML、隐藏网格标签及隐藏 TCP 轨迹 | 输入值 / 行为控制项 | 默认：`None` / 关闭 / 关闭 |
 | `--dry-run` | 仅打印回放与摆放计划，不加载数据 | 行为控制项 | 默认关闭 |
 
-### 4.3 汇总 QA 结果
+### 4.4 汇总 QA 结果
 
 存在上述共享摆放文件后执行汇总分析：
 
@@ -847,7 +887,7 @@ cat \
 #### 5.3.1 方案 A：全部回合按固定共享摆放转换
 
 ```bash
-# 按第 4.2 节生成的共享摆放对全部回合执行固定摆放筛选
+# 按第 4.3 节生成的共享摆放对全部回合执行固定摆放筛选
 handumi dataset screen \
   outputs/umi-demo \
   --robot rm75b \
@@ -857,7 +897,7 @@ handumi dataset screen \
   --deployment-calibration outputs/umi-demo/.handumi/base_placement/rm75b.yaml
 ```
 
-确认报告无 `rejected` 后再执行 `convert`；若出现 `rejected`，回到第 4.3 节更新 QA 报告并改用方案 B。参数定义见 [screen_dataset.py](src/handumi/scripts/screen_dataset.py)：
+确认报告无 `rejected` 后再执行 `convert`；若出现 `rejected`，回到第 4.4 节更新 QA 报告并改用方案 B。参数定义见 [screen_dataset.py](src/handumi/scripts/screen_dataset.py)：
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
@@ -938,7 +978,7 @@ handumi dataset curate \
 
 #### 5.3.3 方案 C：按回合独立搜索 XY 摆放转换
 
-适用于各回合动作需要不同仿真底座位置的场景。`episode-xy` 仅在平面 XY 为各段独立搜索仿真摆放（不搜 yaw、不随帧移动、不可作实体共用底座），不依赖第 4.2 节共享摆放（勿传入 `--deployment-calibration` 或 `--refresh-base-placement`）；执行前应先运行第 4.1 节 `handumi validate`。
+适用于各回合动作需要不同仿真底座位置的场景。`episode-xy` 仅在平面 XY 为各段独立搜索仿真摆放（不搜 yaw、不随帧移动、不可作实体共用底座），不依赖第 4.3 节共享摆放（勿传入 `--deployment-calibration` 或 `--refresh-base-placement`）；执行前应先运行第 4.1 节 `handumi validate`。
 
 ```bash
 # 为每个回合独立搜索仿真 XY 摆放并执行筛选
