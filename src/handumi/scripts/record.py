@@ -157,6 +157,7 @@ from handumi.utils.voice import (
     speech_duration_s,
 )
 from handumi.visualization import BACKGROUND_COLOR, LEFT_COLOR, RIGHT_COLOR
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 logging.basicConfig(
     level=logging.INFO,
@@ -566,11 +567,9 @@ class _RecordingRerun:
     """Live Rerun stream owned by the recorder (never opens another device)."""
 
     def __init__(self, cam_names: list[str], fps: int) -> None:
-        import rerun as rr
         import rerun.blueprint as rrb
         import rerun.datatypes as rdt
 
-        self.rr = rr
         self.trails = {
             "left": TrajectoryTrail(max(2, int(_RERUN_TRAIL_SECONDS * fps))),
             "right": TrajectoryTrail(max(2, int(_RERUN_TRAIL_SECONDS * fps))),
@@ -580,70 +579,86 @@ class _RecordingRerun:
             "right": TrajectoryTrail(max(2, int(_RERUN_TRAIL_SECONDS * fps))),
         }
         self._healthy = True
-        rr.init("handumi_record", spawn=True)
-        rr.log("tracking", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-        for path, name, color in (
-            ("observation.feetech.left_width_mm", "left_width_mm", LEFT_COLOR),
-            ("observation.feetech.right_width_mm", "right_width_mm", RIGHT_COLOR),
-        ):
-            rr.log(path, rr.SeriesLines(colors=[[*color, 255]], widths=[2.5], names=[name]), static=True)
+        rr = open_managed_rerun("handumi_record")
+        self.rr = rr
+        try:
+            rr.log("tracking", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+            for path, name, color in (
+                ("observation.feetech.left_width_mm", "left_width_mm", LEFT_COLOR),
+                ("observation.feetech.right_width_mm", "right_width_mm", RIGHT_COLOR),
+            ):
+                rr.log(path, rr.SeriesLines(colors=[[*color, 255]], widths=[2.5], names=[name]), static=True)
 
-        corners = [[sx * 0.75, sy * 0.75, sz * 0.4]
-                   for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
-        rr.log("tracking/bounds", rr.Points3D(corners, colors=[[128, 100, 100, 90]] * 8, radii=0.004), static=True)
-        recent = rrb.VisibleTimeRanges(rrb.VisibleTimeRange(
-            timeline="log_time",
-            range=rdt.TimeRange(
-                start=rdt.TimeRangeBoundary.cursor_relative(seconds=-_RERUN_CHART_WINDOW_S),
-                end=rdt.TimeRangeBoundary.cursor_relative(seconds=0.0),
-            ),
-        ))
-        chart = rrb.TimeSeriesView(
-            origin="/",
-            contents=["/observation.feetech.left_width_mm", "/observation.feetech.right_width_mm"],
-            name="gripper_width_mm",
-            axis_y=rrb.ScalarAxis(range=(0.0, 90.0)),
-            time_ranges=recent,
-            plot_legend=rrb.Corner2D.LeftTop,
-        )
-        right = chart if not cam_names else rrb.Vertical(
-            rrb.Horizontal(*[
-                rrb.Spatial2DView(origin=f"/observation.images.{name}", name=name)
-                for name in cam_names
-            ]),
-            chart,
-            row_shares=[3, 2],
-        )
-        status = rrb.TextDocumentView(
-            origin="/recording",
-            contents=["/recording/status"],
-            name="recording_status",
-        )
-        rr.send_blueprint(rrb.Blueprint(
-            rrb.Vertical(
-                rrb.Horizontal(
-                    rrb.Spatial3DView(origin="/tracking", name="controller_trajectory",
-                                       background=rrb.Background(color=[*BACKGROUND_COLOR, 255])),
-                    right,
-                    column_shares=[2, 3],
+            corners = [[sx * 0.75, sy * 0.75, sz * 0.4]
+                       for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+            rr.log("tracking/bounds", rr.Points3D(corners, colors=[[128, 100, 100, 90]] * 8, radii=0.004), static=True)
+            recent = rrb.VisibleTimeRanges(rrb.VisibleTimeRange(
+                timeline="log_time",
+                range=rdt.TimeRange(
+                    start=rdt.TimeRangeBoundary.cursor_relative(seconds=-_RERUN_CHART_WINDOW_S),
+                    end=rdt.TimeRangeBoundary.cursor_relative(seconds=0.0),
                 ),
-                status,
-                row_shares=[10, 1],
-            ),
-            rrb.BlueprintPanel(state="collapsed"),
-            rrb.SelectionPanel(state="collapsed"),
-            rrb.TimePanel(state="collapsed"),
-        ), make_active=True, make_default=True)
-        self.set_status("READY", "Waiting to start the first episode")
+            ))
+            chart = rrb.TimeSeriesView(
+                origin="/",
+                contents=["/observation.feetech.left_width_mm", "/observation.feetech.right_width_mm"],
+                name="gripper_width_mm",
+                axis_y=rrb.ScalarAxis(range=(0.0, 90.0)),
+                time_ranges=recent,
+                plot_legend=rrb.Corner2D.LeftTop,
+            )
+            right = chart if not cam_names else rrb.Vertical(
+                rrb.Horizontal(*[
+                    rrb.Spatial2DView(origin=f"/observation.images.{name}", name=name)
+                    for name in cam_names
+                ]),
+                chart,
+                row_shares=[3, 2],
+            )
+            status = rrb.TextDocumentView(
+                origin="/recording",
+                contents=["/recording/status"],
+                name="recording_status",
+            )
+            rr.send_blueprint(rrb.Blueprint(
+                rrb.Vertical(
+                    rrb.Horizontal(
+                        rrb.Spatial3DView(origin="/tracking", name="controller_trajectory",
+                                           background=rrb.Background(color=[*BACKGROUND_COLOR, 255])),
+                        right,
+                        column_shares=[2, 3],
+                    ),
+                    status,
+                    row_shares=[10, 1],
+                ),
+                rrb.BlueprintPanel(state="collapsed"),
+                rrb.SelectionPanel(state="collapsed"),
+                rrb.TimePanel(state="collapsed"),
+            ), make_active=True, make_default=True)
+            self.set_status("READY", "Waiting to start the first episode")
+        except BaseException:
+            self.close()
+            raise
 
     def set_status(self, state: str, detail: str) -> None:
         """Show the current recorder state as a persistent operator flag."""
-        self.rr.log(
-            "recording/status",
-            self.rr.TextDocument(
-                f"# {state}\n\n{detail}", media_type="text/markdown"
-            ),
-        )
+        if not self._healthy:
+            return
+        try:
+            self.rr.log(
+                "recording/status",
+                self.rr.TextDocument(
+                    f"# {state}\n\n{detail}", media_type="text/markdown"
+                ),
+            )
+        except Exception:
+            self._healthy = False
+            log.debug("Rerun status update failed; disabling live view.", exc_info=True)
+
+    def close(self) -> None:
+        """关闭 Rerun 连接并终止由录制会话启动的 Viewer 窗口。"""
+        self._healthy = False
+        self.rr.close()
 
     def log(self, cam_frames: dict, sample: ControllerPairSample, widths: GripperWidths) -> None:
         """Log a frame without allowing a viewer problem to stop recording."""
@@ -2093,6 +2108,8 @@ def main() -> None:
             finalization_error = exc
             log.exception("Dataset finalization failed; do not upload this dataset.")
         finally:
+            if rerun is not None:
+                rerun.close()
             if audio_recorder is not None:
                 audio_recorder.close()
             disconnect_cameras(cameras)

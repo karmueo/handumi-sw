@@ -6,7 +6,6 @@ import argparse
 import json
 import select
 import signal
-import socket
 import sys
 import termios
 import threading
@@ -72,6 +71,10 @@ from handumi.tracking.battery import (
     parse_low_battery_percent,
 )
 from handumi.tracking.vive import ViveTrackingProvider
+from handumi.visualize.rerun_viewer import (
+    spawn_managed_viewer,
+    terminate_viewer_process,
+)
 
 DOCTOR_READINESS_TIMEOUT_S = 10.0  # 诊断模式下等待追踪、双标签和同步就绪的超时秒数。
 DOCTOR_BATTERY_TIMEOUT_S = 20.0  # 诊断模式下等待 Tracker 上报有效电量的总超时秒数（覆盖约 10 秒心跳周期）。
@@ -606,10 +609,11 @@ def _parse_gripper_hold_ms(value):
 class _RerunCaptureViewer:
     """将显式 RecordingStream 适配为采集预览使用的 rr 模块接口。"""
 
-    def __init__(self, stream, rr) -> None:
-        """包装相机与追踪预览共享的记录流。"""
+    def __init__(self, stream, rr, process=None) -> None:
+        """包装相机与追踪预览共享的记录流，并持有受管 Viewer 进程。"""
         self.stream = stream
         self._rr = rr
+        self._process = process
 
     def __getattr__(self, name):
         """把 Rerun archetype 访问委托给 rerun 模块。"""
@@ -624,53 +628,56 @@ class _RerunCaptureViewer:
         self.stream.set_time(timeline, **kwargs)
 
     def flush(self) -> None:
-        """在长时间保存前推送最新状态。"""
-        self.stream.flush()
-
-    def disconnect(self) -> None:
-        """刷新并关闭共享记录流。"""
+        """在长时间保存前推送最新状态；若窗口已被手动关闭则忽略连接中断。"""
+        proc = self._process
+        if proc is not None and proc.poll() is not None:
+            return
         try:
             self.stream.flush()
+        except RuntimeError:
+            pass
+
+    def disconnect(self) -> None:
+        """刷新、关闭共享记录流，并终止由本会话拉起的 Viewer 窗口进程。"""
+        proc = self._process
+        self._process = None
+        try:
+            try:
+                if proc is None or proc.poll() is None:
+                    try:
+                        self.stream.flush()
+                    except RuntimeError:
+                        pass
+            finally:
+                self.stream.disconnect()
         finally:
-            self.stream.disconnect()
+            terminate_viewer_process(proc)
 
 
 def _start_camera_viewer(args, session):
-    """启动相机、追踪、夹爪与健康状态共享的 Rerun 窗口。"""
+    """启动相机、追踪、夹爪与健康状态共享的受管 Rerun 窗口。"""
     if args.no_preview:
         return None
-    import rerun as rr
-    import rerun.blueprint as rrb
-    import rerun_cli
-
-    # 避免连接已有的旧版 Viewer，使用当前 SDK 自带的二进制及独立端口。
-    viewer_dir = Path(rerun_cli.__file__).parent
-    if sys.platform == "darwin" and (viewer_dir / "Rerun.app").exists():
-        executable = viewer_dir / "Rerun.app/Contents/MacOS/Rerun"
-    else:
-        executable = viewer_dir / ("rerun.exe" if sys.platform == "win32" else "rerun")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    stream = rr.RecordingStream("handumi_umi")
-    # Viewer 启动超时后 SDK 仍会尝试连接，导致保存或退出时等待失效的 gRPC 端口。
-    rr.spawn(port=port, executable_path=str(executable), recording=stream, connect=False)
+    proc = None
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-            pass
-    except OSError as exc:
+        import rerun as rr
+        import rerun.blueprint as rrb
+
+        proc, port = spawn_managed_viewer()
+        stream = rr.RecordingStream("handumi_umi")
+        rr.connect_grpc(f"rerun+http://127.0.0.1:{port}/proxy", recording=stream)
+        viewer = _RerunCaptureViewer(stream, rr, process=proc)
+        stream.send_blueprint(
+            capture_blueprint(rrb, table_frame=session is not None),
+            make_active=True,
+            make_default=True,
+        )
+        init_tracking_preview(viewer, session)
+        return viewer
+    except (OSError, RuntimeError, ImportError, TimeoutError, ValueError) as exc:
+        terminate_viewer_process(proc)
         print(f"Rerun 预览不可用，继续无预览采集（{exc}）。", file=sys.stderr, flush=True)
         return None
-
-    rr.connect_grpc(f"rerun+http://127.0.0.1:{port}/proxy", recording=stream)
-    viewer = _RerunCaptureViewer(stream, rr)
-    stream.send_blueprint(
-        capture_blueprint(rrb, table_frame=session is not None),
-        make_active=True,
-        make_default=True,
-    )
-    init_tracking_preview(viewer, session)
-    return viewer
 
 
 def _open_recording_dataset(args, snapshot, recording_metadata):

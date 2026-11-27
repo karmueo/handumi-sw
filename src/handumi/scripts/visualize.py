@@ -13,6 +13,7 @@ from handumi.config import DEFAULT_RIG_CONFIG
 from handumi.feetech.calibration import assert_calibrated, load_config
 from handumi.feetech.gripper import FeetechGripperPair
 from handumi.visualization import LEFT_COLOR, RIGHT_COLOR
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -40,7 +41,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> None:
-    import rerun as rr
     import rerun.blueprint as rrb
 
     config = load_config(args.rig_config)
@@ -70,16 +70,17 @@ def run(args: argparse.Namespace) -> None:
             camera.connect()
             cameras.append(camera)
 
-        rr.init("handumi_visualize", spawn=True)
-        stack.callback(rr.rerun_shutdown)
+        viewer = stack.enter_context(
+            open_managed_rerun("handumi_visualize", shutdown_global=True)
+        )
         width_paths = [
             f"/observation.feetech.{side}_width_mm" for side in ("left", "right")
         ]
         for path, color in zip(width_paths, (LEFT_COLOR, RIGHT_COLOR), strict=True):
-            rr.log(
-                path, rr.SeriesLines(colors=[[*color, 255]], widths=[2.5]), static=True
+            viewer.log(
+                path, viewer.SeriesLines(colors=[[*color, 255]], widths=[2.5]), static=True
             )
-        rr.send_blueprint(
+        viewer.send_blueprint(
             rrb.Blueprint(
                 rrb.Vertical(
                     rrb.Horizontal(
@@ -120,14 +121,14 @@ def run(args: argparse.Namespace) -> None:
             frame_start = time.monotonic()
             widths = grippers.read_normalized_widths()
             samples = [camera.sample_at() for camera in cameras]
-            rr.set_time("sensor_time", duration=frame_start - started)
+            viewer.set_time("sensor_time", duration=frame_start - started)
             for name, sample in zip(args.cameras, samples, strict=True):
-                rr.log(
+                viewer.log(
                     f"observation.images.{name}",
-                    rr.Image(sample.image).compress(jpeg_quality=75),
+                    viewer.Image(sample.image).compress(jpeg_quality=75),
                 )
-            rr.log(width_paths[0], rr.Scalars(widths.left_mm))
-            rr.log(width_paths[1], rr.Scalars(widths.right_mm))
+            viewer.log(width_paths[0], viewer.Scalars(widths.left_mm))
+            viewer.log(width_paths[1], viewer.Scalars(widths.right_mm))
             time.sleep(max(0.0, 1 / args.fps - (time.monotonic() - frame_start)))
 
 

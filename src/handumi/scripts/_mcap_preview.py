@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
-import time
-from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
 from handumi.tracking.base import ControllerPairSample
+from handumi.visualize.rerun_viewer import (
+    pick_free_port,
+    register_viewer_process,
+    resolve_rerun_executable,
+    terminate_viewer_process,
+    wait_viewer_ready,
+)
 
 
 def encode_jpeg(rgb_image: np.ndarray, quality: int) -> bytes:
@@ -159,30 +163,7 @@ class RerunMcapViewer:
 
 def terminate_process(proc: subprocess.Popen[bytes] | None) -> None:
     """温和终止并回收关联的 Rerun Viewer 子进程。"""
-    if proc is None or proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=1.0)
-
-
-def wait_viewer_ready(
-    proc: subprocess.Popen[bytes], port: int, *, timeout_s: float = 2.0
-) -> bool:
-    """等待 Rerun Viewer gRPC 端口就绪；若进程提前退出或超时则返回 False。"""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return False
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return True
-        except OSError:
-            time.sleep(0.05)
-    return False
+    terminate_viewer_process(proc)
 
 
 def start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
@@ -193,16 +174,9 @@ def start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
     try:
         import rerun as rr
         import rerun.blueprint as rrb
-        import rerun_cli
 
-        viewer_dir = Path(rerun_cli.__file__).parent
-        if sys.platform == "darwin" and (viewer_dir / "Rerun.app").exists():
-            executable = viewer_dir / "Rerun.app/Contents/MacOS/Rerun"
-        else:
-            executable = viewer_dir / ("rerun.exe" if sys.platform == "win32" else "rerun")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        executable = resolve_rerun_executable()
+        port = pick_free_port()
 
         env = {**os.environ, "RERUN_APP_ONLY": "true"}
         proc = subprocess.Popen(
@@ -221,6 +195,7 @@ def start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        register_viewer_process(proc)
         if not wait_viewer_ready(proc, port):
             terminate_process(proc)
             print("Rerun 预览不可用，继续无预览采集。", file=sys.stderr, flush=True)

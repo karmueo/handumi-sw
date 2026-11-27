@@ -57,6 +57,7 @@ from handumi.tracking.pico import (
 )
 from handumi.utils.trajectory import TrajectoryTrail
 from handumi.visualization import BACKGROUND_COLOR, LEFT_COLOR, RIGHT_COLOR
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 log = logging.getLogger("handumi.calibrate_spatial")
 DEFAULT_SPATIAL = Path("outputs/calibration/spatial.yaml")
@@ -911,65 +912,68 @@ def cmd_verify(args: argparse.Namespace) -> None:
 def _init_rerun_view(
     camera_names: list[str], board: CharucoBoardSpec, *, spawn: bool = True
 ):
-    import rerun as rr
     import rerun.blueprint as rrb
 
-    rr.init("handumi_spatial_calibration", spawn=spawn)
-    rr.log("table", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+    rr = open_managed_rerun("handumi_spatial_calibration", spawn=spawn)
+    try:
+        rr.log("table", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
 
-    width, height = board.size_m
-    outline = np.array(
-        [
-            [-width / 2, -height / 2, 0],
-            [width / 2, -height / 2, 0],
-            [width / 2, height / 2, 0],
-            [-width / 2, height / 2, 0],
-            [-width / 2, -height / 2, 0],
-        ],
-        dtype=np.float32,
-    )
-    rr.log(
-        "table/charuco",
-        rr.LineStrips3D([outline], colors=[[230, 230, 230]], radii=0.002),
-        static=True,
-    )
-    rr.log(
-        "table/axes",
-        rr.Arrows3D(
-            origins=[[0, 0, 0]] * 3,
-            vectors=[[0.12, 0, 0], [0, 0.12, 0], [0, 0, 0.12]],
-            colors=[[230, 70, 70], [70, 220, 100], [80, 140, 255]],
-            radii=0.004,
-            labels=["+X", "+Y", "+Z"],
-        ),
-        static=True,
-    )
-
-    camera_views = [
-        rrb.Spatial2DView(
-            origin=f"/table/cameras/{camera_name}", name=camera_name
+        width, height = board.size_m
+        outline = np.array(
+            [
+                [-width / 2, -height / 2, 0],
+                [width / 2, -height / 2, 0],
+                [width / 2, height / 2, 0],
+                [-width / 2, height / 2, 0],
+                [-width / 2, -height / 2, 0],
+            ],
+            dtype=np.float32,
         )
-        for camera_name in camera_names
-    ]
-    right_column = (
-        rrb.Vertical(*camera_views) if len(camera_views) > 1 else camera_views[0]
-    )
-    blueprint = rrb.Blueprint(
-        rrb.Horizontal(
-            rrb.Spatial3DView(
-                origin="/table",
-                name="calibrated_table",
-                background=rrb.Background(color=[*BACKGROUND_COLOR, 255]),
+        rr.log(
+            "table/charuco",
+            rr.LineStrips3D([outline], colors=[[230, 230, 230]], radii=0.002),
+            static=True,
+        )
+        rr.log(
+            "table/axes",
+            rr.Arrows3D(
+                origins=[[0, 0, 0]] * 3,
+                vectors=[[0.12, 0, 0], [0, 0.12, 0], [0, 0, 0.12]],
+                colors=[[230, 70, 70], [70, 220, 100], [80, 140, 255]],
+                radii=0.004,
+                labels=["+X", "+Y", "+Z"],
             ),
-            right_column,
-            column_shares=[3, 2],
-        ),
-        rrb.BlueprintPanel(state="collapsed"),
-        rrb.SelectionPanel(state="collapsed"),
-        rrb.TimePanel(state="collapsed"),
-    )
-    rr.send_blueprint(blueprint, make_active=True, make_default=True)
-    return rr
+            static=True,
+        )
+
+        camera_views = [
+            rrb.Spatial2DView(
+                origin=f"/table/cameras/{camera_name}", name=camera_name
+            )
+            for camera_name in camera_names
+        ]
+        right_column = (
+            rrb.Vertical(*camera_views) if len(camera_views) > 1 else camera_views[0]
+        )
+        blueprint = rrb.Blueprint(
+            rrb.Horizontal(
+                rrb.Spatial3DView(
+                    origin="/table",
+                    name="calibrated_table",
+                    background=rrb.Background(color=[*BACKGROUND_COLOR, 255]),
+                ),
+                right_column,
+                column_shares=[3, 2],
+            ),
+            rrb.BlueprintPanel(state="collapsed"),
+            rrb.SelectionPanel(state="collapsed"),
+            rrb.TimePanel(state="collapsed"),
+        )
+        rr.send_blueprint(blueprint, make_active=True, make_default=True)
+        return rr
+    except BaseException:
+        rr.close()
+        raise
 
 
 def _rectification_maps(
@@ -1101,6 +1105,7 @@ def cmd_visualize(args: argparse.Namespace) -> None:
 
     intrinsics = {name: _intrinsics(spatial, name) for name in camera_names}
     cameras: dict[str, CameraDevice] = {}
+    rr = None
     tracker = _connect_tracker(args)
     try:
         for name in camera_names:
@@ -1217,6 +1222,8 @@ def cmd_visualize(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         log.info("Stopping Rerun calibration view.")
     finally:
+        if rr is not None:
+            rr.close()
         for camera in cameras.values():
             camera.disconnect()
         tracker.stop()

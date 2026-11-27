@@ -23,6 +23,7 @@ from handumi.cameras.base import CameraSample
 from handumi.scripts import calibrate_umi, umi_capture
 from handumi.scripts._umi_session import calibration_paths, load_session, save_session
 from handumi.scripts._umi_table_diagnostics import TableDiagnostics
+from handumi.visualize import rerun_viewer
 
 
 def test_table_geometry_and_height(table_setup):
@@ -260,7 +261,10 @@ def test_stationary_preview_displays_completion(table_setup, monkeypatch):
     monkeypatch.setattr(calibrate_umi, "detect_board_details", lambda *a, **k: (tuple(np.asarray(part) for part in data["observations"][0]), []))
     monkeypatch.setattr(calibrate_umi, "stationary", lambda *a: True)
     monkeypatch.setattr(calibrate_umi, "StationaryViewCapture", lambda: StationaryViewCapture(1))
-    for name in ["init", "log", "send_blueprint", "disconnect"]:
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", Mock(return_value=(proc, 9877)))
+    for name in ["init", "connect_grpc", "log", "send_blueprint", "disconnect"]:
         monkeypatch.setattr(rr, name, Mock())
     result = calibrate_umi.collect_table(profile, 1, warmup_s=0, require_stationary=True)
     assert result["camera_times"] == [0.83]
@@ -268,6 +272,7 @@ def test_stationary_preview_displays_completion(table_setup, monkeypatch):
     statuses = [call.args[1] for call in rr.log.call_args_list if call.args[0] == "calibration/status"]
     assert "VIEW COMPLETE" in str(statuses[-1].text.as_arrow_array().to_pylist())
     rr.disconnect.assert_called_once()
+    proc.terminate.assert_called_once()
 
 
 def target_capture_devices(data, frames_per_view=15):
@@ -353,7 +358,10 @@ def test_target_preview_and_diagnostics_save_last_frame(table_setup, tmp_path, m
             tuple(np.asarray(part) for part in data["observations"][0]), [],
         ),
     )
-    for name in ["init", "log", "send_blueprint", "disconnect"]:
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", Mock(return_value=(proc, 9877)))
+    for name in ["init", "connect_grpc", "log", "send_blueprint", "disconnect"]:
         monkeypatch.setattr(rr, name, Mock())
 
     result = calibrate_umi.collect_table(
@@ -394,6 +402,7 @@ def test_target_preview_and_diagnostics_save_last_frame(table_setup, tmp_path, m
     assert "# CURRENT VIEW COMPLETE" in rendered[-1]
     assert "Completed views: 15/15" in rendered[-1]
     rr.disconnect.assert_called_once()
+    proc.terminate.assert_called_once()
 
 
 def test_table_preview_keeps_labels_and_uses_simplified_status(monkeypatch):
@@ -546,7 +555,10 @@ def test_target_capture_interrupt_releases_devices_and_saves_partial_diagnostics
             tuple(np.asarray(part) for part in data["observations"][0]), [],
         ),
     )
-    for name in ["init", "log", "send_blueprint", "disconnect"]:
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", Mock(return_value=(proc, 9877)))
+    for name in ["init", "connect_grpc", "log", "send_blueprint", "disconnect"]:
         monkeypatch.setattr(rr, name, Mock())
 
     with pytest.raises(KeyboardInterrupt):
@@ -556,6 +568,7 @@ def test_target_capture_interrupt_releases_devices_and_saves_partial_diagnostics
         )
     assert closed == [True]
     rr.disconnect.assert_called_once()
+    proc.terminate.assert_called_once()
     assert len(diagnostics.data["observations"]) == 5
     assert diagnostics.data["sampling_policy"]["completed_views"] == 0
     diagnostics.finish(error=KeyboardInterrupt())

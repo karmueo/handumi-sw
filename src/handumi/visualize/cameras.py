@@ -19,6 +19,7 @@ from handumi.cameras import (
     read_camera_frames,
     resolve_camera_ids,
 )
+from handumi.visualize.rerun_viewer import ManagedRerunViewer, open_managed_rerun
 
 log = logging.getLogger("handumi.visualize.cameras")
 
@@ -45,6 +46,8 @@ class RerunCameraViewer:
         self.jpeg_quality = jpeg_quality
         self._queue: queue.Queue[object] = queue.Queue(maxsize=1)
         self._thread: threading.Thread | None = None
+        self._viewer: ManagedRerunViewer | None = None
+        self._viewer_lock = threading.Lock()
         self._closed = False
         self._failed = False
         self.dropped_batches = 0
@@ -109,15 +112,28 @@ class RerunCameraViewer:
             pass
         if self._thread is not None:
             self._thread.join(timeout=max(0.0, timeout_s))
+        with self._viewer_lock:
+            viewer = self._viewer
+            self._viewer = None
+        if viewer is not None:
+            try:
+                viewer.close()
+            except Exception:
+                log.debug("Rerun shutdown failed.", exc_info=True)
 
     def _run(self) -> None:
-        rr = None
+        viewer: ManagedRerunViewer | None = None
         try:
-            import rerun as rr
+            if self._closed:
+                return
             import rerun.blueprint as rrb
 
-            rr.init(self.application_id, spawn=True)
-            rr.send_blueprint(
+            viewer = open_managed_rerun(self.application_id, shutdown_global=True)
+            with self._viewer_lock:
+                if self._closed:
+                    return
+                self._viewer = viewer
+            viewer.send_blueprint(
                 rrb.Blueprint(
                     rrb.Grid(
                         *[
@@ -139,11 +155,13 @@ class RerunCameraViewer:
                 if item is _STOP:
                     break
                 capture_time_ns, images = item
-                rr.set_time("capture_time", timestamp=np.datetime64(int(capture_time_ns), "ns"))
+                viewer.set_time(
+                    "capture_time", timestamp=np.datetime64(int(capture_time_ns), "ns")
+                )
                 for key, image in images.items():
-                    rr.log(
+                    viewer.log(
                         key,
-                        rr.Image(image).compress(jpeg_quality=self.jpeg_quality),
+                        viewer.Image(image).compress(jpeg_quality=self.jpeg_quality),
                     )
         except Exception:
             self._failed = True
@@ -151,9 +169,12 @@ class RerunCameraViewer:
                 "Rerun camera view failed; teleoperation and recording continue."
             )
         finally:
-            if rr is not None:
+            with self._viewer_lock:
+                active_viewer = self._viewer or viewer
+                self._viewer = None
+            if active_viewer is not None:
                 try:
-                    rr.rerun_shutdown()
+                    active_viewer.close()
                 except Exception:
                     log.debug("Rerun shutdown failed.", exc_info=True)
 

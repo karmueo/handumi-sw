@@ -97,6 +97,7 @@ from handumi.tracking.pico import PICO_MODE_CHOICES, normalize_pico_mode
 from handumi.utils.speech import log_say
 from handumi.utils.trajectory import TrajectoryTrail
 from handumi.visualization import BACKGROUND_COLOR, LEFT_COLOR, RIGHT_COLOR
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 logging.basicConfig(
     level=logging.INFO,
@@ -362,86 +363,89 @@ def _init_rerun(enabled: bool, cam_names: list[str]):
     cameras top-right, gripper-width chart bottom-right."""
     if not enabled:
         return None
-    import rerun as rr
     import rerun.blueprint as rrb
     import rerun.datatypes as rdt
 
-    rr.init("handumi_teleop_sim", spawn=True)
-    rr.log("tracking", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-    for path, name, color in (
-        ("observation.feetech.left_width_mm", "left_width_mm", LEFT_COLOR),
-        ("observation.feetech.right_width_mm", "right_width_mm", RIGHT_COLOR),
-    ):
+    rr = open_managed_rerun("handumi_teleop_sim")
+    try:
+        rr.log("tracking", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+        for path, name, color in (
+            ("observation.feetech.left_width_mm", "left_width_mm", LEFT_COLOR),
+            ("observation.feetech.right_width_mm", "right_width_mm", RIGHT_COLOR),
+        ):
+            rr.log(
+                path,
+                rr.SeriesLines(colors=[[*color, 255]], widths=[2.5], names=[name]),
+                static=True,
+            )
+        # Faint corner markers spanning the working volume: the 3D view auto-fits
+        # to data bounds, so these fix the initial framing/zoom (wide horizontally,
+        # short vertically) instead of hugging the first few points.
+        half_xy, half_z = 0.75, 0.4
+        corners = [
+            [sx * half_xy, sy * half_xy, sz * half_z]
+            for sx in (-1, 1)
+            for sy in (-1, 1)
+            for sz in (-1, 1)
+        ]
         rr.log(
-            path,
-            rr.SeriesLines(colors=[[*color, 255]], widths=[2.5], names=[name]),
+            "tracking/bounds",
+            rr.Points3D(corners, colors=[[128, 100, 100, 90]] * len(corners), radii=0.004),
             static=True,
         )
-    # Faint corner markers spanning the working volume: the 3D view auto-fits
-    # to data bounds, so these fix the initial framing/zoom (wide horizontally,
-    # short vertically) instead of hugging the first few points.
-    half_xy, half_z = 0.75, 0.4
-    corners = [
-        [sx * half_xy, sy * half_xy, sz * half_z]
-        for sx in (-1, 1)
-        for sy in (-1, 1)
-        for sz in (-1, 1)
-    ]
-    rr.log(
-        "tracking/bounds",
-        rr.Points3D(corners, colors=[[128, 100, 100, 90]] * len(corners), radii=0.004),
-        static=True,
-    )
 
-    recent = rrb.VisibleTimeRanges(
-        rrb.VisibleTimeRange(
-            timeline="log_time",
-            range=rdt.TimeRange(
-                start=rdt.TimeRangeBoundary.cursor_relative(seconds=-_CHART_WINDOW_S),
-                end=rdt.TimeRangeBoundary.cursor_relative(seconds=0.0),
-            ),
+        recent = rrb.VisibleTimeRanges(
+            rrb.VisibleTimeRange(
+                timeline="log_time",
+                range=rdt.TimeRange(
+                    start=rdt.TimeRangeBoundary.cursor_relative(seconds=-_CHART_WINDOW_S),
+                    end=rdt.TimeRangeBoundary.cursor_relative(seconds=0.0),
+                ),
+            )
         )
-    )
-    width_chart = rrb.TimeSeriesView(
-        origin="/",
-        contents=[
-            "/observation.feetech.left_width_mm",
-            "/observation.feetech.right_width_mm",
-        ],
-        name="gripper_width_mm",
-        axis_y=rrb.ScalarAxis(range=(0.0, 90.0)),
-        time_ranges=recent,
-        plot_legend=rrb.Corner2D.LeftTop,
-    )
-    if cam_names:
-        right_column = rrb.Vertical(
+        width_chart = rrb.TimeSeriesView(
+            origin="/",
+            contents=[
+                "/observation.feetech.left_width_mm",
+                "/observation.feetech.right_width_mm",
+            ],
+            name="gripper_width_mm",
+            axis_y=rrb.ScalarAxis(range=(0.0, 90.0)),
+            time_ranges=recent,
+            plot_legend=rrb.Corner2D.LeftTop,
+        )
+        if cam_names:
+            right_column = rrb.Vertical(
+                rrb.Horizontal(
+                    *[
+                        rrb.Spatial2DView(origin=f"/observation.images.{name}", name=name)
+                        for name in cam_names
+                    ]
+                ),
+                width_chart,
+                row_shares=[3, 2],
+            )
+        else:
+            right_column = width_chart
+        blueprint = rrb.Blueprint(
             rrb.Horizontal(
-                *[
-                    rrb.Spatial2DView(origin=f"/observation.images.{name}", name=name)
-                    for name in cam_names
-                ]
+                rrb.Spatial3DView(
+                    origin="/tracking",
+                    name="controller_trajectory",
+                    background=rrb.Background(color=[*BACKGROUND_COLOR, 255]),
+                ),
+                right_column,
+                column_shares=[2, 3],
             ),
-            width_chart,
-            row_shares=[3, 2],
+            rrb.BlueprintPanel(state="collapsed"),
+            rrb.SelectionPanel(state="collapsed"),
+            rrb.TimePanel(state="collapsed"),
         )
-    else:
-        right_column = width_chart
-    blueprint = rrb.Blueprint(
-        rrb.Horizontal(
-            rrb.Spatial3DView(
-                origin="/tracking",
-                name="controller_trajectory",
-                background=rrb.Background(color=[*BACKGROUND_COLOR, 255]),
-            ),
-            right_column,
-            column_shares=[2, 3],
-        ),
-        rrb.BlueprintPanel(state="collapsed"),
-        rrb.SelectionPanel(state="collapsed"),
-        rrb.TimePanel(state="collapsed"),
-    )
-    rr.send_blueprint(blueprint, make_active=True, make_default=True)
-    return rr
+        rr.send_blueprint(blueprint, make_active=True, make_default=True)
+        return rr
+    except BaseException:
+        rr.close()
+        raise
 
 
 def _log_rerun(
@@ -867,6 +871,8 @@ def _run_sim() -> None:
     except KeyboardInterrupt:
         sim_log.info("Stopping.")
     finally:
+        if rr is not None:
+            rr.close()
         space_listener.close()
         command_stream.stop()
         if physics is not None:

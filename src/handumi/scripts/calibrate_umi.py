@@ -47,6 +47,7 @@ from handumi.scripts._umi_vive_tcp_cmd import (
 from handumi.scripts.umi_capture import NativeUmi
 from handumi.tracking.battery import format_battery_short
 from handumi.tracking.vive import ViveTrackingProvider
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 
 def board_preview(rgb, markers, accepted, frame_count, remaining, *, reasons=None):
@@ -145,12 +146,9 @@ def collect(snapshot, duration, *, preview=True, survive_configfile=None):
     times, observations, tracks = [], [], {}
     previous = None
     viewer = None
-    if preview:
-        import rerun as rr
-
-        rr.init("handumi_umi_time_calibration", spawn=True)
-        viewer = rr
     try:
+        if preview:
+            viewer = open_managed_rerun("handumi_umi_time_calibration")
         native_kwargs = (
             {"survive_configfile": survive_configfile}
             if survive_configfile is not None
@@ -269,30 +267,27 @@ def collect_table(
     journal = TrackerJournal(data, diagnostics)
     viewer = None
     previous = None
-    if preview:
-        import rerun as rr
-
-        rr.init("handumi_umi_table_calibration", spawn=True)
-        if require_stationary:
-            import rerun.blueprint as rrb
-
-            rr.send_blueprint(rrb.Blueprint(rrb.Vertical(
-                rrb.TextDocumentView(origin="/calibration/status", name="Table calibration status"),
-                rrb.Spatial2DView(origin="/calibration/camera", name="Calibration camera"),
-                row_shares=[1, 3],
-            )), make_active=True, make_default=True)
-            initial_status = (
-                f"# CAPTURING\n\n{view_capture.progress_text}"
-                if target_views is not None
-                else "# PREPARING STATIONARY CAPTURE\n\n"
-                "After warmup, hold roughly steady until VIEW COMPLETE appears."
-            )
-            rr.log("calibration/status", rr.TextDocument(
-                initial_status,
-                media_type="text/markdown",
-            ))
-        viewer = rr
     try:
+        if preview:
+            viewer = open_managed_rerun("handumi_umi_table_calibration")
+            if require_stationary:
+                import rerun.blueprint as rrb
+
+                viewer.send_blueprint(rrb.Blueprint(rrb.Vertical(
+                    rrb.TextDocumentView(origin="/calibration/status", name="Table calibration status"),
+                    rrb.Spatial2DView(origin="/calibration/camera", name="Calibration camera"),
+                    row_shares=[1, 3],
+                )), make_active=True, make_default=True)
+                initial_status = (
+                    f"# CAPTURING\n\n{view_capture.progress_text}"
+                    if target_views is not None
+                    else "# PREPARING STATIONARY CAPTURE\n\n"
+                    "After warmup, hold roughly steady until VIEW COMPLETE appears."
+                )
+                viewer.log("calibration/status", viewer.TextDocument(
+                    initial_status,
+                    media_type="text/markdown",
+                ))
         native_kwargs = (
             {"survive_configfile": survive_configfile}
             if survive_configfile is not None

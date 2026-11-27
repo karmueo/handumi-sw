@@ -29,6 +29,7 @@ from handumi.scripts._umi_session import (
     DEFAULT_U_TAG_TCP,
     atomic_write_yaml,
 )
+from handumi.visualize.rerun_viewer import open_managed_rerun
 
 
 def _vive_tcp_axes_3d(viewer, length_m: float):
@@ -44,65 +45,68 @@ def _vive_tcp_axes_3d(viewer, length_m: float):
 
 def _init_vive_tcp_preview(tracker_camera: np.ndarray):
     """启动 Rerun 左右双栏视图（2D 相机重投影 + 3D Tracker/Camera/u_tag/TCP 刚体链）。"""
-    import rerun as rr
     import rerun.blueprint as rrb
 
-    rr.init("handumi_umi_vive_tcp_calibration", spawn=True)
-    rr.send_blueprint(
-        rrb.Blueprint(
-            rrb.Horizontal(
-                rrb.Spatial2DView(
-                    origin="/calibration/vive_tcp_camera",
-                    name="Camera (u_tag & TCP)",
-                ),
-                rrb.Spatial3DView(
-                    origin="/calibration/frames",
-                    name="3D Frames (Tracker, Camera, u_tag, TCP)",
-                ),
-                column_shares=[3, 2],
-            )
-        ),
-        make_active=True,
-        make_default=True,
-    )
-    rr.log("calibration/frames", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-    # 静态记录参考系原点 Tracker 与固定外参 Camera。
-    rr.log(
-        "calibration/frames/tracker",
-        rr.Transform3D(translation=[0.0, 0.0, 0.0], mat3x3=np.eye(3)),
-        static=True,
-    )
-    rr.log("calibration/frames/tracker/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
-    rr.log(
-        "calibration/frames/tracker/origin",
-        rr.Points3D(
-            [[0.0, 0.0, 0.0]],
-            radii=0.005,
-            colors=[[255, 190, 50]],
-            labels=["Tracker"],
-            show_labels=True,
-        ),
-        static=True,
-    )
-    t_tc = transform(tracker_camera)
-    rr.log(
-        "calibration/frames/camera",
-        rr.Transform3D(translation=t_tc[:3, 3], mat3x3=t_tc[:3, :3]),
-        static=True,
-    )
-    rr.log("calibration/frames/camera/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
-    rr.log(
-        "calibration/frames/camera/origin",
-        rr.Points3D(
-            [[0.0, 0.0, 0.0]],
-            radii=0.005,
-            colors=[[110, 180, 255]],
-            labels=["Camera"],
-            show_labels=True,
-        ),
-        static=True,
-    )
-    return rr
+    rr = open_managed_rerun("handumi_umi_vive_tcp_calibration")
+    try:
+        rr.send_blueprint(
+            rrb.Blueprint(
+                rrb.Horizontal(
+                    rrb.Spatial2DView(
+                        origin="/calibration/vive_tcp_camera",
+                        name="Camera (u_tag & TCP)",
+                    ),
+                    rrb.Spatial3DView(
+                        origin="/calibration/frames",
+                        name="3D Frames (Tracker, Camera, u_tag, TCP)",
+                    ),
+                    column_shares=[3, 2],
+                )
+            ),
+            make_active=True,
+            make_default=True,
+        )
+        rr.log("calibration/frames", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+        # 静态记录参考系原点 Tracker 与固定外参 Camera。
+        rr.log(
+            "calibration/frames/tracker",
+            rr.Transform3D(translation=[0.0, 0.0, 0.0], mat3x3=np.eye(3)),
+            static=True,
+        )
+        rr.log("calibration/frames/tracker/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
+        rr.log(
+            "calibration/frames/tracker/origin",
+            rr.Points3D(
+                [[0.0, 0.0, 0.0]],
+                radii=0.005,
+                colors=[[255, 190, 50]],
+                labels=["Tracker"],
+                show_labels=True,
+            ),
+            static=True,
+        )
+        t_tc = transform(tracker_camera)
+        rr.log(
+            "calibration/frames/camera",
+            rr.Transform3D(translation=t_tc[:3, 3], mat3x3=t_tc[:3, :3]),
+            static=True,
+        )
+        rr.log("calibration/frames/camera/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
+        rr.log(
+            "calibration/frames/camera/origin",
+            rr.Points3D(
+                [[0.0, 0.0, 0.0]],
+                radii=0.005,
+                colors=[[110, 180, 255]],
+                labels=["Camera"],
+                show_labels=True,
+            ),
+            static=True,
+        )
+        return rr
+    except BaseException:
+        rr.close()
+        raise
 
 
 def _log_vive_tcp_frames_3d(

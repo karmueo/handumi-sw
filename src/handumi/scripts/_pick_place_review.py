@@ -12,10 +12,14 @@ import numpy as np
 import pyarrow.dataset as ds
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun_cli
 
 from handumi.dataset.reader import load_info
 from handumi.inpainting.clip import resolve_episode_clip
+from handumi.visualize.rerun_viewer import (
+    register_viewer_process,
+    resolve_rerun_executable,
+    terminate_viewer_process,
+)
 
 # 归一化开度与视频、位姿共用回合内的帧时钟。
 OPENING = "observation.gripper.right.normalized"
@@ -79,27 +83,19 @@ def _confirm_episodes(paths, findings, read_key, start_viewer):
 
 def _viewer_command(paths):
     """每次打开独立的本地 Viewer，避免连接到其他审核窗口。"""
-    directory = Path(rerun_cli.__file__).parent
-    executable = directory / ("rerun.exe" if sys.platform == "win32" else "rerun")
-    app = directory / "Rerun.app" / "Contents" / "MacOS" / "Rerun"
-    if sys.platform == "darwin" and app.is_file():
-        executable = app
+    executable = resolve_rerun_executable()
     return [executable, "--bind", "127.0.0.1", "--new", *paths]
 
 
 @contextmanager
 def _single_viewer(path):
     """打开当前回合窗口，在切换或退出审核时关闭它。"""
-    with subprocess.Popen(_viewer_command([path])) as viewer:
-        try:
-            yield viewer
-        finally:
-            if viewer.poll() is None:
-                viewer.terminate()
-                try:
-                    viewer.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    viewer.kill()
+    viewer = subprocess.Popen(_viewer_command([path]))
+    register_viewer_process(viewer)
+    try:
+        yield viewer
+    finally:
+        terminate_viewer_process(viewer, terminate_timeout_s=3.0)
 
 
 def _log_video(stream, root, episode, video_key, fps):
@@ -204,7 +200,12 @@ def open_review(root, fps, findings, *, tcp_key):
         if sys.stdin.isatty():
             with _review_keys() as read_key:
                 return _confirm_episodes(paths, findings, read_key, _single_viewer)
-        viewer = subprocess.run(_viewer_command(paths), check=False)
-        if viewer.returncode:
-            raise RuntimeError(f"Viewer 退出码 {viewer.returncode}")
+        viewer = subprocess.Popen(_viewer_command(paths))
+        register_viewer_process(viewer)
+        try:
+            returncode = viewer.wait()
+        finally:
+            terminate_viewer_process(viewer, terminate_timeout_s=3.0)
+        if returncode:
+            raise RuntimeError(f"Viewer 退出码 {returncode}")
         return None

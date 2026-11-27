@@ -58,31 +58,25 @@ def test_removed_robot_options_fail_before_output_or_device(tmp_path, monkeypatc
 
 
 def test_four_panel_blueprint_and_no_preview(monkeypatch):
-    """显式布局包含四种视图；禁用预览时不创建记录流。"""
+    """显式布局包含四种视图；禁用预览时不创建记录流，断开时终止受管 Viewer。"""
     import rerun as rr
 
     real_recording_stream = rr.RecordingStream
     stream = Mock()
     make_stream = Mock(return_value=stream)
-    spawn = Mock()
+    proc = Mock()
+    proc.poll.return_value = None
+    spawn_managed = Mock(return_value=(proc, 9877))
     connect = Mock()
-    probe = Mock(return_value=nullcontext())
     monkeypatch.setattr(rr, "RecordingStream", make_stream)
-    monkeypatch.setattr(rr, "spawn", spawn)
+    monkeypatch.setattr(umi_capture, "spawn_managed_viewer", spawn_managed)
     monkeypatch.setattr(rr, "connect_grpc", connect)
-    monkeypatch.setattr(umi_capture.socket, "create_connection", probe)
     assert umi_capture._start_camera_viewer(SimpleNamespace(no_preview=True), None) is None
     make_stream.assert_not_called()
     viewer = umi_capture._start_camera_viewer(SimpleNamespace(no_preview=False), {})
     assert viewer.stream is stream
-    spawn.assert_called_once()
-    assert spawn.call_args.kwargs["recording"] is stream
-    assert spawn.call_args.kwargs["connect"] is False
-    port = spawn.call_args.kwargs["port"]
-    assert port > 0
-    probe.assert_called_once_with(("127.0.0.1", port), timeout=0.5)
-    connect.assert_called_once_with(f"rerun+http://127.0.0.1:{port}/proxy", recording=stream)
-    assert "rerun_cli" in spawn.call_args.kwargs["executable_path"]
+    spawn_managed.assert_called_once_with()
+    connect.assert_called_once_with("rerun+http://127.0.0.1:9877/proxy", recording=stream)
     blueprint = stream.send_blueprint.call_args.args[0]
     root = blueprint.root_container
     assert root.grid_columns == 2
@@ -101,6 +95,11 @@ def test_four_panel_blueprint_and_no_preview(monkeypatch):
         int.from_bytes(bytes([40, 8, 8, 255]), "big")
     ]
     assert view.properties["LineGrid3D"].visible.as_arrow_array().to_pylist() == [False]
+    # 验证关闭 viewer 时同步刷新、断开流并终止受管进程。
+    viewer.disconnect()
+    stream.flush.assert_called_once()
+    stream.disconnect.assert_called_once()
+    proc.terminate.assert_called_once()
     # 实际编码蓝图，覆盖属性能否序列化到 Rerun 记录流。
     recording = real_recording_stream("capture_blueprint_test", make_default=False)
     memory = recording.memory_recording()
@@ -113,21 +112,31 @@ def test_four_panel_blueprint_and_no_preview(monkeypatch):
 
 
 def test_unavailable_preview_does_not_connect_recording_stream(monkeypatch, capsys):
-    """Viewer 未监听时继续无预览采集，避免退出时等待失效的连接。"""
+    """Viewer 启动超时或连接失败时清理进程并继续无预览采集。"""
     import rerun as rr
 
     stream = Mock()
     connect = Mock()
-    monkeypatch.setattr(rr, "spawn", Mock())
     monkeypatch.setattr(rr, "RecordingStream", Mock(return_value=stream))
     monkeypatch.setattr(rr, "connect_grpc", connect)
     monkeypatch.setattr(
-        umi_capture.socket, "create_connection", Mock(side_effect=ConnectionRefusedError)
+        umi_capture,
+        "spawn_managed_viewer",
+        Mock(side_effect=TimeoutError("viewer timeout")),
     )
 
     assert umi_capture._start_camera_viewer(SimpleNamespace(no_preview=False), None) is None
     connect.assert_not_called()
     stream.send_blueprint.assert_not_called()
+    assert "继续无预览采集" in capsys.readouterr().err
+
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(umi_capture, "spawn_managed_viewer", Mock(return_value=(proc, 9877)))
+    monkeypatch.setattr(rr, "connect_grpc", Mock(side_effect=RuntimeError("grpc error")))
+
+    assert umi_capture._start_camera_viewer(SimpleNamespace(no_preview=False), None) is None
+    proc.terminate.assert_called_once()
     assert "继续无预览采集" in capsys.readouterr().err
 
 

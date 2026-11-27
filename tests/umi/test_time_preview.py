@@ -11,6 +11,7 @@ import yaml
 
 from handumi.calibration import umi_time
 from handumi.scripts import calibrate_umi
+from handumi.visualize import rerun_viewer
 
 
 def test_board_detection_keeps_partial_markers(monkeypatch):
@@ -158,14 +159,21 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
             assert jpeg_quality == 75
             return self
 
-    logs, timestamps, initialized, disconnected = [], [], [], []
+    logs, timestamps, initialized, disconnected, terminated = [], [], [], [], []
+    proc = SimpleNamespace(
+        poll=lambda: None,
+        terminate=lambda: terminated.append(True),
+        wait=lambda timeout=None: 0,
+    )
     viewer = SimpleNamespace(
         init=lambda *args, **kwargs: initialized.append((args, kwargs)),
+        connect_grpc=lambda *args, **kwargs: None,
         set_time=lambda name, duration: timestamps.append(duration),
         log=lambda path, image: logs.append((path, image.image)),
         Image=EncodedImage,
         disconnect=lambda: disconnected.append(True),
     )
+    monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", lambda **kwargs: (proc, 9877))
     monkeypatch.setitem(sys.modules, "rerun", viewer)
     monkeypatch.setattr(calibrate_umi, "NativeUmi", Devices)
     monkeypatch.setattr(calibrate_umi, "detect_board_details", detect)
@@ -179,7 +187,7 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     assert events == [(2, 1, False, 0), (4, 1, True, 1), (6, 0, False, 1)]
     assert timestamps == [2, 4, 6]
     assert len(logs) == 3 and all(path == "calibration/camera" for path, _ in logs)
-    assert initialized and disconnected and closed
+    assert initialized and disconnected and terminated and closed
     assert all(
         np.all(image == sequence)
         for image, sequence in zip(source_images, [2, 3, 4, 6])
@@ -192,17 +200,24 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     assert plain_data == preview_data
     assert preview_data["camera_times"] == [4.0]
     assert not events
-    assert len(initialized) == len(disconnected) == 1
+    assert len(initialized) == len(disconnected) == len(terminated) == 1
     assert len(closed) == 2
 
 
 def test_preview_disconnects_when_device_open_fails(monkeypatch):
-    """设备连接失败时也释放已启动的预览连接。"""
-    disconnected = []
+    """设备连接失败时也释放已启动的预览连接并关闭受管 Viewer。"""
+    disconnected, terminated = [], []
+    proc = SimpleNamespace(
+        poll=lambda: None,
+        terminate=lambda: terminated.append(True),
+        wait=lambda timeout=None: 0,
+    )
     viewer = SimpleNamespace(
         init=lambda *args, **kwargs: None,
+        connect_grpc=lambda *args, **kwargs: None,
         disconnect=lambda: disconnected.append(True),
     )
+    monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", lambda **kwargs: (proc, 9877))
     monkeypatch.setitem(sys.modules, "rerun", viewer)
 
     class BrokenDevices:
@@ -224,6 +239,7 @@ def test_preview_disconnects_when_device_open_fails(monkeypatch):
             {"intrinsics": [1, 1, 0, 0], "distortion": [0] * 4}, 1
         )
     assert disconnected == [True]
+    assert terminated == [True]
 
 
 @pytest.mark.parametrize("offline", [False, True])
