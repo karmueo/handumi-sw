@@ -92,6 +92,7 @@ def test_status_explains_capture_failures_and_held_gripper():
         "位姿无效", "超过保持期限", "夹爪检测无效", "相机同步超限", "当前段已丢弃",
     ):
         assert content in text
+    assert "开度" not in text
 
     gripper = replace(gripper, valid=True, reason="短暂漏检，保持最近成功开度")
     tracking = replace(tracking, right_tracked=True)
@@ -100,11 +101,18 @@ def test_status_explains_capture_failures_and_held_gripper():
         mode="record", health=health, tracking=tracking, gripper=gripper,
         healthy=True, recording=True, frame_count=45, fps=30, saved=3, total_episodes=11,
     )
-    for content in ("录制中", "45 帧", "1.5 秒", "本次已保存：3 段", "短暂漏检", "位姿无效"):
+    for content in ("录制中", "45 帧", "1.5 秒", "本次已保存：3 段", "短暂漏检", "开度 0.50", "位姿无效"):
         assert content in text
     assert "episode 总数（已保存）：11" in text
     assert "当前 episode ID：11（从 0 开始）" in text
     assert "不可录制原因" not in text
+
+    normal_gripper = replace(gripper, reason="")
+    normal_text = capture_status_text(
+        mode="record", health=health, tracking=tracking, gripper=normal_gripper,
+        healthy=True,
+    )
+    assert "检测正常 · 开度 0.50" in normal_text
 
 
 @pytest.mark.parametrize("mode, label", [("doctor", "设备诊断"), ("visualize", "采集预览")])

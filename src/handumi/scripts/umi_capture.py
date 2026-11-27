@@ -453,6 +453,14 @@ def capture_status_text(
     gripper_status = (
         getattr(gripper, "reason", "") or ("检测正常" if gripper.valid else "检测无效")
     )
+    gripper_normalized = getattr(gripper, "normalized", None)
+    if (
+        gripper.valid
+        and gripper_normalized is not None
+        and not isinstance(gripper_normalized, bool)
+        and np.isfinite(gripper_normalized)
+    ):
+        gripper_status = f"{gripper_status} · 开度 {float(gripper_normalized):.2f}"
     sync = "正常" if health.synchronization_ok else "超限"
     lines.extend([
         "",
@@ -585,6 +593,19 @@ def init_tracking_preview(viewer, session):
     viewer.log("reference_frame", viewer.TextDocument(reference), static=True)
 
 
+def init_gripper_preview(viewer):
+    """配置夹爪开度曲线的颜色、线宽与图例名称，确保边界值在暗色背景下清晰可见。"""
+    viewer.log(
+        "gripper/right",
+        viewer.SeriesLines(
+            colors=[[80, 220, 255, 255]],
+            widths=[2.5],
+            names=["openness"],
+        ),
+        static=True,
+    )
+
+
 def _parse_low_battery_percent(value):
     """校验低电量报警阈值为 0..100 整数；0 表示关闭报警。"""
     try:
@@ -673,6 +694,7 @@ def _start_camera_viewer(args, session):
             make_default=True,
         )
         init_tracking_preview(viewer, session)
+        init_gripper_preview(viewer)
         return viewer
     except (OSError, RuntimeError, ImportError, TimeoutError, ValueError) as exc:
         terminate_viewer_process(proc)

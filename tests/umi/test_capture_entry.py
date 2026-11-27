@@ -95,6 +95,19 @@ def test_four_panel_blueprint_and_no_preview(monkeypatch):
         int.from_bytes(bytes([40, 8, 8, 255]), "big")
     ]
     assert view.properties["LineGrid3D"].visible.as_arrow_array().to_pylist() == [False]
+    gripper_view = root.contents[2]
+    assert gripper_view.properties["ScalarAxis"].range.as_arrow_array().to_pylist() == [
+        [-0.1, 1.1]
+    ]
+    assert "VisibleTimeRanges" in gripper_view.properties
+    gripper_style_calls = [
+        call
+        for call in stream.log.call_args_list
+        if call.args and call.args[0] == "gripper/right"
+    ]
+    assert len(gripper_style_calls) == 1
+    assert isinstance(gripper_style_calls[0].args[1], rr.SeriesLines)
+    assert gripper_style_calls[0].kwargs == {"static": True}
     # 验证关闭 viewer 时同步刷新、断开流并终止受管进程。
     viewer.disconnect()
     stream.flush.assert_called_once()
