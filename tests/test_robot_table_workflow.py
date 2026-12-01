@@ -40,7 +40,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(
         workflow,
         "solve_geometry",
-        lambda *_: {"T_table_base": matrix.tolist(), "baseline": None},
+        lambda *_, **__: {"T_table_base": matrix.tolist(), "baseline": None},
     )
     rows = [
         {
@@ -169,6 +169,27 @@ def test_publish_rejects_changed_inputs_after_verification(run, changed):
     assert not (session / "physical-check.json").exists()
 
 
+@pytest.mark.parametrize(("key", "default"), [
+    ("image_topic", "/camera/image_raw/compressed"), ("pose_topic", "/tracker/pose"),
+])
+def test_unzoned_verify_binds_effective_topic(run, key, default):
+    """默认话题的显式写法可沿用原解，切换录包数据流须重新求解。"""
+    invoke, _, session, _, _ = run
+    path = session / "config.yaml"
+    config = yaml.safe_load(path.read_text())
+    config["limits_mm"] = {"horizontal": 4, "height": 2}
+    path.write_text(yaml.safe_dump(config))
+    invoke("solve")
+    config[key] = default
+    path.write_text(yaml.safe_dump(config))
+    invoke("verify")
+    config[key] = "/alternate" + default
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit):
+        invoke("verify")
+    assert "重新 solve" in json.loads((session / "verify-error.json").read_text())["error"]
+
+
 def test_verify_declines_repeated_wrist_pose(run, monkeypatch):
     """同一停稳位置换组号不能计为两次独立验收。"""
     invoke, _, session, _, _ = run
@@ -195,3 +216,59 @@ def test_reserved_tag_must_appear_in_verification(run):
     report = json.loads((session / "verification.json").read_text())
     assert report["accepted"] is False
     assert "预留标签" in report["errors"][0]
+
+
+def test_solve_only_anchor_then_add_verification_and_publish(run):
+    """先只用锚点求解，后补留出配置，四组独立观测及两个实测点可发布。"""
+    invoke, rig, session, physical, rows = run
+    cfg_path = session / "config.yaml"
+    config = yaml.safe_load(cfg_path.read_text())
+    config["tags"] = {0: config["tags"][0]}
+    del config["limits_mm"], config["center_distance_m"]
+    cfg_path.write_text(yaml.safe_dump(config))
+    invoke("solve")
+    assert (session / "candidate.yaml").exists()
+    with pytest.raises(SystemExit):
+        invoke("verify")
+    config["tags"][1] = {"role": "holdout", "size_m": .055}
+    config["limits_mm"] = {"horizontal": 5, "height": 3}
+    cfg_path.write_text(yaml.safe_dump(config))
+    for row in rows:
+        del row["region"]
+    invoke("verify")
+    report = json.loads((session / "verification.json").read_text())
+    assert report["accepted"] and report["center_distance_error_mm"] is None
+    template = yaml.safe_load((session / "physical-template.yaml").read_text())
+    assert set(template["measurements_mm"]) == {"point_1", "point_2"}
+    template["measurements_mm"] = {point: {"horizontal": 2, "height": -1} for point in ("近端", "远端")}
+    physical.write_text(yaml.safe_dump(template))
+    invoke("publish", "--physical", str(physical))
+    assert resolve_deployment_calibration("rm75b", profile="local", rig_config=rig).verified
+    # 变更验收输入只允许重新验收，不能拿旧报告发布。
+    config["limits_mm"]["height"] = 2
+    cfg_path.write_text(yaml.safe_dump(config))
+    with pytest.raises(SystemExit):
+        invoke("publish", "--physical", str(physical))
+    invoke("verify")
+
+
+def test_unzoned_acceptance_counts_distinct_anchor_views_and_checks_named_points(run):
+    """同一组多标签不能凑足四组；有四组后，两处不同名称的实测点缺一不可。"""
+    invoke, _, session, physical, rows = run
+    config_path = session / "config.yaml"
+    config = yaml.safe_load(config_path.read_text())
+    config["limits_mm"] = {"horizontal": 5, "height": 3}
+    config["tags"][4] = {"role": "holdout", "size_m": .055}
+    config_path.write_text(yaml.safe_dump(config))
+    invoke("solve")
+    rows[-1]["tag_id"] = 4
+    with pytest.raises(SystemExit):
+        invoke("verify")
+    rows[-1]["tag_id"] = 1
+    invoke("verify")
+    template = yaml.safe_load((session / "physical-template.yaml").read_text())
+    for names in (["近端"], ["点", " 点 "], ["近端", "  "]):
+        template["measurements_mm"] = {name: {"horizontal": 0, "height": 0} for name in names}
+        physical.write_text(yaml.safe_dump(template))
+        with pytest.raises(SystemExit):
+            invoke("publish", "--physical", str(physical))

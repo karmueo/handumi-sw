@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""在第 2.6 节的 ROS 2 Humble 环境只读采集 RM75B 实测法兰反馈和静止腕图。"""
+"""在第 2.6 节的 ROS 2 Humble 环境自动移动 RM75B，采集实测法兰反馈和静止腕图。"""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import re
+import shlex
+import signal
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -17,7 +21,16 @@ from typing import Any
 
 import cv2
 import numpy as np
+import yaml
 from scipy.spatial.transform import Rotation
+
+# ROS Humble 的 Python 3.10 环境直接读取仓库中的样本校验规则。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from handumi.calibration.robot_table_session import (
+    check_capture_limits,
+    flat_limits_mm,
+    same_camera_pose,
+)
 
 NS = 1_000_000_000
 SETTLE_NS = 500_000_000
@@ -29,17 +42,6 @@ JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 8))
 CAMERA_FRAME = "wrist_camera_optical_frame"
 IMAGE_TOPIC = "/wrist_camera/image_raw/compressed"
 DRIVER = "/rm_driver/"
-
-
-def parse_group(text: str) -> tuple[str, str | None]:
-    """解析求解组 R01 或带操作区的验收组 V01 grasp、V03 place。"""
-    fields = text.strip().split()
-    group = fields[0].upper() if fields else ""
-    if re.fullmatch(r"R\d{2,}", group) and len(fields) == 1:
-        return group, None
-    if re.fullmatch(r"V\d{2,}", group) and len(fields) == 2 and fields[1] in ("grasp", "place"):
-        return group, fields[1]
-    raise ValueError("请输入求解组 R01，或带区域的验收组 V01 grasp、V03 place")
 
 
 def stamp_ns(message: Any) -> int:
@@ -286,11 +288,21 @@ class RosInputs:
         return tuple(names)
 
     def prepare(self) -> None:
-        """交互输入期间未处理订阅，清空历史后积累新一组的连续关节反馈。"""
+        """清空历史后积累新一组的连续关节反馈。"""
         self.joints.clear()
         ready_ns = self.now() + SETTLE_NS
-        self.wait(lambda: (len(self.joints) >= 2 and self.joints[-1][0] >= ready_ns
-                           and self.joints[-1][0] - self.joints[0][0] >= SETTLE_NS))
+        def settled() -> bool:
+            """在最近半秒七轴全部停稳后开始双回读。"""
+            if not self.joints or self.joints[-1][0] < ready_ns:
+                return False
+            end = self.joints[-1][0]
+            try:
+                joint_window(list(self.joints), end - SETTLE_NS, end)
+            except ValueError:
+                return False
+            return True
+
+        self.wait(settled)
 
     def state(self) -> dict:
         """读取控制器实时位姿的原始欧拉角与 SDK 输出的 ROS 四元数。"""
@@ -311,43 +323,202 @@ class RosInputs:
         return joint_window(list(self.joints), start_ns, end_ns)
 
 
+class Paused(Exception):
+    """操作员暂停本次自动轨迹。"""
+
+
+class Finished(Exception):
+    """操作员结束本次采集，保留已落盘的数据。"""
+
+
+def _verification_limits(session: Path) -> dict:
+    """在采集独立图像前冻结本次全桌验收的毫米容差。"""
+    config = yaml.safe_load((session / "config.yaml").read_text(encoding="utf8"))
+    limits = config.get("limits_mm") if isinstance(config, dict) else None
+    return flat_limits_mm(limits)
+
+
+def _capture_history(session: Path, motion: Any, prefix: str, tag: int,
+                     limits: dict | None) -> tuple[list[np.ndarray], int, int]:
+    """按独立光心位姿恢复计数与编号，并保留规划时要避开的所有历史法兰位姿。"""
+    previous = []
+    camera_poses = {}
+    accepted = 0
+    next_index = 1
+    for path in sorted((session / "wrist").glob("*")):
+        if not re.fullmatch(r"[RV]\d{2,}", path.name):
+            continue
+        if prefix == "R" and path.name.startswith("V"):
+            continue
+        sample = json.loads((path / "sample.json").read_text(encoding="utf8"))
+        flange = np.asarray(sample["T_base_flange"], dtype=float)
+        previous.append(flange)
+        camera_pose = flange @ motion.flange_from_camera
+        if not path.name.startswith(prefix):
+            # 验收机位须避开所有 R 组，即使其中没有检出验收标签。
+            camera_poses[path.name] = camera_pose
+            continue
+        next_index = max(next_index, int(path.name[1:]) + 1)
+        if limits is not None:
+            check_capture_limits(path.name, sample, limits)
+        visible = tag in motion.observe(sample, (path / "image.jpg").read_bytes())
+        if prefix == "R" and not visible:
+            continue
+        duplicate = next((name for name, pose in camera_poses.items()
+                          if same_camera_pose(camera_pose, pose)), None)
+        if duplicate is not None:
+            reason = f"{path.name} 与 {duplicate} 的实测相机位姿重复"
+            if prefix == "V":
+                raise ValueError(f"{reason}，请移出重复的 {path.name} 后重新采集")
+            print(f"{reason}，仅计一个求解视角。", flush=True)
+            continue
+        camera_poses[path.name] = camera_pose
+        if visible:
+            accepted += 1
+    return previous, accepted, next_index
+
+
+def run_auto(source: Any, motion: Any, session: Path, phase: str, count: int,
+             read_key: Callable[[float], str | None]) -> None:
+    """从一次参考观测自动采集 count 个不同视角，暂停和重启均保留已成功样本。"""
+    prefix, tag = ("R", 0) if phase == "solve" else ("V", 1)
+    if tag not in motion.corners:
+        raise ValueError(f"采集前须在 config.yaml 中登记 ID {tag}")
+    limits = _verification_limits(session) if phase == "verify" else None
+    previous, accepted, next_index = _capture_history(session, motion, prefix, tag, limits)
+    if accepted >= count:
+        print(f"{prefix} 组已有 {accepted} 个视角。")
+        return
+
+    def poll() -> None:
+        """只在运动和规划中接收暂停或退出请求。"""
+        key = read_key(0)
+        if key == " ":
+            raise Paused
+        if key in ("q", ""):
+            raise Finished
+
+    def log_failure(group: str, error: Exception) -> None:
+        """记录本次未采纳的目标和主机时间。"""
+        failure = {"group": group, "ros_ns": source.now(), "reason": str(error)}
+        with (session / "wrist_failures.jsonl").open("a", encoding="utf8") as stream:
+            stream.write(json.dumps(failure, ensure_ascii=False) + "\n")
+        print(f"{group} 未采纳：{error}", flush=True)
+
+    running = False
+    target = reference = None
+    attempts = 0
+    budget = 3 * (count - accepted)
+    print(f"将 ID {tag} 放进腕相机视野，停稳按 r，再按 a 启动；空格暂停，q 结束。", flush=True)
+    while accepted < count:
+        group = f"{prefix}{next_index:02d}"
+        try:
+            if not running:
+                key = read_key(0.1)
+                if key in ("q", ""):
+                    return
+                if key == "r":
+                    target = None
+                    record, jpeg = capture_group(source, "reference", None)
+                    target = motion.observe(record, jpeg).get(tag)
+                    if target is None:
+                        raise ValueError(f"参考图缺少清晰的 ID {tag}")
+                    reference = np.array(record["T_base_flange"])
+                    print("已记录参考位，按 a 启动。", flush=True)
+                running = key == "a" and target is not None
+                continue
+
+            if attempts >= budget:
+                raise RuntimeError(f"已尝试 {attempts} 次，仅获得 {accepted}/{count} 个有效视角")
+            attempts += 1
+            joints = motion.plan(tag, target, reference, previous, poll=poll)
+            poll()
+            if source.read_frames() != ("Base", "Arm_Tip"):
+                raise RuntimeError("发令前工作系和工具系必须为 Base/Arm_Tip")
+            poll()
+            motion.move(joints, poll=poll)
+            poll()
+            sample, jpeg = capture_group(source, group, None)
+            if tag not in motion.observe(sample, jpeg):
+                raise ValueError(f"保存图像未看清 ID {tag}")
+            flange = np.array(sample["T_base_flange"])
+            mount = motion.flange_from_camera
+            if any(same_camera_pose(flange @ mount, other @ mount) for other in previous):
+                raise ValueError("实测相机位姿重复")
+            poll()
+            if limits is not None:
+                sample["capture_limits_mm"] = limits
+            save_group(session, sample, jpeg)
+            previous.append(flange)
+            accepted += 1
+            next_index += 1
+            print(f"已保存 {group}（{accepted}/{count}）", flush=True)
+        except Paused:
+            running = False
+            attempts -= 1
+            print("已暂停，按 a 继续。", flush=True)
+        except Finished:
+            return
+        except ValueError as exc:
+            log_failure(group, exc)
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            log_failure(group, exc)
+            raise
+    print(f"已采满 {accepted} 个视角。回到 HandUMI 环境运行：")
+    print(f"uv run handumi calibrate robot-table {phase} --session {shlex.quote(str(session.resolve()))}")
+
+
 def main() -> int:
-    """交互采集不同组号；成功样本和单独的失败记录写入用户给定的会话目录。"""
+    """在 ROS 工作区载入自动运动接口，并独占会话直至采满或退出。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True, help="桌面实物标定会话目录")
+    parser.add_argument("--phase", choices=("solve", "verify"), default="solve")
+    parser.add_argument("--num-samples", type=int, help="求解视角数，默认 18")
+    parser.add_argument("--keepout-config", required=True, type=Path, help="现场实测运动围栏 YAML")
     args = parser.parse_args()
+    if args.num_samples is not None and (args.num_samples < 2 or args.phase != "solve"):
+        parser.error("--num-samples 仅用于 solve，需要至少两个不同视角")
     import rclpy
+    from hand_eye_calibration_macpdata.terminal import TerminalKeyReader
+    from rclpy.signals import SignalHandlerOptions
+    from rm75b_table_motion import TableMotion
 
-    rclpy.init(args=[])
+    # 在驱动确认停止前保留 ROS 上下文；信号只设置标记，由运动轮询响应。
+    interrupted = False
+
+    def interrupt(signum: int, frame: Any) -> None:
+        """通知主循环在下次轮询时停止运动。"""
+        nonlocal interrupted
+        interrupted = True
+
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("handumi_rm75b_table_capture")
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        source = RosInputs(node)
-        print("手动停稳至少 0.5 s 后输入 R01 或 V01 grasp、V03 place，输入 q 结束。")
-        while rclpy.ok():
-            try:
-                text = input("组号> ").strip()
-            except EOFError:
-                break
-            if text.lower() in ("q", "quit"):
-                break
-            try:
-                group, region = parse_group(text)
-                if (args.session / "wrist" / group).exists():
-                    raise FileExistsError(f"组号 {group} 已存在")
-                sample, jpeg = capture_group(source, group, region)
-                save_group(args.session, sample, jpeg)
-                print(f"已保存 {args.session / 'wrist' / group}")
-            except (ValueError, TimeoutError, OSError) as exc:
-                args.session.mkdir(parents=True, exist_ok=True)
-                failure = {"group_input": text, "ros_ns": source.now(), "reason": str(exc)}
-                with (args.session / "wrist_failures.jsonl").open("a", encoding="utf8") as stream:
-                    stream.write(json.dumps(failure, ensure_ascii=False) + "\n")
-                print(f"未采纳 {text}：{exc}")
+        with (args.session / ".robot-table.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            source = RosInputs(node)
+            motion = TableMotion(source, args.session, args.keepout_config)
+            with TerminalKeyReader(sys.stdin) as keyboard:
+                def read_key(timeout: float) -> str | None:
+                    """让终端和系统信号共用受保护运动的停止等待逻辑。"""
+                    if interrupted:
+                        raise KeyboardInterrupt
+                    return keyboard.read_key(timeout)
+
+                run_auto(source, motion, args.session, args.phase,
+                         (args.num_samples or 18) if args.phase == "solve" else 4,
+                         read_key)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError, yaml.YAMLError) as exc:
+        print(f"采集终止：{exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
-        pass
+        return 130
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
     return 0
 
 

@@ -13,14 +13,19 @@ from uuid import uuid4
 
 import numpy as np
 import yaml
-from scipy.spatial.transform import Rotation
 
 from handumi.calibration.deployment import (
     load_deployment_calibration,
     local_calibration_path,
 )
 from handumi.calibration.robot_table_geometry import solve_geometry, verify_geometry
-from handumi.calibration.robot_table_inputs import load_inputs, mcap_files
+from handumi.calibration.robot_table_inputs import (
+    load_inputs,
+    mcap_files,
+    umi_topics,
+    uses_region_limits,
+)
+from handumi.calibration.robot_table_session import same_camera_pose
 from handumi.calibration.umi import digest, pose7, transform
 
 INPUT_PATHS = (
@@ -78,8 +83,8 @@ def _number(value: object, name: str, *, positive: bool = False) -> float:
     return float(value)
 
 
-def _config(session: Path) -> dict:
-    """加载预先登记的标签、容差和路径，路径相对于会话目录。"""
+def _config(session: Path, *, verify: bool = False) -> dict:
+    """读取以会话为基准的输入路径；新会话只在验收与发布阶段需要留出标签和容差。"""
     cfg = _read(session / "config.yaml")
     for name in INPUT_PATHS:
         cfg[name] = str((session / Path(cfg[name]).expanduser()).resolve())
@@ -89,22 +94,28 @@ def _config(session: Path) -> dict:
         if type(tag) is not int or tag < 0 or spec["role"] not in {"fit", "holdout"}:
             raise ValueError("tags 需要非负整数 ID 和 fit 或 holdout 用途")
         _number(spec["size_m"], "标签边长（米）", positive=True)
-    if cfg["tags"][0]["role"] != "fit" or cfg["tags"][1]["role"] != "holdout":
+    limits = cfg.get("limits_mm")
+    regional = uses_region_limits(limits)
+    if not regional:
+        cfg.update(umi_topics(cfg))
+    if cfg["tags"].get(0, {}).get("role") != "fit":
+        raise ValueError("ID 0 须作地图锚点")
+    if (verify or regional or 1 in cfg["tags"]) and cfg["tags"].get(1, {}).get("role") != "holdout":
         raise ValueError("ID 0 须作地图锚点，ID 1 须留出验收")
-    _number(cfg["center_distance_m"], "ID 0–1 中心距（米）", positive=True)
-    for zone in REGIONS:
-        for axis in ("horizontal", "height"):
-            _number(
-                cfg["limits_mm"][zone][axis],
-                f"{zone} {axis} 容差（毫米）",
-                positive=True,
-            )
+    if regional or (verify and cfg.get("center_distance_m") is not None):
+        _number(cfg["center_distance_m"], "ID 0–1 中心距（米）", positive=True)
+    if regional or verify:
+        if not isinstance(limits, dict):
+            raise ValueError("验收需要填写 limits_mm 的水平和高度容差（毫米）")
+        for bounds in ([limits[zone] for zone in REGIONS] if regional else [limits]):
+            for axis in ("horizontal", "height"):
+                _number(bounds[axis], f"{axis} 容差（毫米）", positive=True)
     transform(cfg["robot_world_from_base"])
     return cfg
 
 
 def _provenance(cfg: dict) -> dict:
-    """记录两端标定与手持原始录包内容摘要，确保验收使用相同基准。"""
+    """绑定求解所用的配置、标定和录包；旧会话沿用整份配置摘要。"""
     hashes = {}
     for key in INPUT_PATHS:
         path = Path(cfg[key])
@@ -112,7 +123,13 @@ def _provenance(cfg: dict) -> dict:
         for file in files:
             with file.open("rb") as stream:
                 hashes[str(file)] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return {"config": digest(cfg), "files": hashes}
+    fit_config = cfg
+    if not uses_region_limits(cfg.get("limits_mm")):
+        fit_keys = (*INPUT_PATHS, "tag_family", "robot_world_from_base")
+        fit_config = {key: cfg[key] for key in fit_keys}
+        fit_config.update(umi_topics(cfg))
+        fit_config["tags"] = {tag: spec for tag, spec in cfg["tags"].items() if spec["role"] == "fit"}
+    return {"config": digest(fit_config), "files": hashes}
 
 
 def _lab(rig: Path) -> str:
@@ -132,7 +149,8 @@ def _solve(session: Path, cfg: dict, lab: str) -> None:
     }
     umi, wrist, uc, wc, diagnostics = load_inputs(cfg, session, "solve")
     _write(session / "solve-observations.json", diagnostics)
-    result = solve_geometry(umi, wrist, cfg["tags"], uc, wc)
+    regional = uses_region_limits(cfg.get("limits_mm"))
+    result = solve_geometry(umi, wrist, cfg["tags"], uc, wc, require_multitag=regional)
     base = transform(result["T_table_base"])
     deploy_pose = pose7(transform(cfg["robot_world_from_base"]) @ np.linalg.inv(base))
     candidate = {
@@ -158,7 +176,7 @@ def _solve(session: Path, cfg: dict, lab: str) -> None:
             "candidate_digest": digest(candidate),
             "inputs": evidence,
             "geometry": result,
-            "limits_mm": cfg["limits_mm"],
+            **({"limits_mm": cfg["limits_mm"]} if regional else {}),
             "umi_camera": uc,
             "wrist_camera": wc,
             "calibration_files": calibration_files,
@@ -173,23 +191,27 @@ def _solve(session: Path, cfg: dict, lab: str) -> None:
 
 
 def _evaluate(rows: list[dict], limits: dict) -> list[str]:
-    """逐条核验留出偏差，并要求每区有两个不同的验收组。"""
+    """按全桌容差核验独立的四组 ID 1 观测；旧会话按区核验两组。"""
     problems = []
-    coverage = {zone: set() for zone in REGIONS}
+    regional = uses_region_limits(limits)
+    coverage = {zone: set() for zone in REGIONS} if regional else {"全桌": set()}
     for row in rows:
-        zone = row["region"]
-        coverage[zone].add(row["group"])
+        zone = row["region"] if regional else "全桌"
+        if regional or row["tag_id"] == 1:
+            coverage[zone].add(row["group"])
+        bounds = limits[zone] if regional else limits
         xy = _number(row["horizontal_mm"], "水平偏差")
         dz = _number(row["dz_mm"], "高度偏差")
         if (
             xy < 0
-            or xy > limits[zone]["horizontal"]
-            or abs(dz) > limits[zone]["height"]
+            or xy > bounds["horizontal"]
+            or abs(dz) > bounds["height"]
         ):
             problems.append(f"{zone}/{row['group']} 留出误差超限")
     for zone, groups in coverage.items():
-        if len(groups) < 2:
-            problems.append(f"{zone} 缺少两个独立验收组")
+        needed = 2 if regional else 4
+        if len(groups) < needed:
+            problems.append(f"{zone} 独立验收组不足，当前 {len(groups)} 组，需要 {needed} 组")
     return problems
 
 
@@ -207,38 +229,41 @@ def _verify(session: Path, cfg: dict) -> None:
     umi, wrist, uc, wc, diagnostics = load_inputs(cfg, session, "verify")
     _write(session / "verify-observations.json", diagnostics)
     # 用实际相机位姿识别原位重复按键，防止同一停稳姿态以多个组号通过验收。
-    recorded = dict(solution["fit_camera_poses"])
+    recorded = {group: transform(pose) for group, pose in solution["fit_camera_poses"].items()}
     repeated = []
     for view in wrist:
         group = view["group"]
         pose = transform(view["T_parent_cam"])
         for old_group, old_pose in recorded.items():
-            delta = np.linalg.inv(old_pose) @ pose
-            angle = Rotation.from_matrix(delta[:3, :3]).magnitude()
-            if np.linalg.norm(delta[:3, 3]) <= 0.001 and angle <= np.deg2rad(0.5):
+            if same_camera_pose(old_pose, pose):
                 repeated.append(f"{group} 与 {old_group} 为同一停稳姿态，请换新姿态")
                 break
         recorded[group] = pose
     report = verify_geometry(solution["geometry"], umi, wrist, cfg["tags"], uc, wc)
-    errors = repeated + _evaluate(report["rows"], solution["limits_mm"])
-    holdouts = {tag for tag, spec in cfg["tags"].items() if spec["role"] == "holdout"}
+    limits = cfg["limits_mm"]
+    regional = uses_region_limits(limits)
+    errors = repeated + _evaluate(report["rows"], limits)
+    holdouts = {tag for tag, spec in cfg["tags"].items() if spec["role"] == "holdout"} if regional else {1}
     missing = holdouts - {row["tag_id"] for row in report["rows"]}
     if missing:
         errors.append(f"缺少预留标签的独立腕部验收记录：{sorted(missing)}")
     center = report["center_distance_m"]
     if center is None:
         errors.append("缺少 ID 0–1 尺度复核")
+    measured = cfg.get("center_distance_m")
     report.update(
         center_distance_error_mm=None
-        if center is None
-        else 1000 * (_number(center, "中心距") - cfg["center_distance_m"]),
-        measured_center_distance_m=cfg["center_distance_m"],
-        limits_mm=solution["limits_mm"],
+        if center is None or measured is None
+        else 1000 * (_number(center, "中心距") - measured),
+        measured_center_distance_m=measured,
+        limits_mm=limits,
         run_id=uuid4().hex,
         solution_digest=digest(solution),
         accepted=not errors,
         errors=errors,
     )
+    if not regional:
+        report["verification_config_digest"] = digest(cfg)
     report["verification_id"] = digest(report)
     _write(session / "verification.json", report)
     if errors:
@@ -246,16 +271,20 @@ def _verify(session: Path, cfg: dict) -> None:
     template = {
         "verification_id": report["verification_id"],
         "measurements_mm": {
-            zone: {"horizontal": None, "height": None} for zone in REGIONS
+            name: {"horizontal": None, "height": None}
+            for name in (REGIONS if regional else ("point_1", "point_2"))
         },
     }
     _write(session / "physical-template.yaml", template)
-    print(f"留出验收通过。请核对 {session / 'verification.json'}，填写两区实测偏差。")
+    print(f"留出验收通过。请核对 {session / 'verification.json'}，填写两处实测偏差。")
 
 
 def _publish(session: Path, rig: Path, physical: Path) -> None:
-    """复核当前求解输入、候选及两区实物偏差，原子安装当前实验室的部署配置。"""
-    solution = _load_current_solution(session, _config(session))
+    """复核当前求解输入、验收依据和两处实物偏差，原子安装当前实验室的部署配置。"""
+    cfg = _config(session, verify=True)
+    solution = _load_current_solution(session, cfg)
+    limits = cfg["limits_mm"]
+    regional = uses_region_limits(limits)
     candidate = _read(session / "candidate.yaml")
     report = _read(session / "verification.json")
     checks = _read(physical)
@@ -270,14 +299,24 @@ def _publish(session: Path, rig: Path, physical: Path) -> None:
         report["accepted"] is not True
         or verification_id != digest(report)
         or checks["verification_id"] != verification_id
-        or _evaluate(report["rows"], solution["limits_mm"])
+        or (not regional and report.get("verification_config_digest") != digest(cfg))
+        or _evaluate(report["rows"], limits)
     ):
         raise ValueError("留出验收未通过或实物记录已过期")
-    for zone in REGIONS:
-        for axis, limit in solution["limits_mm"][zone].items():
-            error = _number(checks["measurements_mm"][zone][axis], f"{zone} {axis}")
+    measurements = checks["measurements_mm"]
+    if not isinstance(measurements, dict):
+        raise ValueError("实测 measurements_mm 须为两个具名测点的映射")
+    if not regional:
+        names = {name.strip() for name in measurements if isinstance(name, str) and name.strip()}
+        if len(measurements) != 2 or len(names) != 2:
+            raise ValueError("实物核验需要两个不同且非空的测点名")
+    for name in (REGIONS if regional else measurements):
+        bounds = limits[name] if regional else limits
+        for axis in ("horizontal", "height"):
+            error = _number(measurements[name][axis], f"{name} {axis}")
+            limit = bounds[axis]
             if (axis == "horizontal" and error < 0) or abs(error) > limit:
-                raise ValueError(f"{zone} 实物 {axis} 偏差超限（{error:g} mm）")
+                raise ValueError(f"{name} 实物 {axis} 偏差超限（{error:g} mm）")
     path = local_calibration_path("rm75b", rig_config=rig)
     if path is None:
         path = rig.parent / "calibration/table/local/rm75b.yaml"
@@ -318,7 +357,7 @@ def main(argv: list[str] | None = None) -> None:
                     (session / "candidate.yaml").unlink(missing_ok=True)
                     _solve(session, _config(session), _lab(args.rig_config))
                 elif args.command == "verify":
-                    _verify(session, _config(session))
+                    _verify(session, _config(session, verify=True))
                 else:
                     _publish(session, args.rig_config, args.physical)
             except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as exc:

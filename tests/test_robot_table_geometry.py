@@ -121,7 +121,7 @@ def test_rejects_unobservable_geometry(scene, failure):
         for view in hand:
             view["corners"][0] = [[100., 100.]] * 4
     with pytest.raises(ValueError):
-        solve_geometry(hand, robot, tags, umi, wrist)
+        solve_geometry(hand, robot, tags, umi, wrist, require_multitag=True)
 
 
 def test_missing_holdout_is_diagnostic(scene):
@@ -134,6 +134,52 @@ def test_missing_holdout_is_diagnostic(scene):
     assert any(row["group"] == "V01" for row in report["rejected"])
 
 
+def test_single_fit_anchor_recovers_base_and_unzoned_holdouts(scene):
+    """单个求解锚点从不同视角还原基座，独立 V 组使用全体组的误差汇总。"""
+    hand, robot, held, tags, umi, wrist, expected, _ = scene
+    tags = {tag: tags[tag] for tag in (0, 1)}
+    result = solve_geometry(hand, robot, tags, umi, wrist)
+    np.testing.assert_allclose(result["T_table_base"], expected, atol=1e-6)
+    assert result["wrist_fit_tag_ids"] == [0]
+    assert set(result["map"]) == {"0"}
+    for view in held:
+        del view["region"]
+    report = verify_geometry(result, hand, held, tags, umi, wrist)
+    assert report["summary"]["groups"] == ["V01", "V02", "V03", "V04"]
+    assert report["summary"]["max_abs_dz_mm"] < .001
+    assert "regions" not in report
+
+
+def test_optional_tags_need_usable_hand_observations(scene):
+    """未连到锚点或只有一个手持视角的可选标签，不阻止 ID 0 多视角求解。"""
+    hand, robot, _, tags, umi, wrist, expected, _ = scene
+    for view in hand:
+        del view["corners"][3]
+    for view in hand[1:]:
+        del view["corners"][5]
+    result = solve_geometry(hand, robot, tags, umi, wrist)
+    assert set(result["map"]) == {"0"}
+    np.testing.assert_allclose(result["T_table_base"], expected, atol=1e-6)
+    assert {row["tag_id"] for row in result["diagnostics"]["rejected_umi"]} >= {3, 5}
+
+
+def test_disconnected_optional_tag_is_excluded_from_both_residual_reports(scene):
+    """从独立的手持帧得到但未连到锚点的标签，其腕侧观测也应记为剔除。"""
+    hand, robot, _, tags, umi, wrist, expected, _ = scene
+    isolated = deepcopy(hand)
+    for view in isolated:
+        view["corners"] = {5: view["corners"][5]}
+    for view in hand:
+        del view["corners"][5]
+    result = solve_geometry(hand + isolated, robot, tags, umi, wrist)
+    np.testing.assert_allclose(result["T_table_base"], expected, atol=1e-6)
+    diagnostics = result["diagnostics"]
+    assert 5 not in {row["tag_id"] for row in diagnostics["umi"] + diagnostics["wrist"]}
+    assert {row["group"] for row in diagnostics["rejected_wrist"] if row.get("tag_id") == 5} == {
+        view["group"] for view in robot
+    }
+
+
 def test_invalid_detection_cannot_create_a_covisibility_edge(scene):
     """相同帧中现场误检出的退化四角不能连接本来孤立的散贴标签。"""
     hand, robot, _, tags, umi, wrist, _, _ = scene
@@ -143,7 +189,7 @@ def test_invalid_detection_cannot_create_a_covisibility_edge(scene):
     for view in isolated:
         view["corners"] = {5: view["corners"][5], 0: [[90., 82.]] * 4}
     with pytest.raises(ValueError, match="共视"):
-        solve_geometry(hand + isolated, robot, tags, umi, wrist)
+        solve_geometry(hand + isolated, robot, tags, umi, wrist, require_multitag=True)
 
 
 @pytest.mark.parametrize("distance,tilt,valid", [(0.45, 180, True), (1.6, 165, False)])

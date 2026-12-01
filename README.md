@@ -624,7 +624,7 @@ cam0:
 
 #### 2.7.1 布置标签并创建会话目录
 
-在 `configs/rig.yaml` 的 `deployment.lab` 填写本实验室标识。用 ID 0 定义地图，将求解标签沿桌面两个方向分散布置，使相邻手持视角能通过共同标签连到 ID 0。留出 ID 1 作独立验收。若 ID 1 靠近 ID 0，再留出一枚远端标签。
+在 `configs/rig.yaml` 的 `deployment.lab` 填写本实验室标识。用 ID 0 定义地图，将求解标签沿桌面两个方向分散布置，使相邻手持视角能通过共同标签连到 ID 0。只用 ID 0 即可求解。需要发布实机标定时，另留出 ID 1 用于独立验收。
 
 ```bash
 # 设置本次标定的会话路径
@@ -644,72 +644,45 @@ handumi mcap \
   -o "$session/umi"
 ```
 
-在终端按空格或回车开始录制。移动手持相机，在正上方、左、右、前、后及不同高度的斜上方分别停稳，尽量让多枚标签的四角同时清晰入镜。ID 0（地图锚点）和 ID 1（独立验收）建议各覆盖约六个视角，其余登记的求解和验收标签也应从多个不同位置拍清。同一次停稳可为画面中的多枚标签各提供一个视角。全部采完后再按空格或回车保存。离线求解时，程序按已标定的时间偏移插值 Tracker 位姿并自动选帧。录制参数见第 2.1.1 节。
+在终端按空格或回车开始录制。移动手持相机，在正上方、左、右、前、后及不同高度的斜上方分别停稳，尽量让多枚标签的四角同时清晰入镜。ID 0（地图锚点）建议覆盖约六个视角；若计划验收，也用约六个视角拍清 ID 1，其余登记的求解和验收标签也应从多个不同位置拍清。同一次停稳可为画面中的多枚标签各提供一个视角。全部采完后再按空格或回车保存。离线求解时，程序按已标定的时间偏移插值 Tracker 位姿并自动选帧。录制参数见第 2.1.1 节。
 
 #### 2.7.3 填写会话配置和验收容差
 
-将下例保存为 `$session/config.yaml`。将路径替换为实际路径，可用绝对路径或相对于会话目录的路径。逐枚测量标签边长，并测量 ID 0 与 ID 1 的中心距。在查看验收数据前，根据夹持余量、碗口净空和悬停高度确定两区容差。示例中的尺寸和容差均须替换。[配置读取与校验](src/handumi/scripts/calibrate_robot_table.py)
-
-```yaml
-umi_mcap: umi
-desk_frame: ../../configs/calibration/umi/local/desk.frame
-umi_calibration: ../../configs/calibration/umi/local/calibration.yaml
-wrist_intrinsics: /path/to/EndEffectorCalib.yaml
-hand_eye: /path/to/hand_eye_result/T_cam_end.yaml
-tag_family: tag36h11
-tags:
-  0: {size_m: 0.055, role: fit}
-  2: {size_m: 0.055, role: fit}
-  3: {size_m: 0.055, role: fit}
-  1: {size_m: 0.055, role: holdout}
-center_distance_m: 0.280
-limits_mm:
-  grasp: {horizontal: 5, height: 3}
-  place: {horizontal: 4, height: 2}
-robot_world_from_base:
-  - [1, 0, 0, 0]
-  - [0, 1, 0, 0]
-  - [0, 0, 1, 0]
-  - [0, 0, 0, 1]
+```bash
+# 将示例配置复制到本次标定会话
+cp \
+  configs/rm75b-table-session.example.yaml \
+  "$session/config.yaml"
 ```
 
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
-| --- | --- | --- | --- |
-| `umi_mcap` | 手持端录制数据 | 输入路径 | 必填，本例为会话内的 `umi` 目录 |
-| `desk_frame` | 原示教的桌面坐标系 | 输入文件 | 必填，使用录制时的 `desk.frame` |
-| `umi_calibration` | 手持相机与 Tracker 标定 | 输入文件 | 必填，第 2.4 节的标定 YAML |
-| `wrist_intrinsics` | 腕相机内参 | 输入文件 | 必填，须匹配原始 JPEG 流及其分辨率 |
-| `hand_eye` | 腕相机手眼外参，按字段识别方向 | 输入文件 | 必填，第 2.6 节的 `T_cam_end.yaml` 或 `hand_eye_result.yaml` |
-| `tag_family` | 选择与实物一致的标签族 | 输入值 | 必填，支持 `tag16h5`、`tag25h9`、`tag36h10`、`tag36h11` |
-| `tags` | 按非负整数 ID 登记实测边长和用途 | 输入值 | 必填，`size_m` 为正数（米），`role` 为 `fit` 或 `holdout`。ID 0 须为 `fit`，ID 1 须为 `holdout` |
-| `center_distance_m` | ID 0 与 ID 1 的实测中心距 | 输入值 | 必填，正数（米） |
-| `limits_mm` | 分别设置抓取区（`grasp`）与放置区（`place`）的容差 | 输入值 | 两区均须填写 `horizontal` 和 `height`，均为正数（毫米） |
-| `robot_world_from_base` | 从 SDK 基坐标系到模型根坐标系的变换 | 输入值 | 必填，4×4 刚体变换矩阵。确认两系重合时填单位阵，有安装偏移时填已知的 `T_robotWorld_base` |
+按[示例配置](configs/rm75b-table-session.example.yaml)中的注释编辑 `$session/config.yaml`，填写本次标定的文件路径、标签实测值和安装变换。如需验收，预先填写全桌统一的水平和高度容差。
 
-#### 2.7.4 采集腕部求解姿态和独立验收姿态
+#### 2.7.4 自动采集腕部求解姿态
 
-按第 2.6 节启动 `hardware.launch.py`。另开终端，加载该节的 ROS 2 Humble、Python 3.10 虚拟环境和工作区，从 HandUMI 根目录运行采集脚本。[腕部采集脚本](tools/capture_rm75b_table.py)
+按第 2.6 节启动 `hardware.launch.py`。另开终端，加载同一 ROS 2 Humble、Python 3.10 虚拟环境和工作区，从 HandUMI 根目录运行。围栏文件使用第 2.6 节为本工位实测的配置。
 
 ```bash
-# 启动腕相机与 RM75B 法兰位姿采集
-python tools/capture_rm75b_table.py \
-  --session "$PWD/outputs/rm75b-table-01"
+session="$PWD/outputs/rm75b-table-01"
+keepout="$PWD/../hand_eye_calibration_mcap/keepout.local.yaml"
+python tools/capture_rm75b_table.py --session "$session" --keepout-config "$keepout"
 ```
 
-| 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
-| --- | --- | --- | --- |
-| `--session` | 指定本次会话，保存腕图、法兰回读及失败记录 | 输出目录 | 必填，使用第 2.7.1 节创建的目录 |
+1. 将腕相机示教到能拍清 ID 0 四角的位置，待机械臂静止后按 `r`。看到参考位已记录，再按 `a`。
+2. 机械臂围绕 ID 0 改变方向、倾角和距离，逐点停稳并自动保存 `R01` 起的腕图与实际法兰位姿。每张有效图须拍清 ID 0，入镜的其他已建图求解标签可一起用于拟合。默认收满 18 个有效视角后停在末位。
+3. 空格暂停，`a` 继续，`q` 结束并保留已有样本。桌面布局、底座及标定均保持原位时，可重新启动并锁定参考位，补足该会话的视角。
 
-每次手动摆到新姿态，停稳约一秒后输入组号并回车，直到该次取图结束都保持静止。
-
-- **求解组**用 `R01` 至 `R06` 采集俯视、四向斜视及不同高度的样本。
-- **验收组**用新姿态拍到留出标签。在抓取区分别输入 `V01 grasp`、`V02 grasp`，在放置区分别输入 `V03 place`、`V04 place`。全部采完后输入 `q`。
+| 参数 | 作用 |
+| --- | --- |
+| `--session` | 含 `config.yaml` 的会话目录 |
+| `--keepout-config` | 实测的整臂运动围栏 YAML，必填 |
+| `--phase` | 默认 `solve` 对准 ID 0；可选 `verify` 对准 ID 1 |
+| `--num-samples` | 求解阶段的有效视角数，默认 18，最少 2 |
 
 程序核对 `Base` 和 `Arm_Tip`，在两次法兰回读之间采集新图，以同一主机收到完整 JPEG 的时刻为图像时标。静止检查从首次查询前至少 0.5 秒持续到取图结束，各关节行程上限为 0.0001 rad，两次法兰回读的位置差和角度差上限分别为 1 mm 和 0.5°。原图和回读记录见 `wrist/<组号>/`，失败原因见 `wrist_failures.jsonl`。
 
 #### 2.7.5 离线求解基座位姿
 
-回到 HandUMI 的 Python 3.12 终端。后续命令在同一终端执行。
+回到 HandUMI 的 Python 3.12 终端执行离线求解。
 
 ```bash
 # 选择本次采集的会话目录
@@ -719,29 +692,36 @@ uv run handumi calibrate robot-table solve \
   --session "$session"
 ```
 
-在会话目录的 `solution.json` 查看基座原点、轴向和标签地图。候选部署保存为 `candidate.yaml`，标记为 `verified: false`。配对、角点和剔除原因见会话中的观测报告。
+在会话目录的 `solution.json` 查看 `geometry.T_table_base` 和标签地图。`geometry.wrist_fit_tag_ids` 列出实际参与腕部拟合的标签；仅有 `[0]` 表示使用 ID 0 的多视角解。候选部署保存为 `candidate.yaml`，标记为 `verified: false`。配对、角点和剔除原因见会话中的观测报告。
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
 | `--session` | 指定含 `config.yaml` 的会话目录 | 输入兼输出目录 | 必填 |
 | `--rig-config` | 读取实验室标识 | 输入文件 | 默认 `configs/rig.yaml` |
 
-#### 2.7.6 用留出标签验收求解结果
+#### 2.7.6 可选：用 ID 1 独立验收
+
+只需要 `T_table_base` 时，完成第 2.7.5 节即可。准备发布实机标定时，确保手持端已从不同视角拍清留出的 ID 1，并在查看验收图前确定全桌容差。回到第 2.7.4 节的 ROS 终端运行：
 
 ```bash
-# 用独立腕部姿态核验抓取区和放置区误差
+python tools/capture_rm75b_table.py --session "$session" --keepout-config "$keepout" --phase verify
+```
+
+将腕相机对准 ID 1，停稳按 `r`，再按 `a`。程序自动采集四个新的独立姿态 `V01–V04`。回到 HandUMI 的 Python 3.12 终端执行：
+
+```bash
 uv run handumi calibrate robot-table verify \
   --session "$session"
 ```
 
-在 `verification.json` 中对照多标签解与 ID 0 基线的逐组误差，查看两区最大偏差及中心距与尺量值的差。腕侧 ID 0 有效观测不足时，基线为空。若根据留出结果调整了拟合，须重新采集独立验收姿态。验收通过后，使用本次生成的 `physical-template.yaml` 做实物复核。
+在 `verification.json` 中对照多标签解与 ID 0 基线的逐组误差，查看全桌最大水平与高度偏差；填写实测中心距时还可对照尺量值。腕侧 ID 0 有效观测不足时，基线为空。若根据留出结果调整了拟合或容差，请另建会话，沿用适用的 R 组并重新求解，再采一批新的 V 组。验收通过后，使用本次生成的 `physical-template.yaml` 做实物复核。
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
 | `--session` | 指定含 `config.yaml` 的会话目录 | 输入兼输出目录 | 必填 |
 | `--rig-config` | 共用的 rig 配置选项，验收使用会话中的求解结果 | 输入文件 | 默认 `configs/rig.yaml` |
 
-#### 2.7.7 实测抓取区和放置区偏差
+#### 2.7.7 发布前实测桌面两点偏差
 
 ```bash
 # 复制本次验收的实测记录模板
@@ -750,7 +730,7 @@ cp \
   "$session/physical.yaml"
 ```
 
-在两区分别用实际夹持中心对准标记，用量规复核高度。在 `physical.yaml` 的 `measurements_mm` 下分别填写 `grasp` 与 `place` 的实测值，保留模板中的 `verification_id`。
+在桌面任选两个不同的标记，分别用实际夹持中心对准标记，用量规复核高度。在 `physical.yaml` 的 `measurements_mm` 下用两个测点名称分别填写实测值，保留模板中的 `verification_id`。
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
@@ -760,7 +740,7 @@ cp \
 #### 2.7.8 发布本机部署标定
 
 ```bash
-# 核验实测偏差并写入本机部署文件
+# 核验两点实测偏差并写入本机部署文件
 uv run handumi calibrate robot-table publish \
   --session "$session" \
   --physical "$session/physical.yaml"

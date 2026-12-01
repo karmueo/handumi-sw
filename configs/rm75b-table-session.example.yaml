@@ -1,0 +1,23 @@
+# 将本模板复制为会话目录的 config.yaml 后填写。相对路径以会话目录为基准。
+umi_mcap: umi
+desk_frame: ../../configs/calibration/umi/local/desk.frame
+umi_calibration: ../../configs/calibration/umi/local/calibration.yaml
+wrist_intrinsics: /path/to/EndEffectorCalib.yaml
+hand_eye: /path/to/hand_eye_result/T_cam_end.yaml
+tag_family: tag36h11
+# 按实物登记标签 ID 和边长（米）。ID 0 用于建图，ID 1 留出验收。
+tags:
+  0: {size_m: 0.055, role: fit}
+  # 2: {size_m: 0.055, role: fit}
+  # 3: {size_m: 0.055, role: fit}
+  1: {size_m: 0.055, role: holdout}
+# 可选：填写 ID 0 与 ID 1 的实测中心距（米），用于尺度复核。
+# center_distance_m: 0.280
+# 仅独立验收和发布时需要，按任务要求预先填写全桌容差（毫米）。
+limits_mm: {horizontal: 5, height: 3}
+# 仅当模型根与 SDK base 重合时使用单位阵，否则填写已知安装变换。
+robot_world_from_base:
+  - [1, 0, 0, 0]
+  - [0, 1, 0, 0]
+  - [0, 0, 1, 0]
+  - [0, 0, 0, 1]

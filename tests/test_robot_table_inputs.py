@@ -40,6 +40,7 @@ def _inputs(tmp_path, *, frame="table", gap=False):
     wrist = dict(intrinsics=snapshot["intrinsics"], resolution=snapshot["resolution"],
                  distortion_model="radtan", distortion_coeffs=[0.] * 5)
     cfg = {"tag_family": "tag36h11",
+           "limits_mm": {zone: {"horizontal": 4, "height": 2} for zone in ("grasp", "place")},
            "tags": {id_: {"size_m": .055, "role": "holdout" if id_ == 1 else "fit"}
                     for id_ in (0, 1, 2)}}
     for key, data in (("umi_calibration", snapshot), ("wrist_intrinsics", {"cam0": wrist}),
@@ -105,6 +106,38 @@ def test_load_inputs_refuses_tracking_gap_or_wrong_frame(tmp_path, options, erro
     """跟踪中断不可跨越，非桌面系输入不可沿用桌面坐标。"""
     with pytest.raises(ValueError, match=error):
         load_inputs(_inputs(tmp_path, **options), tmp_path, "solve")
+
+
+def test_unzoned_holdout_accepts_absent_region_and_legacy_still_checks_it(tmp_path):
+    """平铺容差的新会话省略区域，旧双区会话仍拒绝区域缺失的验收样本。"""
+    cfg = _inputs(tmp_path)
+    path = tmp_path / "wrist/V01/sample.json"
+    sample = json.loads(path.read_text())
+    del sample["region"]
+    sample["capture_limits_mm"] = {"horizontal": 5, "height": 3}
+    path.write_text(json.dumps(sample))
+    cfg["limits_mm"] = {"horizontal": 5, "height": 3}
+    _, wrist, *_ = load_inputs(cfg, tmp_path, "verify")
+    assert wrist[0]["group"] == "V01" and wrist[0].get("region") is None
+    cfg["limits_mm"] = {zone: {"horizontal": 4, "height": 2} for zone in ("grasp", "place")}
+    with pytest.raises(ValueError, match="区域"):
+        load_inputs(cfg, tmp_path, "verify")
+
+
+def test_holdout_binds_flat_limits_as_registered_before_capture(tmp_path):
+    """新采集的 V 组仅供采集前已确定的水平和高度容差验收。"""
+    cfg = _inputs(tmp_path)
+    cfg["limits_mm"] = {"horizontal": 5, "height": 3}
+    path = tmp_path / "wrist/V01/sample.json"
+    sample = json.loads(path.read_text())
+    with pytest.raises(ValueError, match="容差"):
+        load_inputs(cfg, tmp_path, "verify")
+    sample["capture_limits_mm"] = {"horizontal": 5., "height": 3.}
+    path.write_text(json.dumps(sample))
+    assert load_inputs(cfg, tmp_path, "verify")[1][0]["group"] == "V01"
+    cfg["limits_mm"]["height"] = 4
+    with pytest.raises(ValueError, match="容差"):
+        load_inputs(cfg, tmp_path, "verify")
 
 
 def test_wrist_optics_and_hand_eye_convention(tmp_path):
