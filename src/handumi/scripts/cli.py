@@ -19,6 +19,9 @@ class Command:
 
 COMMANDS = {
     ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "校验与执行原生 UMI 标定"),
+    ("calibrate", "robot-table"): Command(
+        "handumi.scripts.calibrate_robot_table", "标定并验收 RM75B 基座到示教桌面的变换"
+    ),
     ("calibrate", "import"): Command(
         "handumi.scripts.calibrate_import", "导入外部相机内参标定文件至 UMI calibration.yaml"
     ),

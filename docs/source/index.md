@@ -84,6 +84,7 @@ workflows/dataset_curation
 :caption: Physical Robots
 
 physical_robots/real_teleoperation
+physical_robots/rm75b_table_base_calibration
 physical_robots/piper_setup
 physical_robots/openarm_v1_setup
 ```
