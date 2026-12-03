@@ -149,29 +149,3 @@ def solve_camera_from_table(
         median_error_px=float(np.median(errors)),
         max_error_px=float(errors.max()),
     )
-
-
-def retarget_offset_px(
-    position_error_m: np.ndarray,
-    camera: CameraFromTable,
-    marker_xyz: np.ndarray,
-    camera_matrix: np.ndarray,
-) -> dict[str, float]:
-    """How far the retargeted gripper lands from where the operator's was, in pixels.
-
-    Screening already measured that gap in metres. Converting it with the solved
-    camera says what it looks like on screen -- which is what decides whether a
-    viewer, or a policy, would see the robot grasping the object or beside it.
-    """
-    rotation, _ = cv2.Rodrigues(camera.rvec)
-    depths = (rotation @ marker_xyz.T + camera.tvec.reshape(3, 1))[2]
-    focal = float((camera_matrix[0, 0] + camera_matrix[1, 1]) / 2)
-    valid = np.isfinite(depths) & (depths > 1e-6) & np.isfinite(position_error_m)
-    pixels = position_error_m[valid] * focal / depths[valid]
-    if pixels.size == 0:
-        return {"mean_px": 0.0, "median_px": 0.0, "max_px": 0.0}
-    return {
-        "mean_px": round(float(pixels.mean()), 2),
-        "median_px": round(float(np.median(pixels)), 2),
-        "max_px": round(float(pixels.max()), 2),
-    }

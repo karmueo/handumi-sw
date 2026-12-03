@@ -7,7 +7,6 @@ import pytest
 from handumi.inpainting import (
     MarkerConfig,
     detect_marker,
-    retarget_offset_px,
     solve_camera_from_table,
 )
 
@@ -62,25 +61,3 @@ def test_too_few_detections_is_refused_with_a_reason():
     marker = np.full((40, 3), np.nan)
     with pytest.raises(ValueError, match="usable marker detections"):
         solve_camera_from_table(marker, _trajectory(40), CAMERA, DISTORTION)
-
-
-def test_the_retarget_offset_is_reported_in_pixels():
-    positions = _trajectory()
-    solved = solve_camera_from_table(
-        detect_marker(_scene(positions, np.array([[2.2], [0.0], [0.0]]),
-                             np.array([[0.0], [0.05], [0.6]]))),
-        positions, CAMERA, DISTORTION,
-    )
-    offset = retarget_offset_px(np.full(len(positions), 0.02), solved, positions, CAMERA)
-    assert offset["mean_px"] > 0
-    assert offset["max_px"] >= offset["mean_px"]
-
-
-def test_a_perfect_retarget_shows_no_offset():
-    positions = _trajectory()
-    solved = solve_camera_from_table(
-        detect_marker(_scene(positions, np.array([[2.2], [0.0], [0.0]]),
-                             np.array([[0.0], [0.05], [0.6]]))),
-        positions, CAMERA, DISTORTION,
-    )
-    assert retarget_offset_px(np.zeros(len(positions)), solved, positions, CAMERA)["mean_px"] == 0.0

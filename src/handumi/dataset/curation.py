@@ -748,7 +748,10 @@ def _probe_video(path: Path) -> dict[str, Any]:
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"Cannot inspect video {path}: {exc}") from exc
-    streams = json.loads(output).get("streams", [])
+    # Jetson 的 FFmpeg 库可能在 JSON 前输出 EGL 初始化信息。
+    start = output.find("{")
+    document, _ = json.JSONDecoder().raw_decode(output[max(start, 0):].lstrip())
+    streams = document.get("streams", [])
     if not streams:
         raise RuntimeError(f"Video has no stream: {path}")
     stream = streams[0]

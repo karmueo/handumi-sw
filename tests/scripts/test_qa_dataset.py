@@ -1,9 +1,11 @@
-"""The review sequence a conversion depends on."""
+"""验证 QA 的录制检查及汇总顺序。"""
 
 from __future__ import annotations
 
-from pathlib import Path
+import pytest
 
+from handumi.dataset.analysis import discover_quality_reports
+from handumi.scripts import cli
 from handumi.scripts.qa_dataset import build_parser, review_steps
 
 
@@ -11,67 +13,41 @@ def _args(argv: list[str]):
     return build_parser().parse_args(argv)
 
 
-def test_every_dimension_is_reviewed_once_per_target() -> None:
-    args = _args(["ds", "--robot", "piper", "--robot", "metal"])
-    steps = review_steps(args, "ds")
-
-    names = [name for name, _ in steps]
-    assert names == [
-        "recording quality",
-        "demonstration direction",
-        "retargeting: piper",
-        "retargeting: metal",
-        "merged analysis",
-    ]
-    # Recording quality and direction are embodiment-agnostic and run once each;
-    # the analysis is last because it merges whatever the earlier steps wrote.
-    assert names.count("recording quality") == 1
-    assert names.count("demonstration direction") == 1
-    assert names[-1] == "merged analysis"
-
-
-def test_screening_is_skipped_without_a_target_robot() -> None:
-    """A dataset can be reviewed as a recording before any robot is chosen."""
-    steps = review_steps(_args(["ds"]), "ds")
-    assert [name for name, _ in steps] == [
-        "recording quality",
-        "demonstration direction",
-        "merged analysis",
-    ]
-
-
-def test_screening_thresholds_reach_the_screen_command() -> None:
-    args = _args(["ds", "--robot", "piper", "--max-position-error-m", "0.02"])
-    screen = next(cmd for name, cmd in review_steps(args, "ds") if "screen" in cmd)
-    assert "--max-position-error-m" in screen
-    assert screen[screen.index("--max-position-error-m") + 1] == "0.02"
-
-
-def test_base_rotation_limit_reaches_the_screen_command() -> None:
-    args = _args(["ds", "--robot", "piper", "--max-base-rotation-deg", "60"])
-    screen = next(cmd for name, cmd in review_steps(args, "ds") if "screen" in cmd)
-    assert screen[screen.index("--max-base-rotation-deg") + 1] == "60.0"
-    without = _args(["ds", "--robot", "piper"])
-    screen = next(cmd for name, cmd in review_steps(without, "ds") if "screen" in cmd)
-    assert "--max-base-rotation-deg" not in screen
-
-
 def test_validation_can_reuse_an_existing_report() -> None:
-    args = _args(["ds", "--robot", "piper", "--skip-validate"])
+    """指定复用质量报告时跳过录制验证。"""
+    args = _args(["ds", "--skip-validate"])
     assert "recording quality" not in [name for name, _ in review_steps(args, "ds")]
 
 
-def test_rig_config_is_passed_through(tmp_path: Path) -> None:
-    """Screening must resolve the same table placement conversion will use."""
-    rig = tmp_path / "rig.yaml"
-    args = _args(["ds", "--robot", "piper", "--rig-config", str(rig)])
-    screen = next(cmd for name, cmd in review_steps(args, "ds") if "screen" in cmd)
-    assert str(rig) in screen
-
-
 def test_direction_can_be_left_out() -> None:
-    """It needs a workspace camera and a majority of episodes to compare against."""
-    args = _args(["ds", "--robot", "piper", "--skip-direction"])
+    """工作台画面或回合不足时可以跳过示教方向检查。"""
+    args = _args(["ds", "--skip-direction"])
     assert "demonstration direction" not in [
         name for name, _ in review_steps(args, "ds")
     ]
+
+
+def test_qa_runs_recording_reviews_before_analysis() -> None:
+    """质量检查和方向检查按顺序生成汇总报告。"""
+    args = _args(["ds", "--jobs", "3"])
+    assert review_steps(args, "ds") == [
+        ("recording quality", ["validate", "ds", "--jobs", "3"]),
+        ("demonstration direction", ["dataset", "direction", "ds"]),
+        ("merged analysis", ["dataset", "analyze", "ds"]),
+    ]
+
+
+def test_qa_detects_only_recording_reports(tmp_path) -> None:
+    """旧的机器人筛选报告不会自动进入 QA 汇总。"""
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    reports = [meta / "handumi_quality.json", meta / "handumi_direction.json"]
+    for path in (*reports, meta / "handumi_screening_rm75b.json"):
+        path.touch()
+    assert discover_quality_reports(tmp_path) == reports
+
+
+def test_dataset_screen_command_is_removed() -> None:
+    """已移除的子命令通过 CLI 的未知命令路径报错。"""
+    with pytest.raises(SystemExit, match="Unknown HandUMI command 'dataset screen'"):
+        cli.main(["dataset", "screen", "--help"])

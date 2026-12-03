@@ -29,7 +29,6 @@ from handumi.inpainting.extrinsics import (
     CameraFromTable,
     MarkerConfig,
     detect_marker,
-    retarget_offset_px,
     solve_camera_from_table,
 )
 from handumi.inpainting.gates import (
@@ -79,6 +78,5 @@ __all__ = [
     "read_video",
     "write_inpainted_dataset",
     "resolve_episode_clip",
-    "retarget_offset_px",
     "solve_camera_from_table",
 ]
