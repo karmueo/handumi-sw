@@ -1,16 +1,18 @@
 """用真实压缩图片和 ROS2 MCAP 验证实物基座标定的观测读取。"""
 
 import json
+import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 import yaml
+from mcap.writer import Writer
 from scipy.spatial.transform import Rotation
 
 from handumi.calibration.robot_table_inputs import load_inputs, mcap_files
-from handumi.utils.ros2_mcap import Ros2McapBagWriter
+from handumi.utils.ros2_mcap import Ros2McapBagWriter, encode_compressed_image, encode_pose_stamped
 
 
 def _image(*tags):
@@ -30,7 +32,7 @@ def _matrix(translation):
     return result
 
 
-def _inputs(tmp_path, *, frame="table", gap=False):
+def _inputs(tmp_path, *, frame="table", gap=False, wrist_fisheye=False):
     """创建一个有不同标签组合的停稳区间，图像记录时间故意偏离图像头。"""
     snapshot = {
         "intrinsics": [200., 200., 160., 120.], "resolution": [320, 240],
@@ -38,11 +40,10 @@ def _inputs(tmp_path, *, frame="table", gap=False):
         "time": {"accepted": True, "offset_s": .015},
     }
     wrist = dict(intrinsics=snapshot["intrinsics"], resolution=snapshot["resolution"],
-                 distortion_model="radtan", distortion_coeffs=[0.] * 5)
-    cfg = {"tag_family": "tag36h11",
-           "limits_mm": {zone: {"horizontal": 4, "height": 2} for zone in ("grasp", "place")},
-           "tags": {id_: {"size_m": .055, "role": "holdout" if id_ == 1 else "fit"}
-                    for id_ in (0, 1, 2)}}
+                 distortion_model="equidistant" if wrist_fisheye else "radtan",
+                 distortion_coeffs=[0.] * (4 if wrist_fisheye else 5))
+    cfg = {"tag_family": "tag36h11", "anchor_tag_id": 0,
+           "tags": {tag: {"size_m": .055} for tag in (0, 1, 2)}}
     for key, data in (("umi_calibration", snapshot), ("wrist_intrinsics", {"cam0": wrist}),
                       ("hand_eye", {"cam0": {"T_cam_hand": _matrix([.04, 0, 0]).tolist()}})):
         cfg[key] = tmp_path / (key + ".yaml")
@@ -56,7 +57,7 @@ def _inputs(tmp_path, *, frame="table", gap=False):
                 continue
             quat = Rotation.from_euler("z", ms * 0.001, degrees=True).as_quat()
             writer.write_pose_stamped(ms * 10**6, frame, [ms * 1e-6, 0., 0., *quat])
-        for ms, ids in ((420, (0, 1)), (440, (0, 2)), (460, (1,))):
+        for ms, ids in ((420, (0, 1, 2)), (440, (0, 2)), (460, (1,))):
             writer.write_compressed_image(ms * 10**6, "camera", _image(*ids),
                                           log_time_ns=(ms + 500) * 10**6)
     for group in ("R01", "V01"):
@@ -80,25 +81,26 @@ def _inputs(tmp_path, *, frame="table", gap=False):
     return cfg
 
 
-def test_load_inputs_selects_role_before_ranking_and_applies_transform_once(tmp_path):
-    """求解帧按求解标签单独挑选，插值采用图像头加偏移，desk.frame 不再相乘。"""
+def test_load_inputs_ranks_all_registered_tags_and_applies_transform_once(tmp_path):
+    """求解帧按全部登记标签挑选，插值采用图像头加偏移，desk.frame 不再相乘。"""
     cfg = _inputs(tmp_path)
     umi, wrist, umi_cam, wrist_cam, diagnostics = load_inputs(cfg, tmp_path, "solve")
     assert len(umi) == len(wrist) == 1
-    assert set(umi[0]["corners"]) == set(wrist[0]["corners"]) == {0, 2}
+    assert set(umi[0]["corners"]) == set(wrist[0]["corners"]) == {0, 1, 2}
     assert wrist[0]["group"] == "R01"
     np.testing.assert_allclose(wrist[0]["T_parent_cam"][:3, 3], [.96, 0, 0])
-    expected = _matrix([.000455, 0, 0])
-    expected[:3, :3] = Rotation.from_euler("z", .455, degrees=True).as_matrix()
+    expected = _matrix([.000435, 0, 0])
+    expected[:3, :3] = Rotation.from_euler("z", .435, degrees=True).as_matrix()
     np.testing.assert_allclose(umi[0]["T_parent_cam"], expected @ _matrix([0, .2, 0]), atol=1e-9)
     assert np.shape(umi[0]["corners"][0]) == (4, 2)
     assert umi_cam["model"] == "equidistant" and wrist_cam["model"] == "pinhole"
-    assert "455000000" in json.dumps(diagnostics, allow_nan=False)
+    assert "435000000" in json.dumps(diagnostics, allow_nan=False)
     (tmp_path / "wrist/R01/sample.json").write_text("broken fit sample")
+    del cfg["umi_mcap"]
     umi, wrist, *_ = load_inputs(cfg, tmp_path, "verify")
-    assert len(umi) == len(wrist) == 1
-    assert set(umi[0]["corners"]) == set(wrist[0]["corners"]) == {1}
-    assert wrist[0]["group"] == "V01" and wrist[0]["region"] == "grasp"
+    assert umi == [] and len(wrist) == 1
+    assert set(wrist[0]["corners"]) == {0, 1, 2}
+    assert wrist[0]["group"] == "V01"
 
 
 @pytest.mark.parametrize(("options", "error"), [({"gap": True}, "停稳"), ({"frame": "world"}, "table")])
@@ -108,36 +110,15 @@ def test_load_inputs_refuses_tracking_gap_or_wrong_frame(tmp_path, options, erro
         load_inputs(_inputs(tmp_path, **options), tmp_path, "solve")
 
 
-def test_unzoned_holdout_accepts_absent_region_and_legacy_still_checks_it(tmp_path):
-    """平铺容差的新会话省略区域，旧双区会话仍拒绝区域缺失的验收样本。"""
+def test_legacy_wrist_observations_can_verify_with_new_configuration(tmp_path):
+    """旧目录采样可直接用于新验收流程，区域和采集容差记录可省略。"""
     cfg = _inputs(tmp_path)
     path = tmp_path / "wrist/V01/sample.json"
     sample = json.loads(path.read_text())
     del sample["region"]
-    sample["capture_limits_mm"] = {"horizontal": 5, "height": 3}
     path.write_text(json.dumps(sample))
-    cfg["limits_mm"] = {"horizontal": 5, "height": 3}
     _, wrist, *_ = load_inputs(cfg, tmp_path, "verify")
-    assert wrist[0]["group"] == "V01" and wrist[0].get("region") is None
-    cfg["limits_mm"] = {zone: {"horizontal": 4, "height": 2} for zone in ("grasp", "place")}
-    with pytest.raises(ValueError, match="区域"):
-        load_inputs(cfg, tmp_path, "verify")
-
-
-def test_holdout_binds_flat_limits_as_registered_before_capture(tmp_path):
-    """新采集的 V 组仅供采集前已确定的水平和高度容差验收。"""
-    cfg = _inputs(tmp_path)
-    cfg["limits_mm"] = {"horizontal": 5, "height": 3}
-    path = tmp_path / "wrist/V01/sample.json"
-    sample = json.loads(path.read_text())
-    with pytest.raises(ValueError, match="容差"):
-        load_inputs(cfg, tmp_path, "verify")
-    sample["capture_limits_mm"] = {"horizontal": 5., "height": 3.}
-    path.write_text(json.dumps(sample))
-    assert load_inputs(cfg, tmp_path, "verify")[1][0]["group"] == "V01"
-    cfg["limits_mm"]["height"] = 4
-    with pytest.raises(ValueError, match="容差"):
-        load_inputs(cfg, tmp_path, "verify")
+    assert wrist[0]["group"] == "V01" and set(wrist[0]["corners"]) == {0, 1, 2}
 
 
 def test_wrist_optics_and_hand_eye_convention(tmp_path):
@@ -191,7 +172,7 @@ def test_reject_wrist_sample_with_inconsistent_evidence(tmp_path, field):
 
 
 def test_stationary_view_groups_select_sharp_tag_once_and_skip_motion(tmp_path):
-    """两处停稳各选一帧，留出模糊标签不影响求解帧，移动段无权拉高覆盖。"""
+    """两处停稳各选一帧，移动段无权拉高覆盖。"""
     cfg = _inputs(tmp_path)
     sharp = _image(0)
     gray = cv2.imdecode(np.frombuffer(sharp, np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -221,3 +202,102 @@ def test_mcap_files_matches_ros_manifest_then_numeric_split_sequence(tmp_path):
     meta.write_text(yaml.safe_dump({"rosbag2_bagfile_information": {"relative_file_paths": ["../other.mcap"]}}))
     with pytest.raises(ValueError, match="分片"):
         mcap_files(tmp_path)
+
+
+def _write_wrist_bag(root, *, primary=0, frame="base_link", fault=None, split=True):
+    """按 ROS 2 采集器格式写入分片，故意令图像头时间与录包时间不同。"""
+    root.mkdir(parents=True)
+    board = {"target_type": "discrete_apriltags", "tagFamily": "tag36h11",
+             "primaryTagId": primary, "tagSize": .055}
+    session = {
+        "capture_mode": "discrete_apriltags", "extrinsic_locked": True, "board": board,
+        "base_frame": "base_link", "flange_frame": "Link7",
+        "camera_frame": "wrist_camera_optical_frame",
+        "pose_convention": "base_from_flange, xyz m, quaternion xyzw",
+        "prior_flange_from_camera": _matrix([-.04, 0, 0]).tolist(),
+        "camera": {"model": "fisheye", "K": [200, 0, 160, 0, 200, 120, 0, 0, 1],
+                   "D": [0] * 4, "width": 320, "height": 240},
+    }
+    if fault == "intrinsics":
+        session["camera"]["K"][0] = 210
+    if fault == "extrinsics":
+        session["prior_flange_from_camera"][0][3] = .04
+    schemas = {
+        "sample_image": "sensor_msgs/msg/CompressedImage",
+        "sample_flange_pose": "geometry_msgs/msg/PoseStamped",
+        **dict.fromkeys(("sample_meta", "sample_rejected", "session"), "std_msgs/msg/String"),
+    }
+
+    def cdr_json(value):
+        """编码 std_msgs/msg/String 的小端 CDR 负载。"""
+        data = json.dumps(value).encode() + b"\0"
+        return b"\x00\x01\x00\x00" + struct.pack("<I", len(data)) + data
+
+    records = [("session", 100, cdr_json(session))]
+    tags = (0, 1, 2) if primary in (0, 1) else (primary, 2)
+    for index, stamp in enumerate((120, 140, 160)):
+        records.extend([
+            ("sample_image", stamp, encode_compressed_image(stamp - 10, session["camera_frame"],
+                                                           "jpeg", _image(*tags))),
+            ("sample_flange_pose", stamp, encode_pose_stamped(stamp, frame, [1., index, 0., 0., 0., 0., 1.])),
+            ("sample_meta", stamp, cdr_json({"index": index, "primary_tag_id": primary,
+                                             "image_receive_ns": stamp})),
+        ])
+    records.append(("sample_rejected", 180, cdr_json({"index": 1})))
+    if fault == "missing":
+        del records[2]
+    if fault == "duplicate":
+        records.insert(3, records[2])
+    batches = (records[:2], records[2:]) if split else (records,)
+    for i, batch in enumerate(batches):
+        with (root / f"part_{i}.mcap").open("wb") as stream:
+            writer = Writer(stream)
+            writer.start(profile="ros2")
+            channels = {key: writer.register_channel(
+                f"/hand_eye/{key}", "cdr", writer.register_schema(name, "ros2msg", b"")
+            ) for key, name in schemas.items()}
+            for key, stamp, data in batch:
+                writer.add_message(channels[key], log_time=stamp, publish_time=stamp, data=data)
+            writer.finish()
+
+
+@pytest.mark.parametrize("phase", ["solve", "verify"])
+def test_wrist_mcap_pairs_across_files_and_applies_undo(tmp_path, phase):
+    """独立录包按 log_time 配对，撤销的样本跳过，外参只乘一次。"""
+    cfg = _inputs(tmp_path, wrist_fisheye=True)
+    capture = tmp_path / "capture"
+    _write_wrist_bag(capture / "bag", primary=int(phase == "verify"))
+    bag = capture if phase == "solve" else capture / "bag"
+    _, wrist, _, _, diagnostics = load_inputs(cfg, tmp_path, phase, wrist_mcap=bag)
+    prefix = "R" if phase == "solve" else "V"
+    assert [view["group"] for view in wrist] == [f"{prefix}01", f"{prefix}03"]
+    assert set(wrist[0]["corners"]) == {0, 1, 2}
+    np.testing.assert_allclose(wrist[1]["T_parent_cam"][:3, 3], [.96, 2., 0.])
+    assert diagnostics["wrist_mcap"]["started_ns"] == 100
+    assert [row["index"] for row in diagnostics["wrist"] if row.get("reason") == "已撤销"] == [1]
+
+
+def test_wrist_mcap_accepts_registered_primary_other_than_anchor(tmp_path):
+    """单文件录包可用任意已登记的采集主标签。"""
+    cfg = _inputs(tmp_path, wrist_fisheye=True)
+    cfg["tags"][5] = {"size_m": .055}
+    root = tmp_path / "capture"
+    _write_wrist_bag(root, primary=5, split=False)
+    cfg["wrist_solve_mcap"] = root / "part_0.mcap"
+    _, wrist, *_ = load_inputs(cfg, tmp_path, "solve")
+    assert all(set(view["corners"]) == {2, 5} for view in wrist)
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"frame": "world"}, "base_link"), ({"primary": 9}, "主标签"),
+    ({"fault": "intrinsics"}, "内参"), ({"fault": "extrinsics"}, "外参"),
+    ({"fault": "missing"}, "不完整"), ({"fault": "duplicate"}, "重复"),
+])
+def test_wrist_mcap_reports_invalid_input(tmp_path, options, message):
+    """录包结构或采集信息不符时失败，并报告来源和原因。"""
+    cfg = _inputs(tmp_path, wrist_fisheye=True)
+    cfg["wrist_solve_mcap"] = tmp_path / "wrist-bag"
+    _write_wrist_bag(cfg["wrist_solve_mcap"], **options)
+    with pytest.raises(ValueError, match=message) as error:
+        load_inputs(cfg, tmp_path, "solve")
+    assert "wrist-bag" in str(error.value)

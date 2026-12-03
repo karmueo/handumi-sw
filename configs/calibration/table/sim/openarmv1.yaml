@@ -9,7 +9,7 @@ calibration:
   # HandUMI table: +X right, +Y away from the operator, +Z up.
   # OpenArm world: +X forward, +Y left, +Z up. This simulation transform was
   # fitted against yellow-towel-562 (19 episodes, every 30th) by sweeping rigid
-  # table shifts through the screening solver: +0.04 m forward and +0.18 m up
+  # table shifts through the simulation solver: +0.04 m forward and +0.18 m up
   # from the previous tblock fit retarget all 19 (median p99 position error
   # 0.32 cm, no self-collision), where the tblock fit rejected 18 of them.
   # Towel demos reach farther and lift higher than tblock; adapt this file to

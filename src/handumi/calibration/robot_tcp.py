@@ -10,10 +10,51 @@ from typing import Any
 import numpy as np
 import yaml
 
-from handumi.robots.registry import RESOURCE_ROOT
+from handumi.config import DEFAULT_RIG_CONFIG, load_optional_rig_section
+from handumi.robots.registry import PACKAGE_ROOT, RESOURCE_ROOT
 from handumi.robots.utils import mat_to_pose7, pose_inv, pose_mul
 
 LOCAL_ROBOT_TCP_DIR = RESOURCE_ROOT / "configs" / "calibration" / "robot_tcp" / "local"
+
+
+def robot_tcp_calibration_path(
+    robot: str,
+    *,
+    explicit_path: str | Path | None = None,
+    rig_config: Path = DEFAULT_RIG_CONFIG,
+) -> Path:
+    """按显式参数、rig 配置、本机约定的顺序解析工具标定路径。
+
+    rig 中的相对路径以 rig 文件目录为基准。rig 位于 configs/ 下时，
+    以 configs/ 开头的路径以该目录的上一级为基准。
+    """
+    if explicit_path is not None:
+        return Path(explicit_path).expanduser()
+    if rig_config.exists():
+        deployment = load_optional_rig_section(rig_config, "deployment")
+        calibrations = deployment.get("robot_tcp_calibrations")
+        if calibrations is not None:
+            if not isinstance(calibrations, dict):
+                raise SystemExit(
+                    f"Invalid 'deployment.robot_tcp_calibrations' in {rig_config}; expected a mapping."
+                )
+            value = calibrations.get(robot)
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise SystemExit(
+                        f"Invalid 'deployment.robot_tcp_calibrations.{robot}' in {rig_config}; "
+                        "expected a file path."
+                    )
+                path = Path(value).expanduser()
+                rig_dir = rig_config.parent
+                if rig_dir.name == "configs" and path.parts[:1] == ("configs",):
+                    rig_dir = rig_dir.parent
+                return rig_dir / path
+    if robot == "rm75b":
+        # 源码运行时以仓库为基准，安装发布包后从工作目录读取本机配置。
+        root = Path.cwd() if RESOURCE_ROOT == PACKAGE_ROOT else RESOURCE_ROOT
+        return root / "configs" / "calibration" / "T_end_tcp.yaml"
+    return LOCAL_ROBOT_TCP_DIR / f"{robot}.yaml"
 
 
 def rigid_transform(value: Any) -> np.ndarray:
@@ -81,30 +122,34 @@ class RobotTcpCalibration:
 
 
 def load_robot_tcp_calibration(
-    robot: str, arms: dict[str, Any], *, explicit_path: Path | None = None
+    robot: str,
+    arms: dict[str, Any],
+    *,
+    explicit_path: Path | None = None,
+    rig_config: Path = DEFAULT_RIG_CONFIG,
 ) -> RobotTcpCalibration:
-    """按显式路径或本地约定路径加载并验证机器人 TCP 快照。"""
-    path = (
-        Path(explicit_path).expanduser()
-        if explicit_path is not None
-        else LOCAL_ROBOT_TCP_DIR / f"{robot}.yaml"
-    )
+    """加载米制末端到 TCP 变换，显式路径优先于 rig 中按机器人配置的路径。"""
+    path = robot_tcp_calibration_path(robot, explicit_path=explicit_path, rig_config=rig_config)
     if not path.is_file():
         raise SystemExit(f"Missing robot TCP calibration: {path}")
     try:
         raw = path.read_bytes()
         data = yaml.safe_load(raw)
-        if (
-            not isinstance(data, dict)
-            or data.get("schema_version") != 1
-            or data.get("kind") != "handumi_robot_tcp_calibration"
-        ):
-            raise ValueError(
-                "需要 schema_version: 1 和 kind: handumi_robot_tcp_calibration"
-            )
-        if data.get("robot") != robot:
-            raise ValueError(f"机器人应为 {robot!r}，实际为 {data.get('robot')!r}")
-        entries = data["calibration"]["arms"]
+        if not isinstance(data, dict):
+            raise ValueError("标定 YAML 顶层必须为映射")
+        if robot == "rm75b" and data.keys() == {"T_end_tcp"}:
+            entries = {"right": {"ee_link": "Link7", "ee_to_tcp": data["T_end_tcp"]}}
+        else:
+            if (
+                data.get("schema_version") != 1
+                or data.get("kind") != "handumi_robot_tcp_calibration"
+            ):
+                raise ValueError(
+                    "需要 schema_version: 1 和 kind: handumi_robot_tcp_calibration"
+                )
+            if data.get("robot") != robot:
+                raise ValueError(f"机器人应为 {robot!r}，实际为 {data.get('robot')!r}")
+            entries = data["calibration"]["arms"]
         matrices = {}
         links = {}
         for side, arm in arms.items():

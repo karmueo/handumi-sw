@@ -1,23 +1,28 @@
 # 将本模板复制为会话目录的 config.yaml 后填写。相对路径以会话目录为基准。
+
+# 手持 UMI 录制的 MCAP 数据路径（可填目录或单个 .mcap 文件），包含原图与桌面系 Tracker 位姿
 umi_mcap: umi
+# 示教桌面坐标系定义文件（desk.frame），用于确定原桌面系基准
 desk_frame: ../../configs/calibration/umi/local/desk.frame
+# 手持 UMI 标定配置文件，包含相机内参、畸变、tracker_camera 外参及时间偏移
 umi_calibration: ../../configs/calibration/umi/local/calibration.yaml
+# 机械臂腕部相机的内参与畸变标定文件
 wrist_intrinsics: /path/to/EndEffectorCalib.yaml
+# 腕部相机到 RM75B 末端法兰的手眼标定外参文件
 hand_eye: /path/to/hand_eye_result/T_cam_end.yaml
+# 来自独立 ROS 2 工作区的腕部求解录包（可填采集会话目录、bag/ 目录或单个 .mcap 文件）
+wrist_solve_mcap: /path/to/table_tag/fit_session
+# 桌面标定使用的 AprilTag 标签族名称
 tag_family: tag36h11
-# 按实物登记标签 ID 和边长（米）。ID 0 用于建图，ID 1 留出验收。
+# 锚点标签 ID，用于定义标签地图坐标系原点与朝向，须已在 tags 中登记
+anchor_tag_id: 0
+# 按实物登记的标签列表（所有有效观测均可参与拟合；键为标签 ID，size_m 为黑白边框检测角点间的实测边长，单位：米）
 tags:
-  0: {size_m: 0.055, role: fit}
-  # 2: {size_m: 0.055, role: fit}
-  # 3: {size_m: 0.055, role: fit}
-  1: {size_m: 0.055, role: holdout}
-# 可选：填写 ID 0 与 ID 1 的实测中心距（米），用于尺度复核。
-# center_distance_m: 0.280
-# 仅独立验收和发布时需要，按任务要求预先填写全桌容差（毫米）。
-limits_mm: {horizontal: 5, height: 3}
-# 仅当模型根与 SDK base 重合时使用单位阵，否则填写已知安装变换。
-robot_world_from_base:
-  - [1, 0, 0, 0]
-  - [0, 1, 0, 0]
-  - [0, 0, 1, 0]
-  - [0, 0, 0, 1]
+  # 标签 ID 0，实测检测边长 0.055 米（与 anchor_tag_id 对应）
+  0: {size_m: 0.055}
+  # 标签 ID 1，实测检测边长 0.055 米
+  1: {size_m: 0.055}
+  # 可选：按需取消注释并登记更多标签（标签 ID 2，实测边长 0.055 米）
+  # 2: {size_m: 0.055}
+  # 可选：按需取消注释并登记更多标签（标签 ID 3，实测边长 0.055 米）
+  # 3: {size_m: 0.055}

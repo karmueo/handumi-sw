@@ -16,8 +16,6 @@ from handumi.calibration.deployment import (
     resolve_deployment_calibration,
 )
 from handumi.calibration.robot_tcp import load_robot_tcp_calibration
-from handumi.dataset import screening
-from handumi.dataset.screening import robot_fingerprint, solver_signature
 from handumi.retargeting.base_placement import (
     PlacementCandidate,
     first_frame_candidates,
@@ -177,11 +175,14 @@ def _tool_file(path, matrix):
 
 
 def _fixture_replay(
-    monkeypatch, tmp_path, *, tool_matrix=None, bad_rotation=False, later_miss=False
+    monkeypatch, tmp_path, *, tool_matrix=None, bad_rotation=False, later_miss=False, robot="rm75b"
 ):
     """构建以位姿为状态的测试机器人，便于独立检查目标变换。"""
     matrix = np.eye(4) if tool_matrix is None else tool_matrix
     tool_path = _tool_file(tmp_path / "tool.yaml", matrix)
+    ee_link = "Link7" if robot == "rm75b" else "right_tcp"
+    if robot != "rm75b":
+        tool_path.write_text(tool_path.read_text().replace("rm75b", robot).replace("Link7", ee_link))
     home = IDENTITY_POSE7.copy()
 
     class Solver:
@@ -189,6 +190,7 @@ def _fixture_replay(
 
         def __init__(self, config=None, locked_joint_indices=()):
             """记录本次求解是否具有逐帧限速。"""
+            self.config = config
             self.limited = config.max_joint_delta is not None
 
         def fk_pose7(self, q):
@@ -204,7 +206,7 @@ def _fixture_replay(
                 result[3:] = home[3:]
             return result
 
-    arm = SimpleNamespace(ee_link="Link7")
+    arm = SimpleNamespace(ee_link=ee_link)
     cfg = SimpleNamespace(
         replay_gripper_mode="normalized",
         gripper_max_width_m=0.1,
@@ -254,7 +256,7 @@ def _fixture_replay(
         [
             "unused",
             "--robot",
-            "rm75b",
+            robot,
             "--retarget-mode",
             "absolute-tcp",
             "--base-placement",
@@ -269,7 +271,7 @@ def _fixture_replay(
         [0.4, -0.2, 0.1], Rotation.from_euler("z", 30, degrees=True).as_quat()
     ]
     args.deployment_selection = DeploymentCalibration(
-        "rm75b", table, None, "assumed", "test", False, "identity", None
+        robot, table, None, "assumed", "test", False, "identity", None
     )
     return args, states, table, tool_path
 
@@ -382,18 +384,34 @@ def test_base_placement_policy_enters_cache_signature(tmp_path):
         ]
     )
     replay.resolve_replay_options(args)
-    auto_signature = solver_signature(args)
+    from handumi.scripts.replay.replay_prepare import episode_identity
+
+    args.raw_controller_debug = True
+    loaded = (np.zeros((2, 16)), 30.0, {}, None)
+    auto_key, _ = episode_identity(args, loaded)
     args.base_placement = "fixed"
-    assert solver_signature(args) != auto_signature
+    fixed_key, _ = episode_identity(args, loaded)
+    assert fixed_key != auto_key
 
 
-def test_absolute_tcp_transform_and_start_orientation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tool_from_rig", [False, True])
+def test_absolute_tcp_transform_and_start_orientation(monkeypatch, tmp_path, tool_from_rig):
     """桌面、工具均有旋转和平移，TCP 目标和 FK 必须完整一致。"""
     tool = np.eye(4)
     tool[:3, :3] = Rotation.from_euler("x", 35, degrees=True).as_matrix()
     tool[:3, 3] = [0.03, -0.04, 0.2]
-    args, states, table, _ = _fixture_replay(monkeypatch, tmp_path, tool_matrix=tool)
+    args, states, table, tool_path = _fixture_replay(monkeypatch, tmp_path, tool_matrix=tool)
+    if tool_from_rig:
+        args.rig_config = tmp_path / "rig.yaml"
+        args.rig_config.write_text(
+            yaml.safe_dump({"deployment": {"robot_tcp_calibrations": {"rm75b": tool_path.name}}}),
+            encoding="utf-8",
+        )
+        args.robot_tcp_calibration = None
     result = replay.solve_episode(args)
+    used_tool = json.loads(result["robot_tcp_calibration_json"][0])
+    assert used_tool["path"] == tool_path.name
+    np.testing.assert_allclose(used_tool["arms"]["right"]["ee_to_tcp"], tool)
     expected = np.array([pose_mul(table, row[7:14]) for row in states])
     np.testing.assert_allclose(
         result["target_right_pose7_robot_world"], expected, atol=1e-6
@@ -408,11 +426,106 @@ def test_absolute_tcp_transform_and_start_orientation(monkeypatch, tmp_path):
     np.testing.assert_allclose(result["right_pos_error_m"], 0, atol=1e-6)
 
 
+@pytest.mark.parametrize("robot", ["rm75b", "franka_emika_panda"])
+def test_episode_relative_starts_at_home_and_rebases_each_episode(monkeypatch, tmp_path, robot):
+    """每段从同一组 HOME 关节起步，按各自首帧的法兰参考重对齐旋转和平移。"""
+    tool = np.eye(4)
+    tool[:3, :3] = Rotation.from_euler("x", 35, degrees=True).as_matrix()
+    tool[:3, 3] = [0.03, -0.04, 0.2]
+    args, states, table, _ = _fixture_replay(monkeypatch, tmp_path, tool_matrix=tool, robot=robot)
+    args.start_reference = "episode-relative"
+    runtime = replay.load_embodiment("rm75b")
+    home = np.r_[[0.1, -0.2, 0.4], Rotation.from_euler("z", 25, degrees=True).as_quat()]
+    runtime.config.home_q = home.astype(np.float32)
+    runtime.robot = SimpleNamespace(
+        joints=SimpleNamespace(lower_limits=np.full(7, -10.), upper_limits=np.full(7, 10.))
+    )
+    original_solver = runtime.solver_cls
+    calls = []
+
+    class CountingSolver(original_solver):
+        """记录每次调用的首选种子和目标。"""
+
+        def ik(self, q, *, left_pose, right_pose):
+            """保存 IK 输入后命中法兰目标。"""
+            calls.append((self.limited, q.copy(), np.concatenate(right_pose)))
+            return super().ik(q, left_pose=left_pose, right_pose=right_pose)
+
+    runtime.solver_cls = CountingSolver
+    for episode, angle in enumerate((70, -50)):
+        args.episode = episode
+        states[0, 7:10] = [0.2, episode * 0.12, 0.3]
+        states[1, 7:10] = states[0, 7:10] + [0.02, 0.01, 0.0]
+        states[:, 10:14] = Rotation.from_euler("y", [[angle], [angle + 12]], degrees=True).as_quat()
+        result = replay.solve_episode(args)
+
+        original_tcp = pose7_to_mat(table) @ pose7_to_mat(states[:, 7:14])
+        flange = original_tcp @ np.linalg.inv(tool)
+        expected = pose7_to_mat(home) @ np.linalg.inv(flange[0]) @ flange
+        assert len(calls) == episode + 1
+        limited, seed, target = calls[-1]
+        assert limited
+        np.testing.assert_allclose(seed, home, atol=1e-6)
+        np.testing.assert_allclose(pose7_to_mat(target), expected[1], atol=1e-6)
+        np.testing.assert_allclose(result["qpos"][0], home, atol=1e-6)
+        np.testing.assert_allclose(
+            pose7_to_mat(result["target_right_pose7_robot_world"]), expected @ tool, atol=1e-6,
+        )
+        np.testing.assert_allclose(result["calibrated_right_tcp_pose7"], states[:, 7:14])
+        np.testing.assert_allclose(result["robot_from_table_pose7"][0], table)
+        assert result["initial_solve_iterations"].item() == 0
+        assert result["start_reference"].item() == "episode-relative"
+
+    args.start_frame = 1
+    result = replay.solve_episode(args)
+    assert len(calls) == 2
+    np.testing.assert_array_equal(result["frame_indices"], [1])
+    np.testing.assert_allclose(result["qpos"][0], home, atol=1e-6)
+    np.testing.assert_allclose(
+        pose7_to_mat(result["target_right_pose7_robot_world"][0]), pose7_to_mat(home) @ tool, atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("collision_free", [True, False])
+def test_episode_relative_checks_home_without_ik(monkeypatch, tmp_path, collision_free):
+    """首帧碰撞和超限都直接退出，不调用 IK 改写 HOME。"""
+    from dataclasses import replace
+
+    from handumi.robots.self_collision import CollisionResult
+
+    args, _, _, _ = _fixture_replay(monkeypatch, tmp_path)
+    args.start_reference = "episode-relative"
+    runtime = replay.load_embodiment("rm75b")
+    runtime.config.ik_weights = replace(runtime.config.ik_weights, self_collision_weight=100)
+    upper = np.full(7, 10.)
+    if collision_free:
+        upper[0] = -0.01
+    runtime.robot = SimpleNamespace(joints=SimpleNamespace(lower_limits=np.full(7, -10.), upper_limits=upper))
+
+    def reject_ik(*args, **kwargs):
+        """检测首帧场景中的任何 IK 调用。"""
+        pytest.fail("The episode HOME frame called IK")
+
+    monkeypatch.setattr(runtime.solver_cls, "ik", reject_ik)
+    args._episode_collision_checker = SimpleNamespace(
+        model=object(),
+        check_pose=lambda q: CollisionResult(collision_free, 0.0, ("arm", "gripper"), "test"),
+    )
+    message = r"Joint constraint exceeded: frame 0" if collision_free else r"Self-collision.*frame=0"
+    with pytest.raises(SystemExit, match=message):
+        replay.solve_episode(args)
+
+
 def test_start_rotation_failure_and_strict_later_frame(monkeypatch, tmp_path):
     """首帧朝向错误必须失败，后续超差则遵循 strict 开关。"""
     args, _, _, _ = _fixture_replay(monkeypatch, tmp_path, bad_rotation=True)
-    with pytest.raises(SystemExit, match="rotation errors"):
+    with pytest.raises(SystemExit, match="rotation errors") as exc:
         replay.solve_episode(args)
+    message = str(exc.value)
+    assert "frame 0" in message
+    assert "0.50 cm and 5.00 deg" in message
+    assert "--robot-tcp-calibration" in message
+    assert "--initial-position-tolerance-m" not in message
     args, _, _, _ = _fixture_replay(monkeypatch, tmp_path, later_miss=True)
     args.max_ik_position_error_m = 0.005
     result = replay.solve_episode(args)
@@ -422,11 +535,44 @@ def test_start_rotation_failure_and_strict_later_frame(monkeypatch, tmp_path):
         replay.solve_episode(args)
 
 
-@pytest.mark.parametrize("mode", ["local-relative", "absolute-tcp"])
+def test_debug_retains_finite_solution_after_first_pose_error(monkeypatch, tmp_path):
+    """首帧超差时继续求完整轨迹，并保留首帧准备的误差。"""
+    args, _, _, _ = _fixture_replay(monkeypatch, tmp_path, bad_rotation=True)
+    args.allow_initial_tcp_error = True
+    result = replay.solve_episode(args)
+    assert result["initial_fidelity_exceeded"].item()
+    assert result["initial_max_rotation_error_deg"].item() > args.max_ik_rotation_error_deg
+    assert len(result["qpos"]) == 2
+    assert np.isfinite(result["qpos"]).all()
+
+
+@pytest.mark.parametrize("allow_initial_tcp_error", [False, True])
+def test_absolute_tcp_rejects_first_pose_collision(monkeypatch, tmp_path, allow_initial_tcp_error):
+    """绝对首帧即使命中录制位姿，碰撞时也必须报出原始帧号。"""
+    from dataclasses import replace
+
+    from handumi.robots.self_collision import CollisionResult
+
+    args, _, _, _ = _fixture_replay(monkeypatch, tmp_path)
+    args.allow_initial_tcp_error = allow_initial_tcp_error
+    runtime = replay.load_embodiment("rm75b")
+    runtime.config.ik_weights = replace(runtime.config.ik_weights, self_collision_weight=100)
+    args._episode_collision_checker = SimpleNamespace(
+        model=object(),
+        check_pose=lambda q: CollisionResult(False, -0.01, ("arm", "gripper"), "test"),
+    )
+    with pytest.raises(SystemExit, match=r"Self-collision.*frame=0"):
+        replay.solve_episode(args)
+
+
+@pytest.mark.parametrize(
+    ("mode", "start_reference"),
+    [("local-relative", "absolute"), ("absolute-tcp", "absolute"), ("absolute-tcp", "episode-relative")],
+)
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("motion_safe", [False, True])
 def test_collision_checked_replay_respects_strict_ik(
-    monkeypatch, tmp_path, capsys, mode, strict, motion_safe
+    monkeypatch, tmp_path, capsys, mode, start_reference, strict, motion_safe
 ):
     """碰撞始终拒绝；安全但超差的轨迹按 strict 开关警告或失败。"""
     from dataclasses import replace
@@ -435,6 +581,7 @@ def test_collision_checked_replay_respects_strict_ik(
 
     args, _, _, _ = _fixture_replay(monkeypatch, tmp_path, later_miss=True)
     args.retarget_mode = mode
+    args.start_reference = start_reference
     args.strict_ik = strict
     args.max_ik_position_error_m = 0.001
     runtime = replay.load_embodiment("rm75b")
@@ -492,8 +639,8 @@ def test_collision_checked_replay_respects_strict_ik(
     assert checked_segments
 
 
-def test_keyframe_interpolation_preserves_all_source_frames(monkeypatch, tmp_path):
-    """平滑轨迹减少 IK 调用，并保留每个原始帧的目标和误差。"""
+def test_perframe_ik_preserves_all_source_frames(monkeypatch, tmp_path):
+    """逐帧求解 IK，确保每帧均调用限速求解器并保留全部原始帧。"""
     args, states, _, _ = _fixture_replay(monkeypatch, tmp_path)
     states = np.repeat(states[:1], 21, axis=0)
     states[:, 7] += np.linspace(0, 0.01, len(states))
@@ -517,13 +664,13 @@ def test_keyframe_interpolation_preserves_all_source_frames(monkeypatch, tmp_pat
     args.strict_ik = True
     result = replay.solve_episode(args)
     assert len(result["qpos"]) == len(states)
-    assert len(calls) <= 5
+    assert len(calls) == len(states) - 1
     assert max(result["right_pos_error_m"]) <= 0.02
 
 
-def test_keyframe_interpolation_rejects_missed_source_frame(monkeypatch, tmp_path):
-    """关键帧之间突变导致超差时，不能把插值结果当作成功轨迹。"""
-    args, states, _, _ = _fixture_replay(monkeypatch, tmp_path)
+def test_perframe_ik_rejects_missed_source_frame(monkeypatch, tmp_path):
+    """逐帧求解中任意单帧未跟上目标超差时，必须在该帧报错拒绝。"""
+    args, states, _, _ = _fixture_replay(monkeypatch, tmp_path, later_miss=True)
     states = np.repeat(states[:1], 11, axis=0)
     states[2, 7] += 0.10
     info = {"handumi": {"recording_device": "vive", "active_sides": ["right"],
@@ -534,8 +681,8 @@ def test_keyframe_interpolation_rejects_missed_source_frame(monkeypatch, tmp_pat
         replay.solve_episode(args)
 
 
-def test_keyframe_collision_retries_and_replans(monkeypatch, tmp_path):
-    """非关键帧插值发生碰撞时重试该帧，并重新规划后续关键帧。"""
+def test_perframe_collision_retries(monkeypatch, tmp_path):
+    """逐帧运动发生碰撞时触发带碰撞权重的重试，并继续求解后续帧。"""
     from dataclasses import replace
 
     import handumi.robots.self_collision as collision
@@ -598,8 +745,8 @@ def test_keyframe_collision_retries_and_replans(monkeypatch, tmp_path):
     assert len(result["qpos"]) == len(states)
     assert len(attempts) >= len(states)
     assert any(weight == 100 for _, weight in calls)
-    # 首次插值失败后会生成新的前瞻目标，而不是沿用原终点。
-    assert len([target for target, weight in calls if weight == 0]) >= 3
+    # 碰撞重试后后续帧仍按无碰撞权重逐帧求解。
+    assert len([target for target, weight in calls if weight == 0]) == len(states) - 1
     assert result["self_collision_validation"].item() == collision.GRIPPER_BOX_VALIDATION_VERSION
 
 
@@ -691,6 +838,53 @@ def test_rejects_controller_layout_that_claims_tcp_already_applied(
         replay.solve_episode(args)
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_rm75b_default_tool_calibration(tmp_path, monkeypatch, installed):
+    """RM75B 从本机 T_end_tcp 加载工具矩阵，并拒绝非法矩阵。"""
+    from handumi.calibration import robot_tcp
+    from handumi.robots.registry import PACKAGE_ROOT
+
+    monkeypatch.setattr(robot_tcp, "RESOURCE_ROOT", PACKAGE_ROOT if installed else tmp_path)
+    monkeypatch.chdir(tmp_path if installed else tmp_path.parent)
+    path = tmp_path / "configs" / "calibration" / "T_end_tcp.yaml"
+    path.parent.mkdir(parents=True)
+    matrix = np.eye(4)
+    matrix[2, 3] = 0.19
+    path.write_text(yaml.safe_dump({"T_end_tcp": matrix.tolist()}), encoding="utf-8")
+    arms = {"right": SimpleNamespace(ee_link="Link7")}
+
+    calibration = load_robot_tcp_calibration("rm75b", arms)
+
+    assert calibration.path == path
+    assert calibration.ee_links == {"right": "Link7"}
+    np.testing.assert_array_equal(calibration.matrices["right"], matrix)
+    assert not calibration.verified
+    matrix[0, 0] = 2.0
+    path.write_text(yaml.safe_dump({"T_end_tcp": matrix.tolist()}), encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"SE\(3\)"):
+        load_robot_tcp_calibration("rm75b", arms)
+
+
+def test_robot_tcp_calibration_override_and_missing_rig_path(tmp_path):
+    """命令行路径优先，rig 中显式指定的标定缺失时报错。"""
+    missing_path = tmp_path / "missing-tcp.yaml"
+    rig_path = tmp_path / "rig.yaml"
+    rig_path.write_text(
+        yaml.safe_dump({"deployment": {"robot_tcp_calibrations": {"rm75b": str(missing_path)}}}),
+        encoding="utf-8",
+    )
+    tool_path = _tool_file(tmp_path / "tool.yaml", np.eye(4))
+    arms = {"right": SimpleNamespace(ee_link="Link7")}
+
+    calibration = load_robot_tcp_calibration(
+        "rm75b", arms, explicit_path=tool_path, rig_config=rig_path
+    )
+
+    assert calibration.path == tool_path
+    with pytest.raises(SystemExit, match="Missing robot TCP calibration: .*missing-tcp.yaml"):
+        load_robot_tcp_calibration("rm75b", arms, rig_config=rig_path)
+
+
 def test_tool_matrix_validation_and_cache_digest(tmp_path):
     """工具位姿方向、非法矩阵、内容变更和缓存签名均受检测。"""
     matrix = np.eye(4)
@@ -707,24 +901,11 @@ def test_tool_matrix_validation_and_cache_digest(tmp_path):
         pose7_to_mat(ee) @ matrix, pose7_to_mat(target), atol=1e-6
     )
     np.testing.assert_allclose(calibration.achieved_tcp("right", ee), target, atol=1e-6)
-    args = replay.build_parser().parse_args(
-        [
-            "unused",
-            "--robot",
-            "rm75b",
-            "--retarget-mode",
-            "absolute-tcp",
-            "--robot-tcp-calibration",
-            str(path),
-        ]
-    )
-    replay.resolve_replay_options(args)
-    old_signature = solver_signature(args)
-    old_fingerprint = robot_fingerprint("rm75b", robot_tcp_path=path)
+    original = load_robot_tcp_calibration("rm75b", arms, explicit_path=path)
     matrix[0, 3] += 0.01
     _tool_file(path, matrix)
-    assert solver_signature(args) != old_signature
-    assert robot_fingerprint("rm75b", robot_tcp_path=path) != old_fingerprint
+    changed = load_robot_tcp_calibration("rm75b", arms, explicit_path=path)
+    assert original.sha256 != changed.sha256
     matrix[0, 0] = 3.0
     _tool_file(path, matrix)
     with pytest.raises(SystemExit, match=r"SE\(3\)"):
@@ -827,8 +1008,8 @@ def test_explicit_local_requires_measured_placement(tmp_path, identity_fallback)
         )
 
 
-def test_default_controller_calibration_invalidates_screening(tmp_path, monkeypatch):
-    """默认控制器标定改变后，门禁和旧筛选求解缓存同时失效。"""
+def test_default_controller_calibration_invalidates_replay_cache(tmp_path, monkeypatch):
+    """默认控制器标定改变后，回放缓存键改变。"""
     from dataclasses import replace
 
     from handumi.robots import registry
@@ -863,57 +1044,23 @@ def test_default_controller_calibration_invalidates_screening(tmp_path, monkeypa
             encoding="utf-8",
         )
 
-    write_source(0.01)
-    signature = solver_signature(args)
-    assert signature == solver_signature(args, source_info=info)
-    payload = {
-        "kind": screening.SCREENING_KIND,
-        "schema_version": screening.SCREENING_SCHEMA_VERSION,
-        "robot": "rm75b",
-        "payload_manifest": screening.dataset_payload_manifest(root),
-        "robot_fingerprint": screening.robot_fingerprint(
-            "rm75b", robot_tcp_path=tool_path
-        ),
-        "solver_signature": signature,
-        "episodes": [{"episode_index": 0, "findings": []}],
-        "_solves": {"0/qpos": np.zeros((2, 7), dtype=np.float32)},
-    }
-    screening.write_screening_report(
-        screening.screening_report_path(root, "rm75b"), payload
-    )
-    assert screening.load_cached_solve(root, robot="rm75b", episode=0, signature=signature)
-    assert (
-        screening.evaluate_screening_gate(
-            root, robot="rm75b", expected_solver_signature=signature,
-            expected_robot_tcp_path=tool_path,
-        ).status
-        == "clear"
-    )
+    from handumi.scripts.replay.replay_prepare import episode_identity
 
+    loaded = (np.zeros((2, 16)), 30.0, info, None)
+    write_source(0.01)
+    signature, _ = episode_identity(args, loaded)
     write_source(0.02)
-    changed = solver_signature(args)
-    assert changed != signature
-    assert (
-        screening.load_cached_solve(root, robot="rm75b", episode=0, signature=changed)
-        is None
-    )
-    assert (
-        screening.evaluate_screening_gate(
-            root, robot="rm75b", expected_solver_signature=changed,
-            expected_robot_tcp_path=tool_path,
-        ).status
-        == "stale"
-    )
+    assert episode_identity(args, loaded)[0] != signature
 
     # 显式选择优先于默认文件；未生效的默认标定变化不应使签名失效。
     explicit_path = tmp_path / "explicit.yaml"
     explicit_path.write_bytes(source_path.read_bytes())
     args.controller_tcp_calibration = explicit_path
-    explicit_signature = solver_signature(args)
+    explicit_signature, _ = episode_identity(args, loaded)
     write_source(0.03)
-    assert solver_signature(args) == explicit_signature
+    assert episode_identity(args, loaded)[0] == explicit_signature
     explicit_path.write_bytes(source_path.read_bytes())
-    assert solver_signature(args) != explicit_signature
+    assert episode_identity(args, loaded)[0] != explicit_signature
 
 
 @pytest.mark.parametrize("collision", [False, True])
@@ -1037,7 +1184,7 @@ def test_conversion_rechecks_cached_and_presolved_and_forces_strict(
     monkeypatch.setattr(replay_prepare, "load_prepared_episode", lambda args: None)
     parser = conversion.build_parser()
     args = parser.parse_args(
-        ["unused", "--robot", "rm75b", "--retarget-mode", "absolute-tcp"]
+        ["unused", "--robot", "rm75b"]
     )
     conversion._resolve_cli_profile(parser, args)
     args.root, args.repo_id, args.revision = tmp_path, "local/test", "main"
@@ -1048,13 +1195,13 @@ def test_conversion_rechecks_cached_and_presolved_and_forces_strict(
     for side in ("left", "right"):
         rollout[f"{side}_pos_error_m"] = np.zeros(2)
         rollout[f"{side}_rot_error_deg"] = np.zeros(2)
-    rollout["right_pos_error_m"][1] = 0.01
+    rollout["right_pos_error_m"][1] = 0.021
     monkeypatch.setattr(
-        conversion, "load_cached_solve", lambda *args, **kwargs: rollout
+        replay_prepare, "load_prepared_episode", lambda args: rollout
     )
     with pytest.raises(SystemExit, match=r"9: .*mm/.*deg"):
         conversion._solve_with_replay_pipeline(args=args, source_episode_index=0)
-    monkeypatch.setattr(conversion, "load_cached_solve", lambda *args, **kwargs: None)
+    monkeypatch.setattr(replay_prepare, "load_prepared_episode", lambda args: None)
     args.presolved = {0: rollout}
     with pytest.raises(SystemExit, match=r"9: .*mm/.*deg"):
         conversion._solve_with_replay_pipeline(args=args, source_episode_index=0)
@@ -1068,136 +1215,6 @@ def test_conversion_rechecks_cached_and_presolved_and_forces_strict(
     )
     conversion._solve_with_replay_pipeline(args=args, source_episode_index=0)
     assert observed == [True]
-
-
-def test_screening_passes_tcp_mode_and_records_failure(monkeypatch, tmp_path):
-    """筛选把新模式和门槛传给求解器，并将超差标记为拒绝。"""
-    observed = []
-
-    def fail_solve(args):
-        """模拟轨迹第二帧超差。"""
-        observed.append(
-            (
-                args.retarget_mode,
-                args.strict_ik,
-                args.max_ik_position_error_m,
-                args.max_ik_rotation_error_deg,
-                args.robot_tcp_calibration,
-            )
-        )
-        raise SystemExit(
-            "IK fidelity threshold exceeded; frames (position/rotation): 1: 10.00mm/6.00deg"
-        )
-
-    monkeypatch.setattr(replay, "solve_episode", fail_solve)
-    tool_path = tmp_path / "tool.yaml"
-    state = {
-        "args_template": {
-            "root": tmp_path,
-            "repo_id": "local/test",
-            "revision": "main",
-            "robot": "rm75b",
-            "deployment_profile": "auto",
-            "rig_config": tmp_path / "rig.yaml",
-            "retarget_mode": "absolute-tcp",
-            "robot_tcp_calibration": tool_path,
-            "max_position_error_m": 0.005,
-            "max_rotation_error_deg": 5.0,
-            "no_cache": True,
-        }
-    }
-    item = screening._screen_one_episode(0, state)
-    assert observed == [("absolute-tcp", True, 0.005, 5.0, tool_path)]
-    report = screening._grade(
-        item, cfg=screening.RetargetScreeningConfig(), fps=30, fences={}
-    )
-    assert not report.accepted
-    assert report.findings[0].code == "retarget_ik_fidelity"
-    assert "1: 10.00mm/6.00deg" in report.findings[0].metrics["solver_message"]
-
-
-def test_screen_all_rejected_retains_signature(monkeypatch, tmp_path):
-    """即使没有成功轨迹，筛选报告也能匹配求解设置并标记拒绝。"""
-    root = tmp_path / "dataset"
-    (root / "meta").mkdir(parents=True)
-    info = {"total_episodes": 1, "fps": 30, "handumi": {"recording_device": "vive"}}
-    (root / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
-    tool_path = _tool_file(tmp_path / "tool.yaml", np.eye(4))
-    failed = {
-        "episode_index": 0,
-        "unreachable": "IK fidelity threshold exceeded; frames (position/rotation): 4: 7mm/6deg",
-        "frame_count": 0,
-        "metrics": {},
-        "solves": {},
-        "resolved": {},
-    }
-    monkeypatch.setattr(screening, "map_episodes", lambda *args, **kwargs: [failed])
-    payload = screening.screen_dataset(
-        root,
-        robot="rm75b",
-        retarget_mode="absolute-tcp",
-        robot_tcp_calibration=tool_path,
-        rig_config=tmp_path / "missing.yaml",
-        jobs=1,
-        progress=False,
-    )
-    assert payload["solver_signature"]
-    assert payload["summary"]["reject_episode_indices"] == [0]
-    screening.write_screening_report(
-        screening.screening_report_path(root, "rm75b"), payload
-    )
-    gate = screening.evaluate_screening_gate(
-        root,
-        robot="rm75b",
-        expected_solver_signature=payload["solver_signature"],
-        expected_robot_tcp_path=tool_path,
-    )
-    assert gate.status == "flagged"
-
-
-def test_tcp_conversion_gate_rejects_different_screening_signature(tmp_path):
-    """旧模式报告不能替代 TCP 筛选，相同配置报告继续通过门禁。"""
-    root = tmp_path / "dataset"
-    (root / "meta").mkdir(parents=True)
-    (root / "meta" / "info.json").write_text('{"total_episodes": 1}', encoding="utf-8")
-    payload = {
-        "payload_manifest": screening.dataset_payload_manifest(root),
-        "robot_fingerprint": screening.robot_fingerprint("rm75b"),
-        "solver_signature": "old-mode-signature",
-        "episodes": [{"episode_index": 0, "findings": []}],
-    }
-    report_path = screening.screening_report_path(root, "rm75b")
-    report_path.write_text(json.dumps(payload), encoding="utf-8")
-    assert screening.evaluate_screening_gate(root, robot="rm75b").status == "clear"
-    gate = screening.evaluate_screening_gate(
-        root, robot="rm75b", expected_solver_signature="tcp-signature"
-    )
-    assert gate.status == "stale" and "absolute-tcp" in gate.detail
-    payload["solver_signature"] = "tcp-signature"
-    report_path.write_text(json.dumps(payload), encoding="utf-8")
-    assert (
-        screening.evaluate_screening_gate(
-            root, robot="rm75b", expected_solver_signature="tcp-signature"
-        ).status
-        == "clear"
-    )
-
-    # 显式快照可位于仓库外；门禁应使用本次请求的真实路径校验摘要。
-    tool_path = _tool_file(tmp_path / "external.yaml", np.eye(4))
-    payload["robot_tcp_calibration_path"] = tool_path.name
-    payload["robot_fingerprint"] = screening.robot_fingerprint(
-        "rm75b", robot_tcp_path=tool_path
-    )
-    report_path.write_text(json.dumps(payload), encoding="utf-8")
-    assert (
-        screening.evaluate_screening_gate(
-            root,
-            robot="rm75b",
-            expected_solver_signature="tcp-signature",
-            expected_robot_tcp_path=tool_path,
-        ).status
-        == "clear"
-    )
 
 
 def test_episode_candidate_fidelity_failure_stops_after_retries(monkeypatch, tmp_path):

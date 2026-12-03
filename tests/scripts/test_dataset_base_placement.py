@@ -363,19 +363,15 @@ def test_sample_evaluator_reports_each_sample_and_keeps_ik_scoring(tmp_path):
     assert events == [(0, 0, 2), (0, 1, 2), (0, 1, 2), (0, 2, 2)]
 
 
-def test_main_estimates_once_freezes_all_workers_and_reports_before_exit(tmp_path, monkeypatch):
-    """主入口混合失败时仍处理全段；追加段后复用同一标定。"""
-    import sys
+def test_internal_search_freezes_all_workers_and_reports_batch_failures(tmp_path, monkeypatch):
+    """内部仿真批处理保留共享标定和失败报告能力。"""
     from concurrent.futures import Future
-    from types import SimpleNamespace
 
     from handumi.scripts.replay import replay_scheduler
 
     count = [3]
     monkeypatch.setattr(replay, "ensure_metadata", lambda _: {"total_episodes": count[0]})
     monkeypatch.setattr(dataset_placement, "ensure_metadata", lambda _: {"total_episodes": count[0]})
-    monkeypatch.setattr(replay, "resolve_dataset_selection", lambda *a, **k:
-                        SimpleNamespace(repo_id="local/test", root=tmp_path))
     monkeypatch.setattr(replay.time, "sleep", lambda _: None)
     monkeypatch.setattr(dataset_placement, "_reference_calibration", lambda args: _reference())
     estimates = []
@@ -420,14 +416,21 @@ def test_main_estimates_once_freezes_all_workers_and_reports_before_exit(tmp_pat
             super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(replay_scheduler, "EpisodeScheduler", InlineScheduler)
-    monkeypatch.setattr(sys, "argv", ["handumi", str(tmp_path), "--robot", "rm75b",
+    args = replay.build_parser().parse_args([str(tmp_path), "--robot", "rm75b",
         "--retarget-mode", "absolute-tcp", "--base-placement", "dataset-xy-yaw",
         "--headless", "--prepare-mode", "all", "--progress", "off"])
+    args.dataset_root, args.repo_id = tmp_path, "local/test"
+    args.strict_ik = True
+    (tmp_path / "meta").mkdir()
     for expected_count in (3, 4):
         count[0] = expected_count
+        (tmp_path / "meta/info.json").write_text(json.dumps({"total_episodes": expected_count}))
         submissions.clear()
-        with pytest.raises(SystemExit, match="Preparation failed"):
-            replay.main()
+        args.deployment_selection = dataset_placement.resolve_dataset_placement(args)
+        args._dataset_evaluation_results = {}
+        _, failures = replay._prepare_all_headless(args)
+        assert failures == {1: "first frame unreachable"}
+        dataset_placement.write_evaluation_report(args, failures)
         assert [item[0] for item in submissions] == list(range(expected_count))
         for _, pose in submissions:
             np.testing.assert_allclose(pose_inv(pose), base, atol=1e-6)

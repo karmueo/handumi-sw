@@ -1,4 +1,4 @@
-"""用散贴 AprilTag 的多视角原图角点标定 RM75B 基座，并独立评估留出标签。"""
+"""用散贴 AprilTag 的多视角原图角点标定 RM75B 基座，并以新腕部机位独立验收。"""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ class _Observation:
     candidates: list[np.ndarray]
 
 
-def _observations(views, tags, role, camera):
-    """转换参与该阶段的观测，记录空视角和无效候选的组号及原因。"""
+def _observations(views, tags, camera):
+    """转换已登记标签的观测，记录空视角和无效候选的组号及原因。"""
     observations, rejected = [], []
     for frame, view in enumerate(views):
         group = str(view["group"])
@@ -36,7 +36,7 @@ def _observations(views, tags, role, camera):
         count = 0
         for tag, raw in view["corners"].items():
             tag = int(tag)
-            if tag not in tags or tags[tag]["role"] != role:
+            if tag not in tags:
                 continue
             size = tags[tag]["size_m"]
             if not np.isfinite(size) or size <= 0:
@@ -54,7 +54,7 @@ def _observations(views, tags, role, camera):
             observations.append(_Observation(group, frame, tag, parent_cam, pixels, points, candidates))
             count += 1
         if not count:
-            rejected.append(dict(group=group, reason=f"缺少可用的 {role} 标签观测"))
+            rejected.append(dict(group=group, reason="缺少可用的登记标签观测"))
     return observations, rejected
 
 
@@ -137,15 +137,15 @@ def _fit(observations, object_from_tag, camera, *, multiview):
     return pose, residuals
 
 
-def _connected_tags(observations):
-    """返回通过同一帧共视关系连到 ID 0 的标签；重复的组号不能创造共视。"""
+def _connected_tags(observations, anchor_tag_id):
+    """返回通过同一帧共视关系连到锚点的标签；重复的组号不能创造共视。"""
     observed = {obs.tag for obs in observations}
-    if 0 not in observed:
-        raise ValueError("手持 UMI 缺少定义地图的 ID 0")
+    if anchor_tag_id not in observed:
+        raise ValueError(f"手持 UMI 缺少定义地图的 ID {anchor_tag_id}")
     by_frame = defaultdict(set)
     for obs in observations:
         by_frame[obs.frame].add(obs.tag)
-    connected = {0}
+    connected = {anchor_tag_id}
     while True:
         expanded = connected.union(*(ids for ids in by_frame.values() if ids & connected))
         if expanded == connected:
@@ -155,32 +155,29 @@ def _connected_tags(observations):
 
 
 def solve_geometry(umi_views: list[dict], wrist_views: list[dict], tags: dict[int, dict],
-                   umi_camera: dict, wrist_camera: dict, *, require_multitag: bool = False) -> dict:
-    """用 ID 0 和可建图的求解标签估计米制变换；旧分区会话保留多标签门限。"""
-    fit_ids = {tag for tag, spec in tags.items() if spec["role"] == "fit"}
-    if 0 not in fit_ids or 1 in fit_ids:
-        raise ValueError("求解标签须包含 ID 0，ID 1 须留作验收")
+                   umi_camera: dict, wrist_camera: dict, *, anchor_tag_id: int = 0) -> dict:
+    """用锚点定义地图坐标系，对所有可用标签拟合基座到桌面的米制变换。"""
+    if anchor_tag_id not in tags:
+        raise ValueError(f"tags 须包含地图锚点 ID {anchor_tag_id}")
     hand_camera, robot_camera = _Camera(umi_camera), _Camera(wrist_camera)
-    hand, rejected_hand = _observations(umi_views, tags, "fit", hand_camera)
-    robot, rejected_robot = _observations(wrist_views, tags, "fit", robot_camera)
-    # 相机位姿固定时，联合角点代价可按 T_table_tag 精确分离，再以 ID 0 固定地图规范。
+    hand, rejected_hand = _observations(umi_views, tags, hand_camera)
+    robot, rejected_robot = _observations(wrist_views, tags, robot_camera)
+    # 相机位姿固定时，联合角点代价可按 T_table_tag 精确分离，再以锚点固定地图坐标系。
     table_tags, hand_errors = {}, []
-    for tag in sorted(fit_ids):
+    for tag in sorted(tags):
         observations = [obs for obs in hand if obs.tag == tag]
         try:
             table_tags[tag], errors = _fit(observations, {tag: np.eye(4)}, hand_camera, multiview=True)
         except ValueError as exc:
-            if tag == 0 or require_multitag:
-                raise
+            if tag == anchor_tag_id:
+                raise ValueError(f"地图锚点 ID {tag} 建图失败：{exc}") from exc
             rejected_hand.append(dict(tag_id=tag, reason=str(exc)))
             continue
         hand_errors.extend(errors)
-    connected = _connected_tags([obs for obs in hand if obs.tag in table_tags])
+    connected = _connected_tags([obs for obs in hand if obs.tag in table_tags], anchor_tag_id)
     for tag in sorted(table_tags.keys() - connected):
-        if require_multitag:
-            raise ValueError(f"求解标签 {tag} 未与 ID 0 共视连通")
         del table_tags[tag]
-        rejected_hand.append(dict(tag_id=tag, reason="未与 ID 0 共视连通"))
+        rejected_hand.append(dict(tag_id=tag, reason=f"未与 ID {anchor_tag_id} 共视连通"))
     hand_errors = [row for row in hand_errors if row["tag_id"] in table_tags]
     rejected_robot.extend(
         dict(group=obs.group, tag_id=obs.tag, reason="没有可用的手持标签地图位姿")
@@ -188,24 +185,23 @@ def solve_geometry(umi_views: list[dict], wrist_views: list[dict], tags: dict[in
     )
     robot = [obs for obs in robot if obs.tag in table_tags]
     wrist_fit_tag_ids = sorted({obs.tag for obs in robot})
-    if require_multitag and len(wrist_fit_tag_ids) < 2:
-        raise ValueError("腕侧多标签定位需要观测至少两个已建图标签")
-    table_map = table_tags[0]
+    table_map = table_tags[anchor_tag_id]
     tag_map = {tag: np.linalg.inv(table_map) @ pose for tag, pose in table_tags.items()}
-    tag_map[0] = np.eye(4)
+    tag_map[anchor_tag_id] = np.eye(4)
     base_map, wrist_errors = _fit(robot, tag_map, robot_camera, multiview=True)
     table_base = transform(table_map @ np.linalg.inv(base_map))
-    anchor_obs = [obs for obs in robot if obs.tag == 0]
+    anchor_obs = [obs for obs in robot if obs.tag == anchor_tag_id]
     baseline, baseline_reason = None, None
     if len(anchor_obs) == len(robot):
         baseline = table_base.tolist()
     else:
         try:
-            base_anchor, _ = _fit(anchor_obs, {0: np.eye(4)}, robot_camera, multiview=True)
+            base_anchor, _ = _fit(anchor_obs, {anchor_tag_id: np.eye(4)}, robot_camera, multiview=True)
             baseline = (table_map @ np.linalg.inv(base_anchor)).tolist()
         except ValueError as exc:
             baseline_reason = str(exc)
     return {
+        "anchor_tag_id": anchor_tag_id,
         "wrist_fit_tag_ids": wrist_fit_tag_ids,
         "T_table_base": table_base.tolist(), "T_base_table": np.linalg.inv(table_base).tolist(),
         "T_table_M": table_map.tolist(), "T_base_M": base_map.tolist(),
@@ -217,14 +213,16 @@ def solve_geometry(umi_views: list[dict], wrist_views: list[dict], tags: dict[in
     }
 
 
-def _error_row(table_base, base_tag, reference, group, region, tag):
-    """在桌面系计算水平、带符号高度和三维误差（毫米），以及姿态角（度）。"""
+def _error_row(table_base, base_tag, reference, group, tag):
+    """计算相对地图的位置偏差（毫米）和姿态角，以及相对桌面的倾角（度）。"""
     predicted = table_base @ base_tag
     delta = 1000. * (predicted[:3, 3] - reference[:3, 3])
     orientation = Rotation.from_matrix(reference[:3, :3].T @ predicted[:3, :3])
-    return dict(group=group, region=region, tag_id=tag, horizontal_mm=float(np.linalg.norm(delta[:2])),
+    normal = predicted[:3, 2]
+    tilt = np.arctan2(np.linalg.norm(normal[:2]), abs(normal[2]))
+    return dict(group=group, tag_id=tag, horizontal_mm=float(np.linalg.norm(delta[:2])),
                 dz_mm=float(delta[2]), distance_mm=float(np.linalg.norm(delta)),
-                angle_deg=float(np.rad2deg(orientation.magnitude())))
+                angle_deg=float(np.rad2deg(orientation.magnitude())), tilt_deg=float(np.rad2deg(tilt)))
 
 
 def _maxima(rows):
@@ -238,30 +236,33 @@ def _maxima(rows):
     }
 
 
-def verify_geometry(result: dict, umi_views: list[dict], wrist_views: list[dict], tags: dict[int, dict],
-                    umi_camera: dict, wrist_camera: dict) -> dict:
-    """独立拟合手持留出参考并评估每个 V 组；返回逐组误差及 ID 0–1 三维中心距（米）。"""
-    camera_hand, camera_robot = _Camera(umi_camera), _Camera(wrist_camera)
-    hand, rejected_hand = _observations(umi_views, tags, "holdout", camera_hand)
-    robot, rejected_robot = _observations(wrist_views, tags, "holdout", camera_robot)
-    rejected = list(rejected_robot)
-    references = {}
-    for tag, spec in tags.items():
-        if spec["role"] == "holdout":
-            try:
-                references[tag], _ = _fit([obs for obs in hand if obs.tag == tag], {tag: np.eye(4)},
-                                          camera_hand, multiview=True)
-            except ValueError as exc:
-                rejected_hand.append(dict(tag_id=tag, reason=str(exc)))
-    regions = {str(v["group"]): v.get("region") for v in wrist_views}
+def verify_geometry(
+    result: dict, wrist_views: list[dict], tags: dict[int, dict], wrist_camera: dict, *,
+    center_distance_tag_ids: list[int] | None = None,
+) -> dict:
+    """比较固定地图和独立腕部观测，报告位置偏差（毫米）及可选的三维中心距（米）。"""
+    table_map = transform(result["T_table_M"])
+    references = {int(tag): table_map @ transform(pose) for tag, pose in result["map"].items()}
+    center_distance = None
+    if center_distance_tag_ids is not None:
+        missing = sorted(set(center_distance_tag_ids) - references.keys())
+        if missing:
+            raise ValueError(f"中心距标签缺少地图位姿，ID {missing}")
+        first, second = center_distance_tag_ids
+        delta = references[first][:3, 3] - references[second][:3, 3]
+        center_distance = float(np.linalg.norm(delta))
+
+    camera_robot = _Camera(wrist_camera)
+    robot, rejected = _observations(wrist_views, tags, camera_robot)
     grouped = defaultdict(list)
     for obs in robot:
         grouped[(obs.group, obs.tag)].append(obs)
     rows, baseline_rows, wrist_fits = [], [], []
     table_base = transform(result["T_table_base"])
+    baseline = transform(result["baseline"]) if result["baseline"] is not None else None
     for (group, tag), observations in grouped.items():
         if tag not in references:
-            rejected.append(dict(group=group, tag_id=tag, reason="缺少独立手持留出参考"))
+            rejected.append(dict(group=group, tag_id=tag, reason="标签缺少已求解的手持地图位姿"))
             continue
         try:
             base_tag, fit = _fit(observations, {tag: np.eye(4)}, camera_robot, multiview=False)
@@ -269,21 +270,10 @@ def verify_geometry(result: dict, umi_views: list[dict], wrist_views: list[dict]
         except ValueError as exc:
             rejected.append(dict(group=group, tag_id=tag, reason=str(exc)))
             continue
-        args = (base_tag, references[tag], group, regions[group], tag)
+        args = (base_tag, references[tag], group, tag)
         rows.append(_error_row(table_base, *args))
-        if result["baseline"] is not None:
-            baseline_rows.append(_error_row(transform(result["baseline"]), *args))
-    center_distance = None
-    if 1 in references:
-        center_distance = float(np.linalg.norm(references[1][:3, 3] - transform(result["T_table_M"])[:3, 3]))
-    report = dict(rows=rows, baseline_rows=baseline_rows, rejected=rejected,
-                  rejected_umi=rejected_hand, wrist_fits=wrist_fits, center_distance_m=center_distance,
-                  references={str(tag): pose.tolist() for tag, pose in references.items()})
-    zones = list(dict.fromkeys(zone for zone in regions.values() if zone is not None))
-    for subset, name, legacy_name in ((rows, "summary", "regions"),
-                                      (baseline_rows, "baseline_summary", "baseline_regions")):
-        report[name] = _maxima(subset)
-        if zones:
-            report[legacy_name] = {zone: _maxima([row for row in subset if row["region"] == zone])
-                                   for zone in zones}
-    return report
+        if baseline is not None:
+            baseline_rows.append(_error_row(baseline, *args))
+    return dict(rows=rows, baseline_rows=baseline_rows, rejected=rejected, wrist_fits=wrist_fits,
+                center_distance_m=center_distance, references={str(tag): pose.tolist() for tag, pose in references.items()},
+                summary=_maxima(rows), baseline_summary=_maxima(baseline_rows))

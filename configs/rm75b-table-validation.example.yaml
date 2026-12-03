@@ -1,0 +1,9 @@
+# 将本模板复制为会话目录的 val_config.yaml 后填写。相对路径以会话目录为基准。
+# 填写独立录制的腕部采集会话目录、bag/ 目录或单个 .mcap 文件，录制可在求解前或求解后进行。
+wrist_verify_mcap: /path/to/table_tag/verification_session
+# 填写要统计的标签 ID 和求解时使用的检测边长（米）。省略 tags 时使用求解配置中的全部标签。
+tags:
+  0: {size_m: 0.055}
+  1: {size_m: 0.055}
+# 可选的尺度复核。填写任意两枚已登记且已建图的标签 ID 和实测中心距（米）。
+# center_distance_m: {tag_ids: [0, 1], measured_m: 0.280}

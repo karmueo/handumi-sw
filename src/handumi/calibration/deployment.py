@@ -73,8 +73,7 @@ def load_deployment_calibration(
     if not path.exists():
         raise SystemExit(
             f"Missing deployment calibration: {path}\n"
-            "Create a lab-local file and select it in configs/rig.yaml, or use "
-            "--deployment-profile sim."
+            "Check the calibration path in the rig configuration."
         )
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
@@ -166,15 +165,13 @@ def resolve_deployment_calibration(
             if calibration.scope != "physical":
                 raise SystemExit(
                     f"Lab-local calibration {local_path} has "
-                    f"scope={calibration.scope!r}; use scope: physical or select "
-                    "--deployment-profile sim."
+                    f"scope={calibration.scope!r}; use scope: physical in the rig configuration."
                 )
             if not rig_config.exists():
                 raise SystemExit(
                     f"Found lab-local calibration {local_path} but {rig_config} "
                     "does not exist. Create it (cp configs/rig.example.yaml "
-                    "configs/rig.yaml) and set deployment.lab, or select "
-                    "--deployment-profile sim."
+                    "configs/rig.yaml) and set deployment.lab."
                 )
             deployment = load_optional_rig_section(rig_config, "deployment")
             rig_lab = str(deployment.get("lab") or "").strip() or None
