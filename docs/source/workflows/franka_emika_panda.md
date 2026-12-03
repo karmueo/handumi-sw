@@ -63,8 +63,18 @@ refuses different active sides. Legacy datasets remain bilateral.
 
 ## Review, convert and replay
 
+Register a measured `robot_from_table` in the local table calibration directory
+or through `deployment.table_calibrations.franka_emika_panda` in the rig. Panda
+requires recorded gripper width in meters. Its IK link is the URDF's
+`right_tcp`. Save the versioned tool calibration with `ee_link: right_tcp`
+and `ee_to_tcp = T_right_tcp_flange @ T_flange_toolTCP`, where each matrix maps
+coordinates from the second frame to the first. Obtain the fixed
+`T_right_tcp_flange` from the model and the measured flange-frame convention.
+In the supplied URDF, `right_tcp` is 0.1029 m along `right_hand` Z.
+
+
 ```bash
-handumi dataset qa outputs/panda-demo --robot franka_emika_panda --deployment-profile sim
+handumi dataset qa outputs/panda-demo
 handumi convert outputs/panda-demo --robot franka_emika_panda --output outputs/panda-joints
 handumi replay-joints outputs/panda-joints --robot franka_emika_panda
 ```
@@ -73,8 +83,7 @@ For a pilot without workspace video or enough episodes for the direction
 check, add `--skip-direction` to QA. Review remaining warnings before
 conversion. The converted vector has **eight columns**: seven joint angles
 in radians and one logical opening in meters. A bilateral recording can also
-be retargeted to Panda; its left trajectory is ignored. The normal reviewed
-trajectory cache and provenance checks still apply.
+be retargeted to Panda; only the right trajectory is used.
 
 If QA rejects episodes, remove them before conversion and use the curated
 dataset as input. Curation requires at least one exclusion; skip it when
@@ -88,16 +97,10 @@ handumi convert outputs/panda-clean --robot franka_emika_panda --output outputs/
 Preview the raw recording directly:
 
 ```bash
-handumi replay outputs/panda-demo --robot franka_emika_panda --episode 0 \
-  --deployment-profile sim --strict-ik
+handumi replay outputs/panda-demo --robot franka_emika_panda --episode 0
 ```
 
-Table-calibrated captures automatically use `absolute-table`. The shipped
-simulation placement uses the base as table origin (+X forward, +Y left,
-+Z up). Demonstrations must lie within reach; use an appropriate deployment
-calibration for a different placement. `--retarget-mode local-relative`
-provides a motion preview anchored at home when absolute scene placement is
-not required.
+Each episode starts from HOME with the recorded gripper opening. Replay and conversion use the same local calibration and check each frame's TCP error.
 
 ## Live simulation
 

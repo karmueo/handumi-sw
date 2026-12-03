@@ -182,26 +182,16 @@ snapshot only when the physical HandUMI assembly is exactly the same; otherwise
 follow [HandUMI Setup and Calibration](../setup.md) and reference the new file
 from `controller_tcp_calibrations` and `handumi_tool` in the robot YAML.
 
-## 5. Replay a validation episode
+## 5. Check the simulation model
 
-For absolute-table replay, use a recorded validation episode and inspect the
-model in Viser:
-
-```bash
-JAX_PLATFORMS=cpu uv run handumi replay \
-  outputs/myrobot_validation \
-  --episode 0 --robot myrobot --retarget-mode absolute-table --strict-ik
-```
-
-Check mesh loading, home pose, TCP placement, gripper direction and aperture,
-table height, shared workspace, and reported IK errors. A large error usually
-means a bad TCP, placement, home pose, joint order, or IK limit.
+Use simulated teleoperation to check mesh loading, HOME, TCP placement,
+gripper direction and aperture. The raw-dataset replay and joint conversion
+workflow currently supports the RM75B and Franka Panda single-arm profiles.
 
 ## 5b. Declare the LeRobot follower layout
 
-Conversion writes the canonical vector (radians and meters) for every
-embodiment. To let `handumi convert --output-layout <robot_type>` write the
-vector a LeRobot plugin records for this robot, add one `ExternalJointLayout`
+To let `handumi dataset export` rewrite an existing canonical joint dataset
+into the vector a LeRobot plugin records, add an `ExternalJointLayout`
 to `src/handumi/dataset/external_layouts.py`:
 
 - `robot_type`: the LeRobot plugin's name (`bi_myrobot_follower`), which also
@@ -218,7 +208,7 @@ to `src/handumi/dataset/external_layouts.py`:
 
 `check_layout_limits` refuses to export when a ranged encoding's limits differ
 from the URDF's by more than rounding, so a wrong limit fails loudly instead
-of rescaling every joint. Convert a few episodes, replay the result with
+of rescaling every joint. Export existing joint episodes, replay the result with
 `handumi replay-joints`, and compare the schema against a dataset the plugin
 recorded itself with `handumi dataset export --compare-with`.
 

@@ -242,8 +242,7 @@ the simulation replay. The hardware run measures only what simulation cannot:
   match the URDF separation (0.68 m for the bi-Piper) and the table surface
   must sit at the profile's height, or the fingertip will land at the wrong
   height.
-  Check the lowest TCP height of an episode in the screening report
-  (`meta/handumi_screening_<robot>.md`, `table` column) before replaying it,
+  Inspect the episode in joint replay before running it on the robot,
   and clear the table for the first run. Objects go where the demonstration
   put them: for a tracking check they are not needed.
 - **No filter.** Teleop smooths IK output with a One Euro filter; replay

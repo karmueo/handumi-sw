@@ -1,32 +1,35 @@
 # 仓库指南
 
-## 项目结构与模块组织
+## 代码与开发环境
 
-Python 包位于 `src/handumi/`，按职责划分为 `calibration`、`dataset`、`retargeting`、`robots`、`real`、`sim` 和 `scripts` 等模块。`handumi` 和 `hu` 命令均通过 `handumi.scripts.cli:main` 进入。测试位于 `tests/`，其中的 `dataset`、`inpainting`、`robots` 和 `real` 等子目录对应功能领域。机器人模型和场景位于 `assets/`，示例配置和机器人配置位于 `configs/`，Sphinx 文档位于 `docs/`。
+Python 源码位于 `src/handumi/`，Vive 追踪的原生封装位于 `native/handumi_survive/`，测试位于 `tests/`。
 
-## 构建、测试与开发命令
+- 初始化 Python 开发环境时运行 `uv sync`。查看 CLI 子命令时运行 `uv run handumi --help`。Python 版本要求、CLI 入口和 Ruff 规则见 [pyproject.toml](pyproject.toml)。
+- 配置硬件工作站时，用 `--device` 选择追踪设备。默认设备是 Vive，Meta Quest 使用 `bash install.sh --device meta`。安装步骤与可选组件见 [README 第 1.2 节](README.md#12-安装项目依赖并编译原生-libsurvive-模块)。
 
-- `bash install.sh`：配置工作站；仅使用 Meta Quest 时可加上 `--skip-xrt`。
-- `uv sync`：根据 `uv.lock` 安装项目和开发依赖；要求 Python 3.12 或更高版本。
-- `uv run handumi --help`：查看可用的命令行工作流程。
-- `uv run pytest`：运行测试套件；可指定 `tests/dataset/` 等路径，只运行相关测试。
-- `ruff check src tests`：安装 Ruff 后检查 Python 代码和导入顺序。
-- 构建文档时，先在独立环境中安装 `docs/requirements.txt`，再运行 `PATH="$PWD/.venv-docs/bin:$PATH" make -C docs html`。环境配置和链接检查方法见 `docs/README.md`。
+## 代码风格与注释
 
-## 代码风格与命名规范
+代码注释使用中文，优先说明单位、坐标系、变量用途或实现原因。
 
-遵循相邻代码的风格，保持改动聚焦。Python 使用四空格缩进，模块和函数使用 `snake_case`，类使用 `PascalCase`。Ruff 配置位于 `pyproject.toml`，格式化目标行宽为 88 字符；现有代码没有强制行宽检查规则。公共接口应在有助于理解时提供清晰的文档字符串和类型标注。
+- Python 使用四空格缩进，模块和函数使用 `snake_case`，类使用 `PascalCase`。
+- 新增 Python 模块时写中文模块 docstring。新增或修改函数、方法和类时，用中文 docstring 说明职责。参数有单位、返回值有特殊含义或调用有副作用时，写明相应约定。
+- 新增或修改公共 Python 接口时，用类型标注说明参数和返回值。
+- 修改仓库自有的 C/C++ 源码时，使用中文 Doxygen 注释。文件头包含 `@file` 和 `@brief`，接口说明功能、参数、返回值及重要副作用。新增或修改的变量在声明和定义处均用中文注释说明用途。
 
-编写代码时添加准确、简洁的标准中文注释，并遵循项目现有注释风格。Python 文件使用模块级 docstring，函数、方法和类使用中文 docstring 说明职责及必要的参数、返回值和副作用；C/C++ 文件使用 Doxygen 风格，文件头包含 `@file` 和 `@brief`，接口注释说明功能、参数、返回值和重要副作用。变量注释说明用途，避免重复代码含义；C/C++ 变量声明和定义均需添加中文注释。
+## 验证与交付
 
-## 测试指南
+- 行为改动交付前，用 `uv run pytest <测试路径>` 运行覆盖该行为的用例并确认通过。改动错误处理时，验证对应的失败路径。已有用例未覆盖改动时，在 `tests/` 对应功能目录补充用例。运行全套测试使用 `uv run pytest`。
+- 涉及硬件或外部服务时，优先用 fixture 和 mock 验证可自动测试的行为。交付说明列出实际执行的命令及结果。需要手动验证但未执行时，写明待验证的行为和所需设备、服务或可选依赖。
+- 环境已安装 Ruff 时，可运行 `ruff check src tests` 检查 Python 代码。
+- 修改 Sphinx 文档后，按文档说明构建 HTML，以构建成功且无警告为完成。环境准备和链接检查方法见 [文档构建说明](docs/README.md)。
 
-使用 pytest，测试文件命名为 `test_*.py`，测试函数命名为 `test_*`。将测试放在对应功能领域的目录中，覆盖主要行为和失败场景。涉及外部服务或硬件时优先使用 fixture 和 mock；手动检查所需的硬件、可选依赖或工具应在说明中列出。项目未配置覆盖率门槛。提交前运行相关测试。
+## 本机配置与发布包
 
-## 提交与拉取请求规范
+从仓库示例创建本机配置。机器专用文件包括 `configs/rig.yaml` 以及 `configs/calibration/` 下 `umi/local/`、`robot_tcp/local/`、`table/local/` 中的实测标定数据。`table/local/example.yaml` 是可提交、可打包的公开模板。
 
-近期提交采用 Conventional Commits 前缀，通常包含作用域，例如 `feat(visualize): add standalone Rerun sensor viewer` 或 `fix(screening): ...`。每次提交保持主题集中，摘要使用祈使语气。拉取请求应说明改动和动机，在有相关 issue 时提供链接，并列出已执行的测试和硬件验证。可见效果发生变化时，按需附上截图或录屏。
+提交前检查暂存内容，确认未包含凭据、本机配置或实测数据。修改打包规则时，检查生成的 wheel 和 sdist 文件清单，确认两种发布包均排除了这些私有文件。
 
-## 配置与安全
+## 提交与拉取请求
 
-不要提交凭据和机器专用配置。`configs/calibration/table/local/` 下的本地桌面标定数据属于私有数据；使用提供的示例作为模板，且不要将本地测量结果包含在发布包中。
+- 创建提交时使用 Conventional Commits，按主题拆分，摘要使用祈使语气。具体步骤见 [handumi-commit](.agents/skills/handumi-commit/SKILL.md)。
+- 拉取请求说明改动、动机和验证结果，并链接相关 issue。预览或回放界面有可见变化时，附上能展示该变化的截图或录屏。

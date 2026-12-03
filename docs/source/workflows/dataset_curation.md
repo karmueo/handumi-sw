@@ -52,11 +52,10 @@ Use `--dry-run` to compute and print the summary without writing the report:
 handumi dataset analyze outputs/hanoi --dry-run
 ```
 
-The analysis merges every findings report the dataset carries: recording
-quality from `handumi validate`, and one retargeting report per embodiment from
-`handumi dataset screen`. Each finding is labelled with the producer that
-raised it. `handumi dataset qa` runs all of them and the analysis in one pass;
-see [Quality Assurance](datasets.md).
+Analysis merges the recording-quality and demonstration-direction reports.
+Use repeatable `--quality-report` options to select specific reports.
+`handumi dataset qa` runs both checks and the analysis in one pass. See
+[Quality Assurance](datasets.md#6-quality-assurance).
 
 ## Review the report
 
@@ -81,11 +80,10 @@ handumi dataset curate outputs/hanoi \
   --dry-run
 ```
 
-`--exclude` carries the source indices a reviewer confirmed. Findings graded
-`reject` need no reviewer -- corrupt state, an episode below the minimum
-duration, an unreachable start pose, sensors down past the warm-up window --
-so `--exclude-rejected` removes those without anyone retyping indices the
-report already computed:
+`--exclude` carries the source indices a reviewer confirmed.
+`--exclude-rejected` removes episodes marked `reject` in the report. This
+includes corrupt state, episodes below the minimum duration, and sensor
+failures beyond the warm-up window.
 
 ```bash
 handumi dataset curate outputs/hanoi \
@@ -94,22 +92,9 @@ handumi dataset curate outputs/hanoi \
   --exclude 6,75
 ```
 
-Warnings stay opt-in through `--exclude`, because whether a brief
-self-intersection or an orientation outlier disqualifies an episode depends on
-the task. The curation report records which removals were automatic and which a
-reviewer chose. One of the two flags is required: a curation that excludes
-nothing only duplicates the dataset.
-
-When a dataset has been screened for more than one embodiment, the analysis
-merges all of those reports, so `--exclude-rejected` removes the union: the
-result is usable on every robot screened. To curate for one target instead,
-name the reports the analysis should read:
-
-```bash
-handumi dataset analyze outputs/hanoi \
-  --quality-report outputs/hanoi/meta/handumi_quality.json \
-  --quality-report outputs/hanoi/meta/handumi_screening_piper.json
-```
+Review warnings against the video and pass confirmed exclusions
+to `--exclude`. The curation report records automatic and manual exclusions.
+Provide at least one of `--exclude` or `--exclude-rejected`.
 
 The dry run prints the exact plan. Remove `--dry-run` to build the
 derivative:
