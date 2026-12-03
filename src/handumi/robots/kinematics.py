@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import threading
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +14,84 @@ import jaxlie
 import jaxls
 import numpy as np
 import pyroki as pk
+
+_COMPILE_LOCK = threading.Lock()
+_COMPILED_SOLVE_KEYS: set[tuple] = set()
+_BOUND_FK_CACHE: OrderedDict[tuple[int, int, int], tuple[pk.Robot, Any]] = OrderedDict()
+_BOUND_GATE_CACHE: OrderedDict[tuple[int, int], tuple[pk.Robot, Any, Any]] = OrderedDict()
+
+
+def _get_bound_fk(robot: pk.Robot, l_ee_idx: int, r_ee_idx: int):
+    """返回闭包捕获常量机器人模型的单参数 JIT FK，消除 PyTree 传参展平开销。"""
+    key = (id(robot), int(l_ee_idx), int(r_ee_idx))
+    with _COMPILE_LOCK:
+        entry = _BOUND_FK_CACHE.get(key)
+        if entry is not None and entry[0] is robot:
+            _BOUND_FK_CACHE.move_to_end(key)
+            return entry[1]
+
+        @jax.jit
+        def _bound_fk(q: jax.Array):
+            fk = robot.forward_kinematics(q)
+            return fk[l_ee_idx], fk[r_ee_idx]
+
+        _BOUND_FK_CACHE[key] = (robot, _bound_fk)
+        _BOUND_FK_CACHE.move_to_end(key)
+        while len(_BOUND_FK_CACHE) > 32:
+            _BOUND_FK_CACHE.popitem(last=False)
+        return _bound_fk
+
+
+def _get_bound_collision_gate(robot: pk.Robot, robot_coll: Any):
+    """返回闭包捕获常量碰撞模型的单参数 JIT 距离门控。"""
+    key = (id(robot), id(robot_coll))
+    with _COMPILE_LOCK:
+        entry = _BOUND_GATE_CACHE.get(key)
+        if entry is not None and entry[0] is robot and entry[1] is robot_coll:
+            _BOUND_GATE_CACHE.move_to_end(key)
+            return entry[2]
+
+        @jax.jit
+        def _bound_gate(q: jax.Array):
+            return robot_coll.compute_self_collision_distance(robot, q).min()
+
+        _BOUND_GATE_CACHE[key] = (robot, robot_coll, _bound_gate)
+        _BOUND_GATE_CACHE.move_to_end(key)
+        while len(_BOUND_GATE_CACHE) > 32:
+            _BOUND_GATE_CACHE.popitem(last=False)
+        return _bound_gate
+
+
+@jdc.jit
+def _fk_ee_wxyz_xyz(
+    robot: pk.Robot,
+    l_ee_idx: jdc.Static[int],
+    r_ee_idx: jdc.Static[int],
+    q: jax.Array,
+):
+    """共享 JIT 内核：仅返回左右末端连杆的 wxyz_xyz 位姿。"""
+    fk = robot.forward_kinematics(q)
+    return fk[l_ee_idx], fk[r_ee_idx]
+
+
+@jdc.jit
+def _min_self_collision_distance(robot: pk.Robot, robot_coll, q: jax.Array):
+    """共享 JIT 内核：计算自碰撞包络最小间距下界。"""
+    return robot_coll.compute_self_collision_distance(robot, q).min()
+
+
+def _wxyz_xyz_to_pose7(wxyz_xyz: np.ndarray) -> np.ndarray:
+    """将 jaxlie SE3 原始向量转为归一化 ``[x, y, z, qx, qy, qz, qw]``。"""
+    vec = np.asarray(wxyz_xyz, dtype=np.float32)
+    translation = vec[4:]
+    wxyz = vec[:4]
+    quat = np.array([wxyz[1], wxyz[2], wxyz[3], wxyz[0]], dtype=np.float32)
+    norm = float(np.linalg.norm(quat))
+    if norm < 1e-8:
+        quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    else:
+        quat = (quat / norm).astype(np.float32)
+    return np.concatenate([translation, quat]).astype(np.float32)
 
 
 @dataclass(frozen=True)
@@ -333,15 +414,45 @@ def solve_bimanual(
         zeros = jnp.zeros(nq, dtype=jnp.float32)
         limit_margin = (zeros, zeros, zeros)
     margin_lower, margin_upper, margin_weights = limit_margin
-    if (
+    use_coll = (
         robot_collision is not None
         and config is not None
         and config.collision_enabled
         and collision_active
-    ):
-        cfg = _solve_self_collision(
+    )
+    compile_key = (
+        id(robot),
+        id(robot_collision) if use_coll else None,
+        bool(use_coll),
+        bool(include_posture),
+        bool(include_limit_margin),
+        tuple(int(idx) for idx in ee_indices),
+    )
+
+    def _run_solve():
+        if use_coll:
+            return _solve_self_collision(
+                robot,
+                robot_collision,
+                jnp.array(ee_indices),
+                jnp.array(tgt_pos),
+                jnp.array(tgt_wxyz),
+                jnp.array(q_prev),
+                pos_weight,
+                ori_weight,
+                rest_weight,
+                config.self_collision_weight,
+                config.self_collision_margin,
+                posture,
+                posture_weights,
+                margin_lower,
+                margin_upper,
+                margin_weights,
+                include_posture=include_posture,
+                include_limit_margin=include_limit_margin,
+            )
+        return _solve(
             robot,
-            robot_collision,
             jnp.array(ee_indices),
             jnp.array(tgt_pos),
             jnp.array(tgt_wxyz),
@@ -349,8 +460,6 @@ def solve_bimanual(
             pos_weight,
             ori_weight,
             rest_weight,
-            config.self_collision_weight,
-            config.self_collision_margin,
             posture,
             posture_weights,
             margin_lower,
@@ -359,24 +468,13 @@ def solve_bimanual(
             include_posture=include_posture,
             include_limit_margin=include_limit_margin,
         )
+
+    if compile_key not in _COMPILED_SOLVE_KEYS:
+        with _COMPILE_LOCK:
+            cfg = _run_solve()
+            _COMPILED_SOLVE_KEYS.add(compile_key)
     else:
-        cfg = _solve(
-            robot,
-            jnp.array(ee_indices),
-            jnp.array(tgt_pos),
-            jnp.array(tgt_wxyz),
-            jnp.array(q_prev),
-            pos_weight,
-            ori_weight,
-            rest_weight,
-            posture,
-            posture_weights,
-            margin_lower,
-            margin_upper,
-            margin_weights,
-            include_posture=include_posture,
-            include_limit_margin=include_limit_margin,
-        )
+        cfg = _run_solve()
     return np.array(cfg, dtype=np.float32)
 
 
@@ -408,16 +506,19 @@ class BimanualKinematicsSolver:
         self.config = config
         self.robot_collision = robot_collision
         self.locked_joint_indices = tuple(locked_joint_indices)
+        self.l_ee_idx, self.r_ee_idx = ee_indices
+        self._fk_bound = (
+            _get_bound_fk(robot, self.l_ee_idx, self.r_ee_idx)
+            if isinstance(robot, pk.Robot)
+            else None
+        )
         self._collision_gate = None
         if robot_collision is not None and config.collision_enabled:
-            @jax.jit
-            def _gate(cfg):
-                return robot_collision.compute_self_collision_distance(
-                    robot, cfg
-                ).min()
-
-            self._collision_gate = _gate
-        self.l_ee_idx, self.r_ee_idx = ee_indices
+            self._collision_gate = (
+                _get_bound_collision_gate(robot, robot_collision)
+                if isinstance(robot, pk.Robot)
+                else (lambda cfg: robot_collision.compute_self_collision_distance(robot, cfg).min())
+            )
         arm_joint_indices = arm_joint_indices or {}
         self.left_indices = list(
             arm_joint_indices.get("left") or _side_indices(robot, "left")
@@ -467,11 +568,19 @@ class BimanualKinematicsSolver:
         return out
 
     def fk(self, q: np.ndarray) -> tuple[jaxlie.SE3, jaxlie.SE3]:
-        fk = self.robot.forward_kinematics(jnp.asarray(q, dtype=jnp.float32))
+        q_arr = jnp.asarray(q, dtype=np.float32)
+        if self._fk_bound is not None:
+            left_vec, right_vec = self._fk_bound(q_arr)
+            return jaxlie.SE3(left_vec), jaxlie.SE3(right_vec)
+        fk = self.robot.forward_kinematics(q_arr)
         return jaxlie.SE3(fk[self.l_ee_idx]), jaxlie.SE3(fk[self.r_ee_idx])
 
     def fk_pose7(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return left/right FK as ``[x, y, z, qx, qy, qz, qw]`` poses."""
+        q_arr = jnp.asarray(q, dtype=np.float32)
+        if self._fk_bound is not None:
+            left_vec, right_vec = self._fk_bound(q_arr)
+            return _wxyz_xyz_to_pose7(left_vec), _wxyz_xyz_to_pose7(right_vec)
         left, right = self.fk(q)
         return se3_to_pose7(left), se3_to_pose7(right)
 

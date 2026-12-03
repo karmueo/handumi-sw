@@ -74,6 +74,28 @@ def test_piper_posture_is_the_teleop_arch_and_within_limits() -> None:
     assert piper.config.replay_ik_weights["posture"] > 0.0
 
 
+def test_load_embodiment_reads_updated_real_config(tmp_path, monkeypatch) -> None:
+    """修改同一型号的实机限速后，重新加载会应用新值并复用运动学模型。"""
+    from handumi.robots import registry
+
+    config = yaml.safe_load((CONFIG_DIR / "piper.yaml").read_text())
+    profile = tmp_path / "piper.yaml"
+    config["real"]["max_joint_speed_deg_s"] = 30
+    profile.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(registry, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(registry, "_EMBODIMENT_CACHE", {})
+    first = load_embodiment("piper")
+
+    config["real"]["max_joint_speed_deg_s"] = 15
+    profile.write_text(yaml.safe_dump(config))
+    reloaded = load_embodiment("piper")
+
+    assert first.config.real.max_joint_speed_deg_s == 30
+    assert reloaded.config.real.max_joint_speed_deg_s == 15
+    assert reloaded.config.real_options["max_joint_speed_deg_s"] == 15
+    assert reloaded.robot is first.robot
+
+
 def test_posture_cost_pulls_the_solution_toward_the_declared_posture() -> None:
     """Same TCP targets, warm start at the folded home: the posture term decides.
 

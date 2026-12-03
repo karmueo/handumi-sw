@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import itertools
+import os
+import tempfile
+import threading
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -12,6 +18,8 @@ import jaxlie
 import numpy as np
 import pyroki as pk
 import trimesh
+
+from handumi.cache import cache_root
 
 # 浮点运算及网格读取误差的保守余量，单位米。
 _GEOMETRY_PADDING = 1e-5
@@ -94,9 +102,139 @@ def _column_boxes(mesh, divisions: int):
     return boxes
 
 
-def build_rm75b_collision_model(urdf):
+_BOX_CACHE_VERSION = 1
+_DISTANCES_LOCK = threading.Lock()
+_BOUND_DISTANCES_CACHE: OrderedDict[tuple[int, int], tuple[Any, Any, Any]] = OrderedDict()
+
+
+@jdc.jit
+def _self_collision_distances(robot, model, q):
+    """共享 JIT 内核：计算自碰撞包络连杆对距离下界。"""
+    return model.compute_self_collision_distance(robot, q)
+
+
+def _get_bound_distances(robot: Any, model: Any):
+    """返回闭包捕获常量几何的单参数 JIT 距离函数，避免高频 PyTree 展平竞争 GIL。"""
+    if not isinstance(robot, pk.Robot):
+        return lambda q: _self_collision_distances(robot, model, q)
+    key = (id(robot), id(model))
+    with _DISTANCES_LOCK:
+        entry = _BOUND_DISTANCES_CACHE.get(key)
+        if entry is not None and entry[0] is robot and entry[1] is model:
+            _BOUND_DISTANCES_CACHE.move_to_end(key)
+            return entry[2]
+
+        @jax.jit
+        def _bound_distances(q: jax.Array):
+            return model.compute_self_collision_distance(robot, q)
+
+        _BOUND_DISTANCES_CACHE[key] = (robot, model, _bound_distances)
+        _BOUND_DISTANCES_CACHE.move_to_end(key)
+        while len(_BOUND_DISTANCES_CACHE) > 32:
+            _BOUND_DISTANCES_CACHE.popitem(last=False)
+        return _bound_distances
+
+
+def _collision_box_cache_path(cache_key: str | None) -> Path | None:
+    """生成碰撞盒持久化缓存路径；禁用磁盘缓存或未传键时返回 None。"""
+    if not cache_key:
+        return None
+    root = cache_root()
+    if root is None:
+        return None
+    safe_key = "".join(ch for ch in cache_key if ch.isalnum() or ch in ("-", "_", "."))
+    if not safe_key:
+        return None
+    return root / "collision_boxes" / f"v{_BOX_CACHE_VERSION}-{safe_key}.npz"
+
+
+def _load_cached_column_boxes(cache_key: str | None) -> ColumnBoxCollision | None:
+    """尝试读取并校验磁盘缓存的柱状碰撞盒模型。"""
+    path = _collision_box_cache_path(cache_key)
+    if path is None or not path.is_file():
+        return None
+    required = (
+        "num_links",
+        "link_names",
+        "active_idx_i",
+        "active_idx_j",
+        "centers",
+        "half_extents",
+        "geom_links",
+        "pair_i",
+        "pair_j",
+        "pair_link",
+    )
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            if any(name not in archive.files for name in required):
+                return None
+            centers = np.asarray(archive["centers"], dtype=np.float32)
+            half_extents = np.asarray(archive["half_extents"], dtype=np.float32)
+            if (
+                centers.ndim != 2
+                or half_extents.shape != centers.shape
+                or not len(centers)
+                or not np.isfinite(centers).all()
+                or not np.isfinite(half_extents).all()
+            ):
+                return None
+            return ColumnBoxCollision(
+                num_links=int(archive["num_links"].item()),
+                link_names=tuple(str(item) for item in archive["link_names"].tolist()),
+                active_idx_i=tuple(int(item) for item in archive["active_idx_i"].tolist()),
+                active_idx_j=tuple(int(item) for item in archive["active_idx_j"].tolist()),
+                centers=jnp.asarray(centers, dtype=jnp.float32),
+                half_extents=jnp.asarray(half_extents, dtype=jnp.float32),
+                geom_links=jnp.asarray(archive["geom_links"]),
+                pair_i=jnp.asarray(archive["pair_i"]),
+                pair_j=jnp.asarray(archive["pair_j"]),
+                pair_link=jnp.asarray(archive["pair_link"]),
+            )
+    except Exception:
+        return None
+
+
+def _store_cached_column_boxes(cache_key: str | None, model: ColumnBoxCollision) -> None:
+    """以原子替换方式持久化柱状碰撞盒模型，写失败静默跳过。"""
+    path = _collision_box_cache_path(cache_key)
+    if path is None:
+        return
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".pending-", suffix=".npz", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            np.savez(
+                handle,
+                num_links=np.asarray([model.num_links], dtype=np.int64),
+                link_names=np.asarray(model.link_names),
+                active_idx_i=np.asarray(model.active_idx_i, dtype=np.int64),
+                active_idx_j=np.asarray(model.active_idx_j, dtype=np.int64),
+                centers=np.asarray(model.centers, dtype=np.float32),
+                half_extents=np.asarray(model.half_extents, dtype=np.float32),
+                geom_links=np.asarray(model.geom_links),
+                pair_i=np.asarray(model.pair_i),
+                pair_j=np.asarray(model.pair_j),
+                pair_link=np.asarray(model.pair_link),
+            )
+        os.replace(temporary, path)
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def build_rm75b_collision_model(urdf, *, cache_key: str | None = None):
     """构建覆盖原始网格的柱状盒集合，保留所有非邻接危险连杆对。"""
     from pyroki._robot_urdf_parser import RobotURDFParser
+
+    cached = _load_cached_column_boxes(cache_key)
+    if cached is not None:
+        return cached
 
     assembly = ("gripper_link", "gripper_left_finger_link", "gripper_right_finger_link")
     missing = [name for name in assembly if name not in urdf.link_map]
@@ -117,18 +255,24 @@ def build_rm75b_collision_model(urdf):
     geom_links = np.repeat(np.arange(len(names)), counts)
     link_index = {(a, b): i for i, (a, b) in enumerate(zip(link_i, link_j))}
     pairs = np.asarray([link_index[(geom_links[a], geom_links[b])] for a, b in zip(geom_i, geom_j)])
-    return ColumnBoxCollision(
+    model = ColumnBoxCollision(
         num_links=len(names), link_names=names, active_idx_i=link_i, active_idx_j=link_j,
         centers=jnp.asarray(np.asarray([b[0] for b in boxes]), dtype=jnp.float32),
         half_extents=jnp.asarray(np.asarray([b[1] for b in boxes]), dtype=jnp.float32),
         geom_links=jnp.asarray(geom_links), pair_i=jnp.asarray(geom_i), pair_j=jnp.asarray(geom_j),
         pair_link=jnp.asarray(pairs),
     )
+    _store_cached_column_boxes(cache_key, model)
+    return model
 
 
-def build_rm75b_gripper_box_model(urdf):
+def build_rm75b_gripper_box_model(urdf, *, cache_key: str | None = None):
     """合并夹爪完整开合行程的网格包络为一个盒，并与非邻接机械臂盒配对。"""
     from pyroki._robot_urdf_parser import RobotURDFParser
+
+    cached = _load_cached_column_boxes(cache_key)
+    if cached is not None:
+        return cached
 
     _, info = RobotURDFParser.parse(urdf)
     names = info.names
@@ -190,12 +334,14 @@ def build_rm75b_gripper_box_model(urdf):
         gi.extend(indices.tolist())
         gj.extend([len(geom_links) - 1] * len(indices))
         pair.extend([len(li) - 1] * len(indices))
-    return ColumnBoxCollision(
+    model = ColumnBoxCollision(
         num_links=len(names), link_names=names, active_idx_i=tuple(li), active_idx_j=tuple(lj),
         centers=jnp.asarray(centers, dtype=jnp.float32), half_extents=jnp.asarray(extents, dtype=jnp.float32),
         geom_links=jnp.asarray(geom_links), pair_i=jnp.asarray(gi), pair_j=jnp.asarray(gj),
         pair_link=jnp.asarray(pair),
     )
+    _store_cached_column_boxes(cache_key, model)
+    return model
 
 
 @dataclass(frozen=True)
@@ -217,13 +363,14 @@ class CollisionChecker:
         self.model = model
         self.margin = float(margin)
         self.max_depth = max_depth
-        # 仅复用此检查器生命周期内完全相同运动段的成功证明。
+        # 仅复用此检查器生命周期内完全相同运动段的成功证明与单点粗距离。
         self._segment_proofs = {}
+        self._pose_distances: dict[bytes, np.ndarray] = {}
         self.indices_i = np.asarray(model.active_idx_i, dtype=int)
         self.indices_j = np.asarray(model.active_idx_j, dtype=int)
         if not len(self.indices_i):
             raise ValueError("Self-collision model contains no active link pairs")
-        self._distances = jax.jit(lambda q: model.compute_self_collision_distance(robot, q))
+        self._distances = _get_bound_distances(robot, model)
         # 逐对运动界：旋转关节按连杆网格半径估算，平移关节按实际位移计。
         joint_by_name = {joint.name: joint for joint in urdf.robot.joints}
         # 连杆对在共同祖先处的整体运动不改变其相对距离。
@@ -308,6 +455,27 @@ class CollisionChecker:
                     self._rotation_pairs[pair_index] = (joint_indices[joint.name],
                                                         origin[:3, 3], axis / norm)
         self._pair_motion_scales = np.asarray(self._pair_motion_scales)
+
+    def clone(self) -> CollisionChecker:
+        """克隆检查器实例，共享只读几何与 JIT 内核并隔离可变证明缓存。"""
+        copied = object.__new__(type(self))
+        copied.robot = self.robot
+        copied.model = self.model
+        copied.margin = self.margin
+        copied.max_depth = self.max_depth
+        copied._segment_proofs = {}
+        copied._pose_distances = {}
+        copied.indices_i = self.indices_i
+        copied.indices_j = self.indices_j
+        copied._distances = self._distances
+        copied._meshes = self._meshes
+        copied._triangles = self._triangles
+        copied._trees = {}
+        copied._representatives = {}
+        copied._pair_cache = [[] for _ in self.indices_i]
+        copied._pair_motion_scales = self._pair_motion_scales
+        copied._rotation_pairs = self._rotation_pairs
+        return copied
 
     def _check_rotation_segment(self, index: int, a: np.ndarray, b: np.ndarray) -> bool:
         """解析证明单轴相对旋转的完整运动区间。"""
@@ -400,12 +568,29 @@ class CollisionChecker:
             del cache[0]
         return CollisionResult(True, verdict.clearance_m, links, "mesh surface clearance lower bound")
 
+    def _coarse_distances(self, q: np.ndarray) -> np.ndarray:
+        """按单点关节角字节键缓存一次包络粗间距计算。"""
+        q32 = np.asarray(q, dtype=np.float32)
+        key = q32.tobytes()
+        cache = getattr(self, "_pose_distances", None)
+        if cache is None:
+            cache = self._pose_distances = {}
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        distances = np.asarray(self._distances(jnp.asarray(q32)))
+        if np.isfinite(distances).all():
+            if len(cache) >= 1024:
+                cache.clear()
+            cache[key] = distances
+        return distances
+
     def check_pose(self, q) -> CollisionResult:
         """计算姿态的最小保守包络间距，并返回可读诊断。"""
         q = np.asarray(q, dtype=np.float32)
         if not np.isfinite(q).all():
             return CollisionResult(False, float("nan"), ("?", "?"), "non-finite joint values")
-        distances = np.asarray(self._distances(jnp.asarray(q)))
+        distances = self._coarse_distances(q)
         if not np.isfinite(distances).all():
             return CollisionResult(False, float("nan"), ("?", "?"), "non-finite collision distance")
         minimum = None
@@ -444,21 +629,11 @@ class CollisionChecker:
             return last
         minimum = first if first.distance <= last.distance else last
         # 分连杆对认证，避免腕部间隙被无关的共同祖先运动放大。
-        coarse_cache = {}
-
-        def all_coarse(point):
-            """同一分段端点的粗筛结果在所有连杆对之间复用。"""
-            q = np.asarray(point, dtype=np.float32)
-            key = q.tobytes()
-            if key not in coarse_cache:
-                coarse_cache[key] = np.asarray(self._distances(jnp.asarray(q)))
-            return coarse_cache[key]
-
         for index in range(len(self.indices_i)):
             def pair_at(point):
                 """按单个连杆对检查分段端点。"""
                 q = np.asarray(point, dtype=np.float32)
-                coarse = float(all_coarse(q)[index])
+                coarse = float(self._coarse_distances(q)[index])
                 return self._check_pair(index, q, coarse, self.margin + _NUMERIC_PADDING)
 
             dl, dr = pair_at(a), pair_at(b)
@@ -518,6 +693,36 @@ class GripperBoxCollisionChecker(CollisionChecker):
                  self.model.link_names[self.indices_j[index]])
         return CollisionResult(coarse >= required, float(coarse), links,
                                "box clearance lower bound" if coarse >= required else "box clearance unproven")
+
+    def _check_segment_uncached(self, a, b) -> CollisionResult:
+        """先以向量化端点数界批量筛查；存在需二分或失败连杆对时回退精确检查。"""
+        a32 = np.asarray(a, dtype=np.float32)
+        b32 = np.asarray(b, dtype=np.float32)
+        if not np.isfinite(a32).all() or not np.isfinite(b32).all():
+            return super()._check_segment_uncached(a, b)
+        da = self._coarse_distances(a32)
+        db = self._coarse_distances(b32)
+        required = self.margin + _NUMERIC_PADDING
+        if (
+            not np.isfinite(da).all()
+            or not np.isfinite(db).all()
+            or np.any(da < required)
+            or np.any(db < required)
+        ):
+            return super()._check_segment_uncached(a, b)
+        bounds = self._pair_motion_scales @ np.abs(b - a)
+        if np.all(np.minimum(da, db) - bounds / 2 >= required):
+            idx_a = int(np.argmin(da))
+            idx_b = int(np.argmin(db))
+            dist_a = float(da[idx_a])
+            dist_b = float(db[idx_b])
+            idx, dist = (idx_a, dist_a) if dist_a <= dist_b else (idx_b, dist_b)
+            links = (
+                self.model.link_names[self.indices_i[idx]],
+                self.model.link_names[self.indices_j[idx]],
+            )
+            return CollisionResult(True, dist, links, "box clearance lower bound")
+        return super()._check_segment_uncached(a, b)
 
 
 def require_clear(result: CollisionResult, *, phase: str, frame: int | str) -> None:

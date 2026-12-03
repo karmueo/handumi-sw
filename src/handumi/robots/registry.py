@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -538,11 +539,89 @@ def build_pruned_collision_model(
     )
 
 
+_EMBODIMENT_LOCK = threading.Lock()
+_EMBODIMENT_CACHE: dict[tuple[Any, ...], RobotRuntime] = {}
+
+
+def _embodiment_cache_key(
+    name: str,
+    collision_kind: str,
+    cfg: RobotConfig,
+) -> tuple[Any, ...] | None:
+    """生成进程内 RobotRuntime 缓存键；无法读取 URDF 元信息时返回 None。"""
+    try:
+        urdf_resolved = cfg.urdf.resolve()
+        st = urdf_resolved.stat()
+        urdf_sig = (str(urdf_resolved), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    home_poses_sig = tuple(
+        (pose_name, values.tobytes(), values.shape)
+        for pose_name, values in sorted(cfg.home_poses.items())
+    )
+    return (
+        name,
+        collision_kind,
+        cfg.kind,
+        urdf_sig,
+        str(cfg.pkg_root.resolve()),
+        cfg.ik_weights,
+        cfg.home_q.tobytes(),
+        cfg.posture_q.tobytes(),
+        home_poses_sig,
+        cfg.default_home_pose,
+        cfg.manipulation_lock_joints,
+        cfg.canonical_gripper_width_column,
+        cfg.gripper_max_width_m,
+        cfg.replay_max_joint_delta,
+        tuple(sorted(cfg.replay_ik_weights.items())),
+        cfg.replay_gripper_mode,
+        tuple((side, arm) for side, arm in sorted(cfg.arms.items())),
+    )
+
+
+def _rm75b_box_cache_key(
+    urdf: yourdfpy.URDF,
+    cfg: RobotConfig,
+    collision_kind: str,
+) -> str | None:
+    """汇总 URDF 与所有碰撞网格文件的 SHA-256，用于持久化 RM75B 碰撞盒。"""
+    try:
+        digest = hashlib.sha256()
+        digest.update(f"{collision_kind}\n".encode("utf-8"))
+        digest.update(cfg.urdf.read_bytes())
+        resolver = yourdfpy_handler(cfg.pkg_root)
+        mesh_names = sorted({
+            collision.geometry.mesh.filename
+            for link in urdf.robot.links
+            for collision in link.collisions
+            if collision.geometry is not None and collision.geometry.mesh is not None
+        })
+        if not mesh_names:
+            return None
+        for mesh_name in mesh_names:
+            resolved = Path(resolver(mesh_name))
+            if not resolved.is_file():
+                return None
+            digest.update(mesh_name.encode("utf-8"))
+            digest.update(hashlib.sha256(resolved.read_bytes()).digest())
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def load_embodiment(name: str, *, collision_kind: str = "full") -> RobotRuntime:
-    """加载机器人模型；回放可选用固定夹爪盒碰撞模型。"""
+    """加载机器人的当前配置，复用匹配的运动学与碰撞模型。"""
     if collision_kind not in {"full", "gripper-box"} or (collision_kind == "gripper-box" and name != "rm75b"):
         raise ValueError("Unsupported collision model selection")
     cfg = load_robot_config(name)
+    cache_key = _embodiment_cache_key(name, collision_kind, cfg)
+    if cache_key is not None:
+        with _EMBODIMENT_LOCK:
+            cached_runtime = _EMBODIMENT_CACHE.get(cache_key)
+            if cached_runtime is not None:
+                return replace(cached_runtime, config=cfg, urdf_path=cfg.urdf)
+
     urdf = yourdfpy.URDF.load(
         str(cfg.urdf),
         filename_handler=yourdfpy_handler(cfg.pkg_root),
@@ -587,11 +666,12 @@ def load_embodiment(name: str, *, collision_kind: str = "full") -> RobotRuntime:
         if name == "rm75b":
             from handumi.robots.self_collision import build_rm75b_collision_model
 
+            box_cache_key = _rm75b_box_cache_key(urdf, cfg, collision_kind)
             if collision_kind == "gripper-box":
                 from handumi.robots.self_collision import build_rm75b_gripper_box_model
-                robot_collision = build_rm75b_gripper_box_model(urdf)
+                robot_collision = build_rm75b_gripper_box_model(urdf, cache_key=box_cache_key)
             else:
-                robot_collision = build_rm75b_collision_model(urdf)
+                robot_collision = build_rm75b_collision_model(urdf, cache_key=box_cache_key)
         else:
             robot_collision = build_pruned_collision_model(
                 urdf=urdf,
@@ -644,7 +724,7 @@ def load_embodiment(name: str, *, collision_kind: str = "full") -> RobotRuntime:
 
     command_size = max(len(arm.joint_names) for arm in arms.values())
     finger_joints = _resolve_finger_joints(urdf, robot, cfg, arms)
-    return RobotRuntime(
+    runtime = RobotRuntime(
         name=name,
         config=cfg,
         urdf_path=cfg.urdf,
@@ -656,6 +736,12 @@ def load_embodiment(name: str, *, collision_kind: str = "full") -> RobotRuntime:
         finger_joints=finger_joints,
         manipulation_lock_indices=locked_joint_indices,
     )
+    if cache_key is not None:
+        with _EMBODIMENT_LOCK:
+            cached_runtime = _EMBODIMENT_CACHE.setdefault(cache_key, runtime)
+        if cached_runtime is not runtime:
+            return replace(cached_runtime, config=cfg, urdf_path=cfg.urdf)
+    return runtime
 
 
 def resolve_home_q(

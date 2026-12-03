@@ -427,3 +427,72 @@ def test_retry_preserves_explicit_finger_opening():
     for q in seen:
         assert q[1] == pytest.approx(0.018134) and q[2] == pytest.approx(0.018134)
     assert accepted[1] == pytest.approx(0.018134) and accepted[2] == pytest.approx(0.018134)
+
+
+def test_rm75b_collision_box_disk_cache_and_disable(tmp_path, monkeypatch):
+    """磁盘缓存与实时构建一致，且 HANDUMI_DISABLE_DISK_CACHE=1 禁用写入。"""
+    from handumi.robots.self_collision import (
+        build_rm75b_collision_model,
+        build_rm75b_gripper_box_model,
+    )
+
+    runtime = load_embodiment("rm75b")
+    urdf = runtime.load_urdf()
+    monkeypatch.setenv("HANDUMI_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("HANDUMI_DISABLE_DISK_CACHE", "1")
+    uncached = build_rm75b_gripper_box_model(urdf, cache_key="test-box-key")
+    assert not (tmp_path / "collision_boxes").exists()
+
+    monkeypatch.delenv("HANDUMI_DISABLE_DISK_CACHE")
+    written = build_rm75b_gripper_box_model(urdf, cache_key="test-box-key")
+    assert len(list((tmp_path / "collision_boxes").glob("*.npz"))) == 1
+    monkeypatch.setattr(
+        "handumi.robots.self_collision._column_boxes",
+        lambda *a, **k: pytest.fail("disk cache hit should skip _column_boxes"),
+    )
+    loaded = build_rm75b_gripper_box_model(urdf, cache_key="test-box-key")
+    assert loaded.link_names == uncached.link_names
+    assert loaded.active_idx_i == uncached.active_idx_i
+    assert loaded.active_idx_j == uncached.active_idx_j
+    np.testing.assert_array_equal(np.asarray(loaded.centers), np.asarray(written.centers))
+    np.testing.assert_array_equal(np.asarray(loaded.half_extents), np.asarray(written.half_extents))
+    np.testing.assert_array_equal(np.asarray(loaded.geom_links), np.asarray(written.geom_links))
+    np.testing.assert_array_equal(np.asarray(loaded.pair_i), np.asarray(written.pair_i))
+    np.testing.assert_array_equal(np.asarray(loaded.pair_j), np.asarray(written.pair_j))
+    np.testing.assert_array_equal(np.asarray(loaded.pair_link), np.asarray(written.pair_link))
+
+    monkeypatch.undo()
+    monkeypatch.setenv("HANDUMI_CACHE_DIR", str(tmp_path))
+    full_written = build_rm75b_collision_model(urdf, cache_key="test-full-key")
+    monkeypatch.setattr(
+        "handumi.robots.self_collision._column_boxes",
+        lambda *a, **k: pytest.fail("disk cache hit should skip _column_boxes"),
+    )
+    full_loaded = build_rm75b_collision_model(urdf, cache_key="test-full-key")
+    np.testing.assert_array_equal(np.asarray(full_loaded.centers), np.asarray(full_written.centers))
+
+
+def test_collision_checker_clone_isolates_mutable_proofs():
+    """clone() 共享静态模型并隔离可变证明缓存，间距结果与原检查器一致。"""
+    from handumi.robots.self_collision import GripperBoxCollisionChecker
+
+    runtime = load_embodiment("rm75b", collision_kind="gripper-box")
+    solver = runtime.solver_cls()
+    checker = GripperBoxCollisionChecker(
+        runtime.robot, solver.robot_collision, runtime.load_urdf(),
+        runtime.config.ik_weights.self_collision_margin,
+    )
+    cloned = checker.clone()
+    assert type(cloned) is type(checker)
+    assert cloned._segment_proofs is not checker._segment_proofs
+    assert cloned._pair_cache is not checker._pair_cache
+    q0 = runtime.home_q()
+    q1 = q0.copy()
+    q1[0] += 0.05
+    res_orig = checker.check_segment(q0, q1)
+    res_clone = cloned.check_segment(q0, q1)
+    assert res_orig == res_clone
+    assert len(checker._segment_proofs) == 1
+    assert len(cloned._segment_proofs) == 1
+    cloned._segment_proofs.clear()
+    assert len(checker._segment_proofs) == 1

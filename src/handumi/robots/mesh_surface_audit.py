@@ -283,15 +283,22 @@ def audit_rm75b_home(clearance_m: float = 0.01005) -> dict:
         import vtk
     except ImportError as exc:
         raise RuntimeError("网格上界审计需要安装 sim 可选依赖 pyvista 和 vtk") from exc
+    import jax.numpy as jnp
     from pyroki.collision import RobotCollision
+    from trimesh.transformations import quaternion_matrix
 
     from handumi.dataset.episode_solve_cache import digest_file
-    from handumi.dataset.screening import _link_transforms
     from handumi.robots.registry import CONFIG_DIR, load_embodiment, yourdfpy_handler
 
     runtime = load_embodiment("rm75b")
     urdf = runtime.load_urdf()
-    transforms = _link_transforms(runtime, runtime.config.home_q)
+    # 正运动学返回机器人底座坐标系下的连杆位姿，顺序为 wxyz 和米制 xyz。
+    poses = np.asarray(runtime.robot.forward_kinematics(jnp.asarray(runtime.config.home_q)))
+    transforms = {}
+    for name, pose in zip(runtime.robot.links.names, poses, strict=True):
+        transform = quaternion_matrix(pose[:4])
+        transform[:3, 3] = pose[4:7]
+        transforms[name] = transform
     model = runtime.solver_cls().robot_collision
     resolver = yourdfpy_handler(runtime.config.pkg_root)
     meshes = {}

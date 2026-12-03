@@ -71,3 +71,17 @@ def test_two_active_arms_missing_target_keeps_fk_fallback(rm75b, monkeypatch):
     actual = solver.ik(q, right_pose=(np.zeros(3), np.array([0, 0, 0, 1])))
     assert len(calls) == 1 and captured[0].shape == (2, 3)
     np.testing.assert_allclose(actual, q)
+
+
+def test_jit_fk_pose7_matches_se3_reference(rm75b):
+    """JIT 化后的末端 FK 与原 jaxlie SE3 转换严格数值一致。"""
+    solver = rm75b.solver_cls(config=rm75b.config.ik_weights)
+    lower = np.asarray(rm75b.robot.joints.lower_limits, dtype=np.float32)
+    upper = np.asarray(rm75b.robot.joints.upper_limits, dtype=np.float32)
+    rng = np.random.default_rng(42)
+    for idx in range(5):
+        q = rm75b.config.home_q.copy() if idx == 0 else rng.uniform(lower, upper).astype(np.float32)
+        left_p7, right_p7 = solver.fk_pose7(q)
+        left_se3, right_se3 = solver.fk(q)
+        np.testing.assert_array_equal(left_p7, kinematics.se3_to_pose7(left_se3))
+        np.testing.assert_array_equal(right_p7, kinematics.se3_to_pose7(right_se3))
