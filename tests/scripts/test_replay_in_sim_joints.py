@@ -5,10 +5,53 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import trimesh
 
 from handumi.dataset.canonical import expand_canonical_trajectory
 from handumi.robots.registry import load_embodiment
 from handumi.scripts.replay import replay_in_sim_joints as joints
+
+
+def test_rm75b_display_gripper_width_at_fingertips():
+    """以真实 STL 截面验证显示净宽、闭合姿态及输入关节值。"""
+    runtime = load_embodiment("rm75b")
+    urdf = runtime.load_urdf(load_meshes=True)
+    finger_links = ("gripper_left_finger_link", "gripper_right_finger_link")
+    inner_x = []
+    for link, side, edge in zip(finger_links, ("left", "right"), (np.min, np.max), strict=True):
+        mesh = trimesh.load_mesh(runtime.urdf_path.parent / "meshes" / f"rm75_gripper_{side}.stl")
+        section = mesh.section(plane_origin=[0, 0, 210], plane_normal=[0, 0, 1])
+        inner_x.append(edge(section.vertices[:, 0]) * 0.001)
+
+    widths_m = []
+    for opening, expected_width_m in (
+        (0.0, 0.004828),
+        (0.6496737599372864, 0.044),
+        (0.7361994981765747, 0.0515),
+        (0.822725236415863, 0.059),
+        (0.9113626182079315, 0.0705),
+        (1.0, 0.082),
+    ):
+        qpos = runtime.set_finger_positions(runtime.home_q(), {"right": opening})
+        original = qpos.copy()
+        display = joints._display_joint_positions(runtime, qpos)
+        np.testing.assert_array_equal(qpos, original)
+        np.testing.assert_array_equal(display[:7], original[:7])
+        if opening == 0:
+            np.testing.assert_array_equal(display, original)
+        urdf.update_cfg(display)
+        offsets = [urdf.get_transform(link, "gripper_link")[0, 3] for link in finger_links]
+        gap = (inner_x[0] + offsets[0]) - (inner_x[1] + offsets[1])
+        np.testing.assert_allclose(gap, expected_width_m, atol=1e-6)
+        widths_m.append(gap)
+    assert np.all(np.diff(widths_m) > 0)
+
+
+def test_other_robots_use_original_display_joint_positions():
+    """其他机器人继续向查看器传递原始关节值。"""
+    runtime = SimpleNamespace(name="piper")
+    qpos = np.asarray([0.1, 0.2])
+    np.testing.assert_array_equal(joints._display_joint_positions(runtime, qpos), qpos)
 
 
 def test_rm75b_conversion_output_keeps_seven_axis_columns():

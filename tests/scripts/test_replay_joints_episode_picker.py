@@ -1,5 +1,6 @@
 """验证关节回放的 episode 切换、失败回退与显示同步。"""
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,6 +8,7 @@ import pytest
 import viser
 import viser.extras
 
+from handumi.robots.registry import load_embodiment
 from handumi.scripts.replay import replay_in_sim_joints as joints
 from handumi.scripts.replay import replay_scheduler
 from handumi.visualize import gripper_curve
@@ -39,6 +41,21 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
     """暂停时切换单帧数据，验证坐标、曲线和失败回退。"""
     server = viser.ViserServer(port=0, verbose=False)
     controls, nodes, configs, sleeps, scene_bases = {}, {}, [], [], []
+    atomic_depth = 0
+    original_atomic = server.atomic
+
+    @contextmanager
+    def tracked_atomic():
+        """记录原子发送块嵌套深度，确保逐帧姿态更新不会拆包。"""
+        nonlocal atomic_depth
+        atomic_depth += 1
+        try:
+            with original_atomic():
+                yield
+        finally:
+            atomic_depth -= 1
+
+    monkeypatch.setattr(server, "atomic", tracked_atomic)
     for name in ("add_dropdown", "add_slider", "add_checkbox", "add_text", "add_markdown", "add_image"):
         original = getattr(server.gui, name)
 
@@ -60,9 +77,18 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
             return handle
 
         monkeypatch.setattr(server.scene, name, capture_node)
+    def update_cfg(q):
+        """验证每次刷新机器人姿态都处于 atomic 批次内。"""
+        assert atomic_depth > 0
+        configs.append(q.copy())
+
     monkeypatch.setattr(viser, "ViserServer", lambda **kwargs: server)
-    monkeypatch.setattr(viser.extras, "ViserUrdf", lambda *a, **k: SimpleNamespace(update_cfg=lambda q: configs.append(q.copy())))
-    monkeypatch.setattr(joints, "load_embodiment", lambda name: SimpleNamespace(load_urdf=lambda **kwargs: None))
+    monkeypatch.setattr(viser.extras, "ViserUrdf", lambda *a, **k: SimpleNamespace(update_cfg=update_cfg))
+    runtime = load_embodiment("rm75b")
+    viewer_runtime = SimpleNamespace(
+        name=runtime.name, finger_joints=runtime.finger_joints, load_urdf=lambda **kwargs: None
+    )
+    monkeypatch.setattr(joints, "load_embodiment", lambda name: viewer_runtime)
     monkeypatch.setattr(joints, "_render_task_scene", lambda *a: scene_bases.append(a[2]["robot_from_table_pose7"].copy()))
     def render_table(proxy, runtime, urdf, data, **kwargs):
         """模拟新环境创建部分内容后发生渲染错误。"""
@@ -75,6 +101,13 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
     monkeypatch.setattr(gripper_curve, "gripper_curve_image", lambda openings, fps: np.full((4, 4, 3), round(openings[0, 0] * 100), dtype=np.uint8))
     initial = rollout(0, 4, [0.2, 0, 0, 0, 0, 0, 1])
     second = rollout(1, 1)
+    grasp_opening = 0.6496737599372864
+    grasp = runtime.set_finger_positions(runtime.home_q(), {"right": grasp_opening})
+    initial["qpos"] = np.tile(grasp, (4, 1))
+    initial["approach_qpos"] = runtime.home_q()[None, :]
+    initial["gripper_normalized"][:, 1] = grasp_opening
+    second["qpos"] = runtime.home_q()[None, :]
+    second["gripper_normalized"][:, 1] = 1.0
     reference = {side: initial[f"fk_{side}_pose7_robot_world"] for side in ("left", "right")}
     args = SimpleNamespace(robot="rm75b", episode=0, dataset_info={"total_episodes": 3}, port=0,
                            scene=None, clean_view=False, hide_trajectories=False, verify_reference=reference)
@@ -122,6 +155,9 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
 
     def choose():
         """暂停并请求下一段。"""
+        np.testing.assert_allclose(configs[0][-2:], -0.020451924, atol=1e-7)
+        np.testing.assert_allclose(configs[-1][-2:], -0.001451924, atol=1e-7)
+        assert controls["Gripper opening (全开约 82 mm，显示近似)"].value.endswith("R=65% · 44.0 mm")
         controls["Play"].value = False
         controls["Episode"].value = "1"
 
@@ -139,7 +175,8 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
         assert len(nodes["/traj/tcp_right"].points) == 2
         assert not nodes["/traj/replay_right"].visible
         np.testing.assert_array_equal(controls["curve"].image, 20)
-        np.testing.assert_array_equal(configs[-1], [1])
+        np.testing.assert_allclose(configs[-1][-2:], -0.020451924, atol=1e-7)
+        assert controls["Gripper opening (全开约 82 mm，显示近似)"].value.endswith("R=100% · 82.0 mm")
         assert sleeps[-1] == pytest.approx(1 / 31)
         controls["Episode"].value = "2"
 
@@ -159,9 +196,9 @@ def test_switch_updates_view_and_failure_keeps_current(monkeypatch, render_failu
         """场景准备失败后旧环境、姿态及控件均保持可用。"""
         assert controls["Episode"].value == "0"
         assert "table render failed" in controls["add_markdown"].content
-        assert controls["Frame"].max == 3 and not controls["Play"].value
+        assert controls["Frame"].max == 4 and not controls["Play"].value
         np.testing.assert_allclose(nodes["/robot"].position, [0.2, 0, 0])
-        np.testing.assert_array_equal(configs[-1], [0])
+        np.testing.assert_allclose(configs[-1][-2:], -0.001451924, atol=1e-7)
         assert nodes["/joint_environment_0"].visible
         assert not schedulers[0].closed
         raise StopViewer

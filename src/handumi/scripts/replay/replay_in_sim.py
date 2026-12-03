@@ -8,8 +8,10 @@ import json
 import sys
 import time
 from dataclasses import dataclass, replace
+from ipaddress import IPv4Address
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from socket import AF_INET
 from typing import Any
 
 import numpy as np
@@ -48,6 +50,7 @@ from handumi.dataset.raw import (
     RIGHT_POSE_SLICE,
 )
 from handumi.dataset.selection import resolve_dataset_selection
+from handumi.dataset.writer import info_path, load_info
 from handumi.retargeting.base_placement import (
     ALGORITHM_VERSION,
     first_frame_candidates,
@@ -70,6 +73,8 @@ from handumi.robots.kinematics import (
 )
 from handumi.robots.registry import EMBODIMENT_NAMES, load_embodiment, load_robot_config
 from handumi.robots.utils import pose7_to_mat, pose_inv, pose_mul
+from handumi.scripts.replay.ik_debug import INITIAL_FIDELITY_FAILURE
+from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOTS, check_local_tcp_input
 from handumi.scripts.replay.replay_progress import report
 
 DEFAULT_OUT_DIR = Path("outputs/replay_in_sim")
@@ -90,12 +95,14 @@ class TcpCalibrationSelection:
     trusted_dataset_snapshot: bool
 
 
-def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
+def build_parser(*, show_advanced: bool = False, public: bool = False) -> argparse.ArgumentParser:
+    """构建公开本机回放参数，内部诊断也可请求历史求解参数。"""
+
     def advanced(text: str) -> str:
         return text if show_advanced else argparse.SUPPRESS
 
     parser = argparse.ArgumentParser(
-        description="Replay a raw HandUMI LeRobot episode through bimanual IK."
+        description="Replay a raw HandUMI episode using local single-arm TCP IK." if public else None
     )
     parser.add_argument(
         "dataset",
@@ -107,13 +114,14 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "--rig-config",
         type=Path,
         default=DEFAULT_RIG_CONFIG,
-        help=advanced("Machine-local rig YAML used to select lab deployment calibration."),
+        help=advanced("Machine-local rig YAML for table and robot tool TCP calibrations."),
     )
     parser.add_argument(
         "--episode", type=int, default=0,
         help="Initial episode index (0-based); selectable in the viewer.",
     )
-    parser.add_argument("--robot", choices=EMBODIMENT_NAMES, default="piper")
+    parser.add_argument("--robot", choices=LOCAL_TCP_ROBOTS if public else EMBODIMENT_NAMES,
+                        default="rm75b" if public else "piper")
     parser.add_argument(
         "--source",
         choices=("observation.state", "action"),
@@ -123,45 +131,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     parser.add_argument("--start-frame", type=int, default=0, help=advanced("First source frame."))
     parser.add_argument("--max-frames", type=int, default=None, help=advanced("Maximum frames to solve."))
     parser.add_argument("--stride", type=int, default=1, help=advanced("Source frame stride."))
-    parser.add_argument(
-        "--retarget-mode",
-        choices=("auto", "local-relative", "anchored", "absolute-table", "absolute-tcp"),
-        default="auto",
-        help=advanced(
-            "auto selects absolute-table for datasets recorded in a calibrated table "
-            "workspace, otherwise local-relative. local-relative replays frame-to-frame "
-            "TCP SE(3) deltas in robot EE space. anchored preserves the older home + "
-            "position-delta mode. absolute-table applies one shared table->robot "
-            "transform to both TCPs."
-        ),
-    )
-    parser.add_argument(
-        "--compose-source",
-        choices=("commanded", "achieved"),
-        default="commanded",
-        help=advanced(
-            "For --retarget-mode local-relative, compose each adapted delta on "
-            "the previous commanded target or previous achieved FK pose."
-        ),
-    )
-    parser.add_argument(
-        "--base-placement", choices=("auto", "fixed", "episode-xy", "dataset-xy-yaw"), default="auto",
-        help="Select fixed placement or per-episode virtual XY placement for absolute-tcp.",
-    )
-    parser.add_argument(
-        "--refresh-base-placement", action="store_true",
-        help="Search for a new dataset-wide base placement even when one is saved.",
-    )
-    parser.add_argument(
-        "--placement-search-candidates", type=int, default=8,
-        help=advanced("Maximum number of dataset-wide candidates fully validated."),
-    )
-    parser.add_argument(
-        "--translation-scale",
-        type=float,
-        default=1.0,
-        help=advanced("Scale local-relative translation deltas after frame adaptation."),
-    )
     parser.add_argument(
         "--controller-device",
         choices=("pico", "meta", "vive"),
@@ -189,67 +158,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--raw-controller-debug",
-        action="store_true",
-        help=advanced("Replay raw PICO controller poses without controller->TCP calibration."),
-    )
-    parser.add_argument(
         "--robot-tcp-calibration", type=Path, default=None,
         help=advanced("Robot end-link to TCP calibration snapshot for absolute-tcp."),
-    )
-    parser.add_argument(
-        "--deployment-calibration",
-        type=Path,
-        default=None,
-        help=advanced(
-            "YAML containing robot_from_table for --retarget-mode absolute-table. "
-            "Overrides both the lab-local and canonical simulation profiles."
-        ),
-    )
-    parser.add_argument(
-        "--deployment-profile",
-        choices=("auto", "local", "sim"),
-        default="auto",
-        help=(
-            "Table placement source: auto uses the lab-local calibration from "
-            "rig.yaml when configured, otherwise the canonical simulation profile."
-        ),
-    )
-    parser.add_argument(
-        "--absolute-orientation",
-        choices=("relative-start", "table-absolute"),
-        default=None,
-        help=advanced(
-            "Orientation policy for absolute-table. relative-start aligns each "
-            "HandUMI tool frame to the robot home TCP at frame 0 while preserving "
-            "all subsequent wrist rotations. table-absolute requires matching, "
-            "externally calibrated HandUMI and robot TCP frame conventions."
-        ),
-    )
-    parser.add_argument(
-        "--initial-solve-iterations",
-        type=int,
-        default=12,
-        help=advanced(
-            "Unrestricted IK iterations used to prepare the absolute-table start "
-            "configuration before frame 0."
-        ),
-    )
-    parser.add_argument(
-        "--initial-position-tolerance-m",
-        type=float,
-        default=None,
-        help=advanced("Required maximum TCP position error before starting replay."),
-    )
-    parser.add_argument(
-        "--approach-seconds",
-        type=float,
-        default=None,
-        help=advanced(
-            "Playback lead-in that ramps the robot from its home pose to the "
-            "episode start pose, mirroring how sim teleop parks at home. "
-            "0 starts playback directly at frame 0."
-        ),
     )
     parser.add_argument(
         "--gripper-max-width-m",
@@ -268,8 +178,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     parser.add_argument("--prepare-workers", type=int, default=8,
                         help="Maximum concurrent episode preparation workers (default: 8).")
-    parser.add_argument("--placement-workers", type=int, default=None,
-                        help="Concurrent dataset placement workers (default: --prepare-workers; 1 disables parallel search).")
     parser.add_argument("--progress", choices=("auto", "on", "off"), default="auto",
                         help="Show batch progress (auto/on) or disable it (off).")
     parser.add_argument("--cache-dir", type=Path, default=None,
@@ -322,19 +230,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         default=None,
         help=advanced("Maximum acceptable per-frame TCP rotation error."),
     )
-    parser.add_argument(
-        "--strict-ik",
-        action="store_true",
-        help="Fail instead of warning when an IK error threshold is exceeded.",
-    )
-    parser.add_argument(
-        "--only-manipulation",
-        action="store_true",
-        help=advanced(
-            "Lock manipulation.lock_joints from the robot yaml (e.g. torso). "
-            "Default: all actuated joints remain free during replay."
-        ),
-    )
     parser.add_argument("--port", type=int, default=8080, help=advanced("Viser port."))
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument(
@@ -342,11 +237,136 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="Resolve and print the replay plan without loading the dataset.",
     )
+    if public:
+        parser.set_defaults(
+            **LOCAL_TCP_DEFAULTS, compose_source="commanded", translation_scale=1.0,
+            raw_controller_debug=False, only_manipulation=False, initial_solve_iterations=12,
+            initial_position_tolerance_m=None,
+        )
+    else:
+        parser.add_argument(
+            "--retarget-mode",
+            choices=("auto", "local-relative", "anchored", "absolute-table", "absolute-tcp"),
+            default="auto",
+            help=advanced(
+                "auto selects absolute-table for datasets recorded in a calibrated table "
+                "workspace, otherwise local-relative. local-relative replays frame-to-frame "
+                "TCP SE(3) deltas in robot EE space. anchored preserves the older home + "
+                "position-delta mode. absolute-table applies one shared table->robot "
+                "transform to both TCPs."
+            ),
+        )
+        parser.add_argument(
+            "--compose-source",
+            choices=("commanded", "achieved"),
+            default="commanded",
+            help=advanced(
+                "For --retarget-mode local-relative, compose each adapted delta on "
+                "the previous commanded target or previous achieved FK pose."
+            ),
+        )
+        parser.add_argument(
+            "--base-placement", choices=("auto", "fixed", "episode-xy", "dataset-xy-yaw"), default="auto",
+            help="Select fixed placement or per-episode virtual XY placement for absolute-tcp.",
+        )
+        parser.add_argument(
+            "--start-reference", choices=("episode-relative", "absolute"), default=None,
+            help="Solve the recorded start pose by default. "
+                 "Use episode-relative to align the first frame to HOME.",
+        )
+        parser.add_argument(
+            "--refresh-base-placement", action="store_true",
+            help="Search for a new dataset-wide base placement even when one is saved.",
+        )
+        parser.add_argument(
+            "--placement-search-candidates", type=int, default=8,
+            help=advanced("Maximum number of dataset-wide candidates fully validated."),
+        )
+        parser.add_argument(
+            "--translation-scale",
+            type=float,
+            default=1.0,
+            help=advanced("Scale local-relative translation deltas after frame adaptation."),
+        )
+        parser.add_argument(
+            "--raw-controller-debug",
+            action="store_true",
+            help=advanced("Replay raw PICO controller poses without controller->TCP calibration."),
+        )
+        parser.add_argument(
+            "--deployment-calibration",
+            type=Path,
+            default=None,
+            help=advanced(
+                "YAML containing robot_from_table for --retarget-mode absolute-table. "
+                "Overrides both the lab-local and canonical simulation profiles."
+            ),
+        )
+        parser.add_argument(
+            "--deployment-profile",
+            choices=("auto", "local", "sim"),
+            default="auto",
+            help=(
+                "Table placement source: auto uses the lab-local calibration from "
+                "rig.yaml when configured, otherwise the canonical simulation profile."
+            ),
+        )
+        parser.add_argument(
+            "--absolute-orientation",
+            choices=("relative-start", "table-absolute"),
+            default=None,
+            help=advanced(
+                "Orientation policy for absolute-table. relative-start aligns each "
+                "HandUMI tool frame to the robot home TCP at frame 0 while preserving "
+                "all subsequent wrist rotations. table-absolute requires matching, "
+                "externally calibrated HandUMI and robot TCP frame conventions."
+            ),
+        )
+        parser.add_argument(
+            "--initial-solve-iterations",
+            type=int,
+            default=12,
+            help=advanced(
+                "Unrestricted IK iterations used to prepare the absolute-table start "
+                "configuration before frame 0."
+            ),
+        )
+        parser.add_argument(
+            "--initial-position-tolerance-m",
+            type=float,
+            default=None,
+            help=advanced("Required maximum TCP position error before starting replay."),
+        )
+        parser.add_argument(
+            "--approach-seconds",
+            type=float,
+            default=None,
+            help=advanced(
+                "Playback lead-in that ramps the robot from its home pose to the "
+                "episode start pose, mirroring how sim teleop parks at home. "
+                "0 starts playback directly at frame 0."
+            ),
+        )
+        parser.add_argument("--placement-workers", type=int, default=None,
+                            help="Concurrent dataset placement workers (default: --prepare-workers; 1 disables parallel search).")
+        parser.add_argument(
+            "--strict-ik",
+            action="store_true",
+            help="Fail instead of warning when an IK error threshold is exceeded.",
+        )
+        parser.add_argument(
+            "--only-manipulation",
+            action="store_true",
+            help=advanced(
+                "Lock manipulation.lock_joints from the robot yaml (e.g. torso). "
+                "Default: all actuated joints remain free during replay."
+            ),
+        )
     return parser
 
 
 def resolve_replay_options(args: argparse.Namespace) -> None:
-    """补全按模式区分的默认值，并拒绝与绝对 TCP 朝向冲突的设置。"""
+    """补全回放与转换共用的默认值，校验起点、摆放和朝向是否兼容。"""
     absolute_tcp = args.retarget_mode == "absolute-tcp"
     placement_workers = getattr(args, "placement_workers", None)
     if placement_workers is not None and placement_workers < 1:
@@ -356,6 +376,14 @@ def resolve_replay_options(args: argparse.Namespace) -> None:
         # RM75B 绝对 TCP 回放直接从首帧摆放，其他模式保留原接近轨迹。
         args.approach_seconds = 0.0 if absolute_tcp and robot == "rm75b" else 1.0
     policy = getattr(args, "base_placement", "auto")
+    args.start_reference = getattr(args, "start_reference", None) or "absolute"
+    if args.start_reference == "episode-relative" and (
+        robot not in LOCAL_TCP_ROBOTS or not absolute_tcp or policy != "fixed"
+    ):
+        raise SystemExit(
+            "--start-reference episode-relative requires a supported single-arm robot, "
+            "--retarget-mode absolute-tcp and --base-placement fixed."
+        )
     if policy in {"episode-xy", "dataset-xy-yaw"} and not absolute_tcp:
         raise SystemExit(f"--base-placement {policy} requires --retarget-mode absolute-tcp.")
     if policy == "dataset-xy-yaw":
@@ -429,20 +457,31 @@ def load_episode_states(
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, float, dict[str, object], np.ndarray | None]:
     """Load one episode from the current 16D HandUMI raw layout."""
+    from handumi.dataset.reader import load_local_episode_table
+
     ref = DatasetRef.from_repo_id(
         args.repo_id,
         root=args.dataset_root,
         revision=args.revision,
     )
-    source_info = ensure_metadata(ref)
-    validate_raw_state_metadata(source_info)
-    if getattr(args, "gripper_retarget", None) == "physical-width":
-        from handumi.dataset.gripper import require_physical_width
-        require_physical_width(handumi_metadata(source_info))
-    _reject_joint_level_dataset(source_info)
-    dataset = open_dataset(ref, episode=args.episode, download_videos=False)
-    fps = float(getattr(dataset, "fps", 30) or 30)
-    table = dataset.hf_dataset
+    local_loaded = load_local_episode_table(ref.root, args.episode)
+    if local_loaded is not None:
+        source_info, fps, table = local_loaded
+        validate_raw_state_metadata(source_info)
+        if getattr(args, "gripper_retarget", None) == "physical-width":
+            from handumi.dataset.gripper import require_physical_width
+            require_physical_width(handumi_metadata(source_info))
+        _reject_joint_level_dataset(source_info)
+    else:
+        source_info = ensure_metadata(ref)
+        validate_raw_state_metadata(source_info)
+        if getattr(args, "gripper_retarget", None) == "physical-width":
+            from handumi.dataset.gripper import require_physical_width
+            require_physical_width(handumi_metadata(source_info))
+        _reject_joint_level_dataset(source_info)
+        dataset = open_dataset(ref, episode=args.episode, download_videos=False)
+        fps = float(getattr(dataset, "fps", 30) or 30)
+        table = dataset.hf_dataset
     if args.source not in table.column_names:
         raise ValueError(f"Dataset has no {args.source!r} feature.")
     states = _column_float32(table, args.source)
@@ -516,7 +555,7 @@ def _resolved_controller_device(
     args: argparse.Namespace,
     source_info: dict[str, object],
 ) -> str:
-    """优先使用显式设备参数，其次读取录制设备，旧数据沿用默认设备。"""
+    """依次使用显式设备、可信工具快照、录制设备和旧数据默认值。"""
     if args.controller_device is not None:
         snapshot = _metadata_tcp_snapshot(source_info)
         if snapshot is not None and _is_trusted_tcp_snapshot(snapshot):
@@ -527,6 +566,9 @@ def _resolved_controller_device(
                     f"the identity-bound dataset snapshot ({recorded_device!r})."
                 )
         return str(args.controller_device)
+    snapshot = _metadata_tcp_snapshot(source_info)
+    if snapshot is not None and _is_trusted_tcp_snapshot(snapshot):
+        return str(snapshot["tracking_device"])
     recorded = handumi_metadata(source_info).get("recording_device")
     if recorded in ("pico", "meta", "vive"):
         return str(recorded)
@@ -557,7 +599,7 @@ def _metadata_tcp_calibration(
     if _is_trusted_tcp_snapshot(snapshot):
         source = (
             "dataset robot-tool snapshot "
-            f"{identity['source_robot']}/{identity['tracking_device']} "
+            f"{identity['source_robot'] or snapshot.get('source_tool', 'unknown')}/{identity['tracking_device']} "
             f"gripper={identity['source_gripper']} "
             f"mount={identity['controller_mount']} sha256={sha256}"
         )
@@ -704,6 +746,55 @@ def _resolved_tcp_calibration(
         controller_mount=configured_mount or "unknown",
         trusted_dataset_snapshot=False,
     )
+
+
+def select_source_tcp(
+    args: argparse.Namespace, source_info: dict[str, object], *, robot: str,
+    require_tool_frame: bool = False,
+) -> TcpCalibrationSelection:
+    """按录制身份和有效覆盖选择源 TCP 标定，必要时拒绝通用设备外参。"""
+    controller_device = _resolved_controller_device(args, source_info)
+    source_robot = _source_robot_from_metadata(
+        source_info,
+        fallback=robot,
+    )
+    source_config = None
+    try:
+        source_config = load_robot_config(source_robot)
+    except (TypeError, ValueError) as exc:
+        snapshot = _metadata_tcp_snapshot(source_info)
+        can_replay_without_profile = (
+            args.controller_tcp_calibration is not None
+            or bool(getattr(args, "use_dataset_tcp_calibration", False))
+            or (snapshot is not None and _is_trusted_tcp_snapshot(snapshot))
+        )
+        if not can_replay_without_profile:
+            raise SystemExit(
+                f"Cannot resolve source robot-tool calibration: {exc}"
+            ) from exc
+
+    tcp_selection = _resolved_tcp_calibration(
+        args,
+        source_info,
+        robot=source_robot,
+        controller_device=controller_device,
+        configured_path=(
+            source_config.controller_tcp_calibrations.get(controller_device)
+            if source_config is not None
+            else None
+        ),
+        configured_gripper=(
+            source_config.handumi_gripper if source_config is not None else None
+        ),
+        configured_mount=(
+            source_config.handumi_controller_mount
+            if source_config is not None
+            else None
+        ),
+    )
+    if require_tool_frame and tcp_selection.source.startswith("legacy device fallback"):
+        raise SystemExit("absolute-tcp requires a dataset, configured, or explicit controller-to-TCP calibration; a legacy device fallback cannot establish the source tool frame.")
+    return tcp_selection
 
 
 def _deployment_npz_entries(calibration) -> dict[str, np.ndarray]:
@@ -1057,6 +1148,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     controller_device = _resolved_controller_device(args, source_info)
     requested_retarget_mode = str(args.retarget_mode)
     retarget_mode = _resolved_retarget_mode(args, source_info)
+    episode_relative = args.start_reference == "episode-relative"
     if retarget_mode == "absolute-tcp" and args.raw_controller_debug:
         raise SystemExit("absolute-tcp requires calibrated TCP poses, not raw controller debug.")
     if (retarget_mode == "absolute-tcp" and
@@ -1103,46 +1195,9 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         tcp_selection = None
         tcp_diagnostics: dict[str, np.ndarray] = {}
     else:
-        source_robot = _source_robot_from_metadata(
-            source_info,
-            fallback=args.robot,
+        tcp_selection = select_source_tcp(
+            args, source_info, robot=args.robot, require_tool_frame=retarget_mode == "absolute-tcp"
         )
-        source_config = None
-        try:
-            source_config = load_robot_config(source_robot)
-        except (TypeError, ValueError) as exc:
-            snapshot = _metadata_tcp_snapshot(source_info)
-            can_replay_without_profile = (
-                args.controller_tcp_calibration is not None
-                or bool(getattr(args, "use_dataset_tcp_calibration", False))
-                or (snapshot is not None and _is_trusted_tcp_snapshot(snapshot))
-            )
-            if not can_replay_without_profile:
-                raise SystemExit(
-                    f"Cannot resolve source robot-tool calibration: {exc}"
-                ) from exc
-
-        tcp_selection = _resolved_tcp_calibration(
-            args,
-            source_info,
-            robot=source_robot,
-            controller_device=controller_device,
-            configured_path=(
-                source_config.controller_tcp_calibrations.get(controller_device)
-                if source_config is not None
-                else None
-            ),
-            configured_gripper=(
-                source_config.handumi_gripper if source_config is not None else None
-            ),
-            configured_mount=(
-                source_config.handumi_controller_mount
-                if source_config is not None
-                else None
-            ),
-        )
-        if retarget_mode == "absolute-tcp" and tcp_selection.source.startswith("legacy device fallback"):
-            raise SystemExit("absolute-tcp requires a dataset, configured, or explicit controller-to-TCP calibration; a legacy device fallback cannot establish the source tool frame.")
         (
             states_for_retarget,
             raw_left_controller_arr,
@@ -1244,6 +1299,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     left_achieved: list[np.ndarray] = []
     right_achieved: list[np.ndarray] = []
     home_left_pose7, home_right_pose7 = solver.fk_pose7(q)
+    home_right_ee = home_right_pose7
     first_left_pose7, first_right_pose7 = raw_state_pose7_pair(
         states_for_retarget[frame_indices[0]]
     )
@@ -1251,11 +1307,13 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     left_adapter = None
     right_adapter = None
     robot_from_table = None
+    target_robot_from_table = None
     deployment_calibration = None
     robot_tcp = None
     left_tool_adapter = None
     right_tool_adapter = None
     initial_solve_count = 0
+    initial_fidelity_exceeded = False
     initial_max_position_error_m = 0.0
     initial_max_rotation_error_deg = 0.0
     if retarget_mode == "anchored":
@@ -1303,6 +1361,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 simulation_fallback=lambda: estimate_dataset_deployment(args),
             )
         robot_from_table = deployment_calibration.pose7
+        target_robot_from_table = robot_from_table
         print_deployment_calibration(deployment_calibration)
         print(
             "[replay] robot_from_table: "
@@ -1318,6 +1377,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 args.robot,
                 {side: runtime.config.arms[side] for side in runtime.arms},
                 explicit_path=getattr(args, "robot_tcp_calibration", None),
+                rig_config=args.rig_config,
             )
             print(f"[replay] robot TCP: {robot_tcp.path} sha256={robot_tcp.sha256} verified={robot_tcp.verified}")
             if hasattr(args, "_placement_context"):
@@ -1369,6 +1429,13 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             robot_tcp.target_ee("right", first_right_target)
             if robot_tcp is not None and "right" in runtime.arms else first_right_target
         )
+        if episode_relative:
+            # 只将目标轨迹刚性对齐到 HOME，底座和场景仍使用原桌面标定。
+            _require_finite_frame(frame_indices[0], "episode start flange", home_right_ee, first_right_ee)
+            home_from_start = pose_mul(home_right_ee, pose_inv(first_right_ee))
+            target_robot_from_table = pose_mul(home_from_start, robot_from_table)
+
+    if robot_from_table is not None and not episode_relative:
         initial_solver = runtime.solver_cls(
             config=replace(cfg, max_joint_delta=None),
             locked_joint_indices=locked_joint_indices,
@@ -1427,23 +1494,32 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             if (initial_max_position_error_m <= args.initial_position_tolerance_m
                     and (robot_tcp is None or initial_max_rotation_error_deg <= args.max_ik_rotation_error_deg)):
                 break
-        if (initial_max_position_error_m > args.initial_position_tolerance_m
-                or (robot_tcp is not None and initial_max_rotation_error_deg > args.max_ik_rotation_error_deg)):
+        initial_fidelity_exceeded = (
+            initial_max_position_error_m > args.initial_position_tolerance_m
+            or (robot_tcp is not None and initial_max_rotation_error_deg > args.max_ik_rotation_error_deg)
+        )
+        allow_initial_error = robot_tcp is not None and getattr(args, "allow_initial_tcp_error", False)
+        if initial_fidelity_exceeded and not allow_initial_error:
+            limits = f"{args.initial_position_tolerance_m * 100:.2f} cm"
+            guidance = "Check robot_from_table and robot reachability."
+            if robot_tcp is not None:
+                limits += f" and {args.max_ik_rotation_error_deg:.2f} deg"
+                guidance += (
+                    " Check that the robot TCP calibration (--robot-tcp-calibration) "
+                    "uses the recorded TCP axis convention."
+                )
+            else:
+                guidance += " Raise --initial-position-tolerance-m for visualization if needed."
             raise SystemExit(
-                "Unable to prepare replay start pose: maximum TCP position and rotation errors "
-                f"are {initial_max_position_error_m * 100:.2f} cm and {initial_max_rotation_error_deg:.2f} deg after "
-                f"{initial_solve_count} IK iterations. Check robot_from_table, TCP "
-                "calibration, or robot reachability. Pass a dataset-specific "
-                "--deployment-calibration or raise --initial-position-tolerance-m "
-                "to visualize; use --retarget-mode local-relative when morphology "
-                "adaptation is acceptable."
+                f"{INITIAL_FIDELITY_FAILURE} frame {frame_indices[0]} maximum TCP "
+                f"position and rotation errors are {initial_max_position_error_m * 100:.2f} cm "
+                f"and {initial_max_rotation_error_deg:.2f} deg after {initial_solve_count} IK iterations "
+                f"(required: {limits}). {guidance}"
             )
 
     start = time.perf_counter()
-    # 关键帧之间保留每个原始帧，误差或碰撞不达标时重算局部轨迹。
-    keyframe_end = -1
-    keyframe_q = None
     for selected_index, frame_index in enumerate(frame_indices):
+        episode_home_frame = episode_relative and selected_index == 0
         placement_score = getattr(args, "_placement_score", None)
         if placement_score is not None:
             placement_score.start_frame(int(frame_index), len(frame_indices))
@@ -1452,6 +1528,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         previous_q = q.copy()
         state = states_for_retarget[frame_index]
         raw_left, raw_right = raw_state_pose7_pair(state)
+        validate_candidate_with_retry = collision_checker is not None and not episode_home_frame
         if retarget_mode == "anchored":
             if anchors is None:
                 raise RuntimeError("Anchored retarget mode was not initialized.")
@@ -1461,13 +1538,17 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 left_pose=(left_pose7[:3], left_pose7[3:7]),
                 right_pose=(right_pose7[:3], right_pose7[3:7]),
             )
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
+            if not validate_candidate_with_retry:
+                fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
+        elif episode_home_frame:
+            left_pose7, right_pose7 = home_left_pose7.copy(), home_right_pose7.copy()
+            fk_left_pose7, fk_right_pose7 = left_pose7, right_pose7
         elif retarget_mode in {"absolute-table", "absolute-tcp"}:
-            if robot_from_table is None:
+            if target_robot_from_table is None:
                 raise RuntimeError("Absolute table retarget mode was not initialized.")
             left_pose7, right_pose7 = absolute_table_robot_target_pose7(
                 state,
-                robot_from_table,
+                target_robot_from_table,
                 left_tool_adapter_pose7=left_tool_adapter,
                 right_tool_adapter_pose7=right_tool_adapter,
             )
@@ -1478,37 +1559,22 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             if robot_tcp is not None:
                 _require_finite_frame(frame_index, "TCP target", left_pose7, right_pose7, left_ee, right_ee)
             if robot_tcp is None or selected_index != 0:
-                if args.robot == "rm75b" and retarget_mode == "absolute-tcp":
-                    if selected_index > keyframe_end:
-                        keyframe_end = min(selected_index + 4, len(frame_indices) - 1)
-                        future_state = states_for_retarget[frame_indices[keyframe_end]]
-                        future_left, future_right = absolute_table_robot_target_pose7(
-                            future_state, robot_from_table,
-                            left_tool_adapter_pose7=left_tool_adapter,
-                            right_tool_adapter_pose7=right_tool_adapter,
-                        )
-                        if "left" in runtime.arms:
-                            future_left = robot_tcp.target_ee("left", future_left)
-                        if "right" in runtime.arms:
-                            future_right = robot_tcp.target_ee("right", future_right)
-                        keyframe_q = solver.ik(
-                            q, left_pose=(future_left[:3], future_left[3:7]),
-                            right_pose=(future_right[:3], future_right[3:7]),
-                        )
-                    q = q + (keyframe_q - q) / (keyframe_end - selected_index + 1)
-                else:
-                    q = solver.ik(
-                        q,
-                        left_pose=(left_ee[:3], left_ee[3:7]),
-                        right_pose=(right_ee[:3], right_ee[3:7]),
-                    )
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
-            if robot_tcp is not None:
-                _require_finite_frame(frame_index, "IK joint or FK", q, fk_left_pose7, fk_right_pose7)
-                if "left" in runtime.arms:
-                    fk_left_pose7 = robot_tcp.achieved_tcp("left", fk_left_pose7)
-                if "right" in runtime.arms:
-                    fk_right_pose7 = robot_tcp.achieved_tcp("right", fk_right_pose7)
+                q = solver.ik(
+                    q,
+                    left_pose=(left_ee[:3], left_ee[3:7]),
+                    right_pose=(right_ee[:3], right_ee[3:7]),
+                )
+            if validate_candidate_with_retry:
+                if robot_tcp is not None:
+                    _require_finite_frame(frame_index, "IK joint", q)
+            else:
+                fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
+                if robot_tcp is not None:
+                    _require_finite_frame(frame_index, "IK joint or FK", q, fk_left_pose7, fk_right_pose7)
+                    if "left" in runtime.arms:
+                        fk_left_pose7 = robot_tcp.achieved_tcp("left", fk_left_pose7)
+                    if "right" in runtime.arms:
+                        fk_right_pose7 = robot_tcp.achieved_tcp("right", fk_right_pose7)
         elif selected_index == 0:
             left_pose7 = home_left_pose7.copy()
             right_pose7 = home_right_pose7.copy()
@@ -1552,13 +1618,15 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 left_pose=(left_pose7[:3], left_pose7[3:7]),
                 right_pose=(right_pose7[:3], right_pose7[3:7]),
             )
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
+            if not validate_candidate_with_retry:
+                fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
         # Keep the legacy rollout pose pair neutral for a nonexistent arm;
         # only declared arms participate in IK, errors, and dataset columns.
-        if "left" not in runtime.arms:
-            left_pose7 = fk_left_pose7.copy()
-        if "right" not in runtime.arms:
-            right_pose7 = fk_right_pose7.copy()
+        if not validate_candidate_with_retry:
+            if "left" not in runtime.arms:
+                left_pose7 = fk_left_pose7.copy()
+            if "right" not in runtime.arms:
+                right_pose7 = fk_right_pose7.copy()
         opening = None
         if gripper_openings is not None:
             opening = gripper_openings[frame_index]
@@ -1566,7 +1634,8 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 q,
                 {"left": float(opening[0]), "right": float(opening[1])},
             )
-        if collision_checker is not None:
+        last_assessed: list[Any] = [None, None, None]
+        if validate_candidate_with_retry:
             from handumi.robots.self_collision import retry_checked_candidate
 
             retry_left = (left_ee if retarget_mode in {"absolute-table", "absolute-tcp"}
@@ -1582,6 +1651,9 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                         actual_left = robot_tcp.achieved_tcp("left", actual_left)
                     if "right" in runtime.arms:
                         actual_right = robot_tcp.achieved_tcp("right", actual_right)
+                last_assessed[0] = np.asarray(candidate, dtype=np.float32).copy()
+                last_assessed[1] = actual_left
+                last_assessed[2] = actual_right
                 values = pose_error_arrays(
                     left_pose7[None], right_pose7[None],
                     actual_left[None], actual_right[None],
@@ -1605,7 +1677,6 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 )
                 return candidate
 
-            interpolated_q = q.copy()
             q = retry_checked_candidate(
                 solver=solver, checker=collision_checker, previous=previous_q,
                 candidate=q, left_pose=(retry_left[:3], retry_left[3:7]),
@@ -1617,21 +1688,28 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                     preserve_gripper_opening if gripper_openings is not None else None
                 ),
             )
-            if not np.array_equal(interpolated_q, q):
-                keyframe_end = -1
-            if args.robot == "rm75b" and retarget_mode == "absolute-tcp":
-                lower = np.asarray(runtime.robot.joints.lower_limits)
-                upper = np.asarray(runtime.robot.joints.upper_limits)
-                if (np.any(q < lower - 1e-6) or np.any(q > upper + 1e-6)
-                        or (selected_index and cfg.max_joint_delta is not None
-                            and np.any(np.abs(q - previous_q) > cfg.max_joint_delta + 1e-6))):
-                    raise SystemExit(f"Joint constraint exceeded: frame {int(frame_index)}")
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
-            if robot_tcp is not None:
-                if "left" in runtime.arms:
-                    fk_left_pose7 = robot_tcp.achieved_tcp("left", fk_left_pose7)
-                if "right" in runtime.arms:
-                    fk_right_pose7 = robot_tcp.achieved_tcp("right", fk_right_pose7)
+        if robot_tcp is not None:
+            _require_finite_frame(frame_index, "output joint", q)
+        if episode_relative or (validate_candidate_with_retry and args.robot == "rm75b" and robot_tcp is not None):
+            lower = np.asarray(runtime.robot.joints.lower_limits)
+            upper = np.asarray(runtime.robot.joints.upper_limits)
+            if (np.any(q < lower - 1e-6) or np.any(q > upper + 1e-6)
+                    or (selected_index and cfg.max_joint_delta is not None
+                        and np.any(np.abs(q - previous_q) > cfg.max_joint_delta + 1e-6))):
+                raise SystemExit(f"Joint constraint exceeded: frame {int(frame_index)}")
+        if episode_home_frame and collision_checker is not None:
+            # 按本帧夹爪开度检查 HOME，碰撞时直接拒绝这段起点。
+            require_clear(collision_checker.check_pose(q), phase="episode HOME", frame=int(frame_index))
+        if validate_candidate_with_retry:
+            if last_assessed[0] is not None and np.array_equal(last_assessed[0], q):
+                fk_left_pose7, fk_right_pose7 = last_assessed[1], last_assessed[2]
+            else:
+                fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
+                if robot_tcp is not None:
+                    if "left" in runtime.arms:
+                        fk_left_pose7 = robot_tcp.achieved_tcp("left", fk_left_pose7)
+                    if "right" in runtime.arms:
+                        fk_right_pose7 = robot_tcp.achieved_tcp("right", fk_right_pose7)
             if "left" not in runtime.arms:
                 left_pose7 = fk_left_pose7.copy()
             if "right" not in runtime.arms:
@@ -1653,8 +1731,6 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                             ),
                             phase="approach", frame=approach_index,
                         )
-        if robot_tcp is not None:
-            _require_finite_frame(frame_index, "output joint", q)
         if (getattr(args, "_placement_require_fidelity", False)
                 and collision_checker is None and robot_tcp is not None):
             # 无碰撞重试器的机器人仍在该帧完整求解后拒绝精度失败候选。
@@ -1760,7 +1836,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     if retarget_mode in {"absolute-table", "absolute-tcp"}:
         print(
             "[replay] start prepared: "
-            f"iterations={initial_solve_count} "
+            f"reference={args.start_reference} iterations={initial_solve_count} "
             f"pos_max={initial_max_position_error_m * 100:.2f}cm "
             f"rot_max={initial_max_rotation_error_deg:.2f}deg "
             f"orientation={args.absolute_orientation}"
@@ -1789,7 +1865,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             f"rotation {all_rot_err.max():.2f}deg > "
             f"{args.max_ik_rotation_error_deg:.2f}deg"
         )
-    if violations:
+    if violations and (args.strict_ik or getattr(args, "report_ik_fidelity_warning", True)):
         message = "IK fidelity threshold exceeded: " + "; ".join(violations)
         if robot_tcp is not None:
             frame_errors = []
@@ -1912,6 +1988,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         "max_ik_position_error_m": np.asarray([args.max_ik_position_error_m]),
         "max_ik_rotation_error_deg": np.asarray([args.max_ik_rotation_error_deg]),
         "initial_position_tolerance_m": np.asarray([args.initial_position_tolerance_m]),
+        "initial_fidelity_exceeded": np.asarray([initial_fidelity_exceeded]),
         "left_tool_adapter_pose7": np.asarray(
             [left_tool_adapter] if left_tool_adapter is not None else [],
             dtype=np.float32,
@@ -1921,6 +1998,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             dtype=np.float32,
         ),
         "absolute_orientation": np.asarray([args.absolute_orientation]),
+        "start_reference": np.asarray([args.start_reference]),
         "initial_solve_iterations": np.asarray(
             [initial_solve_count], dtype=np.int64
         ),
@@ -2270,6 +2348,32 @@ def _prepare_all_headless(args: argparse.Namespace) -> tuple[dict | None, dict[i
         scheduler.close()
 
 
+def _print_viewer_urls(port: int) -> None:
+    """按实际监听端口打印本机和各网卡的 IPv4 回放地址。"""
+    print(f"[replay] viewer: http://localhost:{port}", flush=True)
+    try:
+        from psutil import net_if_addrs
+
+        interfaces = net_if_addrs()
+    except (ImportError, OSError):
+        interfaces = {}
+
+    addresses = {
+        IPv4Address(entry.address)
+        for entries in interfaces.values()
+        for entry in entries
+        if entry.family == AF_INET
+    }
+    lan_addresses = sorted(
+        address for address in addresses
+        if not address.is_loopback and not address.is_unspecified
+    )
+    for address in lan_addresses:
+        print(f"[replay] LAN viewer: http://{address}:{port}", flush=True)
+    if not lan_addresses:
+        print("[replay] LAN viewer: no IPv4 address detected", flush=True)
+
+
 def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> None:
     """显示回放窗口，允许选择 episode 并在加载失败时保留当前回放。"""
     import viser
@@ -2286,7 +2390,7 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
     )
     active_episode = int(args.episode)
     episode_count = int(source_info.get("total_episodes", active_episode + 1))
-    server = viser.ViserServer(port=args.port)
+    server = viser.ViserServer(host="0.0.0.0", port=args.port)
     episode_picker = server.gui.add_dropdown(
         "Episode",
         options=tuple(str(i) for i in range(episode_count)),
@@ -2295,8 +2399,11 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
         hint="编号从 0 开始；切换时沿用当前机器人、标定与 IK 设置。",
         order=-10,
     )
+    start_label = ""
+    if args.retarget_mode == "absolute-tcp":
+        start_label = " · 首帧对齐 HOME" if args.start_reference == "episode-relative" else " · 桌面绝对起点"
     status = server.gui.add_markdown(
-        f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧", order=-9,
+        f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧{start_label}", order=-9,
     )
     curve = None
     if "gripper_normalized" in rollout:
@@ -2402,8 +2509,9 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
                 for side in runtime.active_sides
             )
 
-    draw(0)
-    print(f"[replay] viewer: http://localhost:{server.get_port()}")
+    with server.atomic():
+        draw(0)
+    _print_viewer_urls(server.get_port())
     current = 0
     failure_status = None
     try:
@@ -2509,18 +2617,21 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
             progress_label = "按需处理" if getattr(args, "prepare_mode", "background") == "off" else "后台处理"
             progress = f"{progress_label} **{len(scheduler.completed)}/{episode_count}** · 失败 **{len(scheduler.failures)}**"
             if failure_status is not None:
-                status.content = failure_status + "\n\n" + progress
+                next_status = failure_status + "\n\n" + progress
             elif pending_episode is not None:
-                status.content = f"正在准备 Episode **{pending_episode}**，继续播放 **{active_episode}**。\n\n" + progress
+                next_status = f"正在准备 Episode **{pending_episode}**，继续播放 **{active_episode}**。\n\n" + progress
             else:
-                status.content = f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧\n\n" + progress
+                next_status = f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧{start_label}\n\n" + progress
             if play.value:
                 current = (current + 1) % total_frames
-                frame.value = current
             else:
                 current = min(max(int(frame.value), 0), total_frames - 1)
+            # 同一帧内的所有关节与界面更新打包原子发送，避免浏览器渲染半更新的撕裂姿态。
+            with server.atomic():
+                if status.content != next_status:
+                    status.content = next_status
                 frame.value = current
-            draw(current)
+                draw(current)
             time.sleep(1.0 / 30.0)
     finally:
         scheduler.close()
@@ -2528,10 +2639,11 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
 
 
 def main() -> None:
+    """解析回放命令，检查本地录制输入并准备仿真轨迹。"""
     raw_argv = list(sys.argv[1:])
     show_advanced = "--help-advanced" in raw_argv
     raw_argv = [value for value in raw_argv if value != "--help-advanced"]
-    parser = build_parser(show_advanced=show_advanced)
+    parser = build_parser(show_advanced=show_advanced, public=True)
     if show_advanced:
         parser.print_help()
         return
@@ -2545,10 +2657,23 @@ def main() -> None:
         parser.error(str(exc))
     args.repo_id = selection.repo_id
     args.dataset_root = selection.root
-    from handumi.scripts.replay.replay_deployment import select_saved_dataset_placement
-
-    select_saved_dataset_placement(args)
+    if not args.dry_run:
+        try:
+            if selection.local:
+                info = load_info(selection.root)
+                if int(info.get("total_episodes", 0)) <= 0:
+                    parser.error(f"Local dataset {selection.root} contains no recorded episodes.")
+            else:
+                info = ensure_metadata(DatasetRef.from_repo_id(args.repo_id, root=args.dataset_root, revision=args.revision))
+            check_local_tcp_input(args, info)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            parser.error(f"Missing local dataset metadata at {info_path(selection.root)}.")
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
     resolve_replay_options(args)
+    start_reference_line = (
+        f"  Start reference: {args.start_reference}\n" if args.retarget_mode == "absolute-tcp" else ""
+    )
     print(
         "Replay plan\n"
         f"  Dataset: {selection.root}\n"
@@ -2556,6 +2681,7 @@ def main() -> None:
         f"  Episode: {args.episode}\n"
         f"  Robot profile: {args.robot}\n"
         f"  Retargeting: {args.retarget_mode}\n"
+        f"{start_reference_line}"
         f"  Base placement: {args.base_placement}\n"
         f"  Placement file: {getattr(getattr(args, 'deployment_selection', None), 'path', None) or args.deployment_calibration or 'automatic'}\n"
         f"  Deployment profile: {args.deployment_profile}"
@@ -2582,22 +2708,8 @@ def main() -> None:
         raise ValueError("--table-clearance-warning-m must be > 0.")
     from handumi.scripts.replay.replay_prepare import prepare_episode
 
-    dataset_placement = args.base_placement == "dataset-xy-yaw"
-    if dataset_placement:
-        from handumi.scripts.replay.replay_dataset_placement import (
-            PrefixObserver,
-            resolve_dataset_placement,
-            write_evaluation_report,
-        )
-
-        args.strict_ik = True
-        args.deployment_selection = resolve_dataset_placement(args)
-        args._dataset_evaluation_results = {}
-
     if args.headless and args.prepare_mode == "all":
         rollout, failures = _prepare_all_headless(args)
-        if dataset_placement:
-            write_evaluation_report(args, failures)
         if failures:
             raise SystemExit(f"Preparation failed for {len(failures)} episode(s).")
         if rollout is None:
@@ -2606,53 +2718,24 @@ def main() -> None:
         return
 
     initial_failure = None
-    if dataset_placement:
-        args._placement_score = PrefixObserver()
     try:
         rollout = prepare_episode(args)
     except (Exception, SystemExit) as exc:
-        if dataset_placement:
-            observer = args._placement_score
-            args._dataset_evaluation_results[args.episode] = {
-                "prefix_frames": observer.prefix, "total_frames": observer.total_frames,
-                "solve_identity": observer.identity_key,
-                "first_failed_frame": (observer.failed_frame if observer.failed_frame is not None else observer.current_frame),
-            }
         if args.prepare_mode != "all":
-            if dataset_placement:
-                write_evaluation_report(args, {args.episode: str(exc)}, completed=[args.episode])
             raise
         initial_failure = str(exc)
         print(f"[replay] episode {args.episode} failed: {initial_failure}")
         rollout = None
-    if dataset_placement and rollout is not None:
-        observer = args._placement_score
-        args._dataset_evaluation_results[args.episode] = {
-            "prefix_frames": observer.prefix, "total_frames": observer.total_frames,
-            "solve_identity": observer.identity_key,
-            "first_failed_frame": observer.failed_frame,
-            "max_position_error_m": float(max(np.max(rollout["left_pos_error_m"]), np.max(rollout["right_pos_error_m"]))),
-            "max_rotation_error_deg": float(max(np.max(rollout["left_rot_error_deg"]), np.max(rollout["right_rot_error_deg"]))),
-        }
     if args.prepare_mode == "all":
         failures = _prepare_all_episodes(args, initial_failure=initial_failure)
-        if dataset_placement:
-            write_evaluation_report(args, failures)
-        if args.headless and failures:
-            raise SystemExit(f"Preparation failed for {len(failures)} episode(s).")
-        if rollout is None and not args.headless:
-            info = ensure_metadata(DatasetRef.from_repo_id(args.repo_id, root=args.dataset_root, revision=args.revision))
+        if rollout is None:
             usable = [index for index in range(int(info.get("total_episodes", 0))) if index not in failures]
             if not usable:
                 raise SystemExit("No episode could be prepared.")
             args.episode = usable[0]
             rollout = prepare_episode(args)
-    elif dataset_placement:
-        write_evaluation_report(args, {}, completed=[args.episode])
-    if rollout is not None:
-        save_rollout(args, rollout)
+    save_rollout(args, rollout)
     if not args.headless:
-        assert rollout is not None
         show_viewer(args, rollout)
 
 

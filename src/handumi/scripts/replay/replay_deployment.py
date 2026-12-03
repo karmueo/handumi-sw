@@ -12,6 +12,7 @@ import yaml
 
 from handumi.calibration.deployment import load_deployment_calibration
 from handumi.calibration.simulation_placement import fit_simulation_placement
+from handumi.config import DEFAULT_RIG_CONFIG
 
 
 def select_saved_dataset_placement(args, *, allow_explicit: bool = False) -> bool:
@@ -22,7 +23,6 @@ def select_saved_dataset_placement(args, *, allow_explicit: bool = False) -> boo
     回放原有的显式搜索与刷新流程由其入口自行执行。布局无效时抛出错误。
     """
     from handumi.calibration.deployment import local_calibration_path
-    from handumi.config import DEFAULT_RIG_CONFIG
 
     robot = getattr(args, "robot", None) or getattr(args, "embodiment", None)
     root = getattr(args, "dataset_root", None) or getattr(args, "root", None)
@@ -93,8 +93,12 @@ def estimate_dataset_deployment(args):
     home_poses = {side: mat_to_pose7(model.get_transform(arm.ee_link))
                   for side, arm in runtime.config.arms.items()}
     if args.retarget_mode == "absolute-tcp":
-        tool = load_robot_tcp_calibration(args.robot, runtime.config.arms,
-                                         explicit_path=args.robot_tcp_calibration)
+        tool = load_robot_tcp_calibration(
+            args.robot,
+            runtime.config.arms,
+            explicit_path=args.robot_tcp_calibration,
+            rig_config=getattr(args, "rig_config", None) or DEFAULT_RIG_CONFIG,
+        )
         home_poses = {side: tool.achieved_tcp(side, pose) for side, pose in home_poses.items()}
     device = replay._resolved_controller_device(args, info)  # 与正式求解相同的设备和 TCP 来源。
     source = _source_calibration(args, info, device)

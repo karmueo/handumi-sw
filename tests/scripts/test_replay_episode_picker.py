@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from socket import AF_INET, AF_INET6
 from types import SimpleNamespace
 
 import numpy as np
+import psutil
 import pytest
 import viser
 import viser.extras
@@ -42,6 +45,22 @@ def viewer(monkeypatch, tmp_path):
     """使用真实可视化控件，替换模型和数据以隔离窗口切换行为。"""
     server = viser.ViserServer(port=0, verbose=False)
     controls, nodes, configurations = {}, {}, []
+    atomic_depth = 0
+    original_atomic = server.atomic
+
+    @contextmanager
+    def tracked_atomic():
+        """记录原子发送块嵌套深度，确保逐帧姿态更新不会拆包。"""
+        nonlocal atomic_depth
+        atomic_depth += 1
+        try:
+            with original_atomic():
+                yield
+        finally:
+            atomic_depth -= 1
+
+    monkeypatch.setattr(server, "atomic", tracked_atomic)
+    server_options = {}
     stopped = False
     stop_server = server.stop
 
@@ -93,13 +112,21 @@ def viewer(monkeypatch, tmp_path):
     monkeypatch.setattr(replay, "ensure_metadata", lambda ref: {"total_episodes": 3})
     monkeypatch.setattr(replay, "_render_task_scene", lambda *args, **kwargs: None)
     monkeypatch.setattr(replay, "_render_table", lambda *args, **kwargs: None)
-    monkeypatch.setattr(viser, "ViserServer", lambda **kwargs: server)
+    def start_server(**kwargs):
+        """记录回放请求的监听配置，并使用已启动的测试服务。"""
+        server_options.update(kwargs)
+        return server
+
+    def update_cfg(q):
+        """验证每次刷新机器人姿态都处于 atomic 批次内。"""
+        assert atomic_depth > 0
+        configurations.append(np.asarray(q).copy())
+
+    monkeypatch.setattr(viser, "ViserServer", start_server)
     monkeypatch.setattr(
         viser.extras,
         "ViserUrdf",
-        lambda *args, **kwargs: SimpleNamespace(
-            update_cfg=lambda q: configurations.append(np.asarray(q).copy())
-        ),
+        lambda *args, **kwargs: SimpleNamespace(update_cfg=update_cfg),
     )
     monkeypatch.setattr(
         gripper_curve,
@@ -168,8 +195,57 @@ def viewer(monkeypatch, tmp_path):
         controls=controls,
         nodes=nodes,
         configurations=configurations,
+        server=server,
+        server_options=server_options,
     )
     stop()
+
+
+@pytest.mark.parametrize("address_lookup_fails", [False, True])
+def test_viewer_prints_local_and_lan_addresses(
+    viewer, monkeypatch, capsys, address_lookup_fails
+):
+    """默认对局域网开放，使用实际端口打印地址，枚举失败时仍可回放。"""
+
+    def interface_addresses():
+        """模拟双网卡环境，含重复地址和不能作为 IPv4 访问地址的条目。"""
+        if address_lookup_fails:
+            raise OSError("unable to enumerate interfaces")
+        return {
+            "lo": [SimpleNamespace(family=AF_INET, address="127.0.0.1")],
+            "eth0": [
+                SimpleNamespace(family=AF_INET, address="192.168.20.8"),
+                SimpleNamespace(family=AF_INET6, address="fe80::1"),
+            ],
+            "wlan0": [
+                SimpleNamespace(family=AF_INET, address="10.0.0.4"),
+                SimpleNamespace(family=AF_INET, address="192.168.20.8"),
+                SimpleNamespace(family=AF_INET, address="0.0.0.0"),
+            ],
+        }
+
+    def stop_on_first_frame(_seconds):
+        """窗口启动并打印地址后退出。"""
+        raise StopViewer
+
+    monkeypatch.setattr(psutil, "net_if_addrs", interface_addresses)
+    monkeypatch.setattr(viewer.server, "get_port", lambda: 8081)
+    monkeypatch.setattr(replay, "time", SimpleNamespace(sleep=stop_on_first_frame))
+
+    with pytest.raises(StopViewer):
+        replay.show_viewer(viewer.args, _rollout(0, 4))
+
+    output = capsys.readouterr().out
+    assert viewer.server_options == {"host": "0.0.0.0", "port": 8080}
+    assert "[replay] viewer: http://localhost:8081" in output
+    if address_lookup_fails:
+        assert "[replay] LAN viewer: no IPv4 address detected" in output
+    else:
+        assert output.count("[replay] LAN viewer: http://192.168.20.8:8081") == 1
+        assert "[replay] LAN viewer: http://10.0.0.4:8081" in output
+        assert "[replay] LAN viewer: http://127.0.0.1:" not in output
+        assert "[replay] LAN viewer: http://0.0.0.0:" not in output
+        assert "fe80::1" not in output
 
 
 @pytest.mark.parametrize(

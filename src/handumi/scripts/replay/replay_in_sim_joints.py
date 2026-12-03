@@ -3,9 +3,9 @@
 
 ``handumi replay`` starts from the robot-agnostic capture and solves IK to
 reach each frame. This command starts from a dataset a previous conversion
-already solved, so no IK runs at all: the viewer shows exactly the joint
-values the dataset stores, and forward kinematics only reports where those
-joints put the TCPs.
+already solved, so no IK runs at all. The viewer renders the stored arm
+joints, and forward kinematics reports where those joints put the TCPs.
+The RM75B viewer approximates the physical gripper's opening in millimeters.
 
 That makes it the natural way to inspect what a policy will actually be
 trained on, and ``--verify`` closes the loop: it proves the stored joints are
@@ -50,8 +50,9 @@ from handumi.dataset.external_layouts import (
 from handumi.dataset.paths import repo_path
 from handumi.dataset.selection import resolve_dataset_selection
 from handumi.robots.kinematics import pose_error_arrays
-from handumi.robots.registry import EMBODIMENT_NAMES, load_embodiment
+from handumi.robots.registry import EMBODIMENT_NAMES, RobotRuntime, load_embodiment
 from handumi.robots.utils import mat_to_pose7, pose_inv, pose_mul
+from handumi.scripts.replay import ik_debug
 from handumi.scripts.replay.replay_in_sim import (
     _column_float32,
     _render_table,
@@ -61,6 +62,12 @@ from handumi.scripts.replay.replay_in_sim import (
 
 DEFAULT_OUT_DIR = Path("outputs/replay_in_sim")
 JOINT_DATASET_SUFFIX = "joints"
+# STL 零位在夹爪坐标系 Z=210 mm 截面的净宽，单位为米。
+RM75B_STL_OPEN_WIDTH_M = 0.0410961528
+# 中间标定点来自 umi-demo 源 episode 5、3 的最小归一化开度。
+RM75B_DISPLAY_OPENINGS = (0.0, 0.6496737599372864, 0.822725236415863, 1.0)
+# 同一截面的显示净宽，单位为米。首项保留原闭合姿态。
+RM75B_DISPLAY_WIDTHS_M = (RM75B_STL_OPEN_WIDTH_M - 2 * 0.018134, 0.044, 0.059, 0.082)
 
 
 def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
@@ -392,7 +399,7 @@ def source_episode_index(root: Path, episode: int) -> int | None:
 
 
 def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
-    """Expand the recorded joints and run forward kinematics over them."""
+    """展开录制关节并执行正向运动学，按需对齐逐帧 TCP 诊断。"""
     info = args.dataset_info
     external = args.external_layout
     meta = handumi_metadata(info)
@@ -407,17 +414,39 @@ def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
             "The dataset was converted for a different embodiment."
         )
 
-    selected = states if args.source == "observation.state" else actions
-    frame_indices = list(range(args.start_frame, len(selected), args.stride))
+    uses_action = args.source == "action"
+    selected = actions if uses_action else states
+    recorded_openings = getattr(args, "recorded_openings", None)
+    debug = meta.get(ik_debug.METADATA_KEY) is True
+    if debug:
+        if args.start_frame < 0 or states.shape != actions.shape:
+            raise SystemExit("IK debug replay requires a non-negative start frame and matching state/action shapes.")
+        if not uses_action:
+            # 状态列末尾缺少原始最后一帧，由最后一条 action 补齐。
+            selected = np.concatenate([states, actions[-1:]], axis=0)
+            full_openings = _full_episode_openings(args)
+            if recorded_openings is not None and full_openings is None:
+                raise SystemExit("IK debug replay is missing the final action gripper opening.")
+            recorded_openings = full_openings
+    frame_indices = np.arange(args.start_frame, len(selected), args.stride, dtype=np.int64)
     if args.max_frames is not None:
         frame_indices = frame_indices[: args.max_frames]
-    if not frame_indices:
+    if not len(frame_indices):
         raise SystemExit("No frames selected for replay.")
+
+    debug_data = {}
+    if debug:
+        debug_data = ik_debug.read_diagnostics(
+            args.dataset_root, args.episode, frames=len(states) + 1,
+            selected_frames=frame_indices + int(uses_action),
+        )
+        failures = debug_data["source_frame_indices"][ik_debug.failed_frames(debug_data)]
+        first = f", first source frame={failures[0]}" if len(failures) else ""
+        print(f"[replay-joints] DEBUG: {len(failures)}/{len(frame_indices)} selected frames exceeded TCP limits{first}")
 
     canonical = selected[frame_indices]
     if external is not None:
         canonical = to_canonical(canonical, layout=external, runtime=runtime)
-    recorded_openings = getattr(args, "recorded_openings", None)
     # 独立开度列优先于规范列中的物理宽度，确保双指与录制开度逐帧一致。
     qpos, gripper_normalized = expand_canonical_trajectory(
         canonical,
@@ -484,7 +513,7 @@ def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
         "gripper_normalized": gripper_normalized,
         "fk_left_pose7_robot_world": left_tcp,
         "fk_right_pose7_robot_world": right_tcp,
-        "frame_indices": np.asarray(frame_indices, dtype=np.int64),
+        "frame_indices": frame_indices,
         "fps": np.asarray([fps], dtype=np.float32),
         "joint_names": np.asarray(list(runtime.joint_names)),
         "canonical_names": np.asarray(layout.names),
@@ -502,6 +531,7 @@ def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
             np.asarray([pose_inv(deployment)], dtype=np.float32)
             if deployment is not None else np.empty((0, 7), dtype=np.float32)
         ),
+        **debug_data,
     }
 
 
@@ -650,6 +680,9 @@ def verify_episode(args: argparse.Namespace) -> bool:
         verification_openings = None
     report = _ik_fidelity_entry(meta, source_index)
     if report is None:
+        if meta.get(ik_debug.METADATA_KEY) is True:
+            print("[verify] FAIL: the debug dataset is missing its conversion hash.")
+            return False
         print("[verify] conversion recorded no ik_fidelity entry; skipping hash check.")
     else:
         expected_frames = int(report.get("frames", -1))
@@ -667,6 +700,10 @@ def verify_episode(args: argparse.Namespace) -> bool:
             f"[verify] {'OK  ' if match else 'FAIL'} stored joints sha256="
             f"{digest[:16]} expected={expected[:16]}"
         )
+
+    if meta.get(ik_debug.METADATA_KEY) is True:
+        print("[verify] DEBUG: checked integrity of the stored simulation trajectory.")
+        return ok
 
     source_root = args.source_dataset or default_source_dataset(
         args.dataset_root, args.robot
@@ -794,12 +831,8 @@ def _solve_source_episode(
     source_root: Path,
     source_index: int,
 ) -> dict[str, np.ndarray]:
-    """Run the TCP replay solver with the settings conversion recorded.
-
-    Reading them back rather than taking the replay defaults is what makes
-    this a comparison: a differing tolerance or orientation policy would
-    produce a different trajectory and blame the dataset for it.
-    """
+    """按转换记录的标定、起点、精度与平滑策略重算原始示教。"""
+    from handumi.scripts.replay.joint_smoothing import JOINT_SMOOTHING_VERSION, smooth_rm75b_rollout
     from handumi.scripts.replay.replay_in_sim import build_parser as build_replay_parser
     from handumi.scripts.replay.replay_in_sim import solve_episode
 
@@ -817,6 +850,7 @@ def _solve_source_episode(
     replay_args.source = str(meta.get("conversion_source", "observation.state"))
     replay_args.retarget_mode = str(meta.get("retarget_mode", "absolute-table"))
     replay_args.base_placement = str(meta.get("base_placement", "auto"))
+    replay_args.start_reference = str(meta.get("start_reference", "absolute"))
     replay_args.strict_ik = replay_args.retarget_mode == "absolute-tcp"
     replay_args.compose_source = str(meta.get("compose_source", "commanded"))
     replay_args.translation_scale = float(meta.get("translation_scale", 1.0))
@@ -842,9 +876,22 @@ def _solve_source_episode(
         if tool.get("sha256") and hashlib.sha256(tool_path.read_bytes()).hexdigest() != tool["sha256"]:
             raise SystemExit("Recorded robot TCP calibration changed since conversion.")
         replay_args.robot_tcp_calibration = tool_path
-    representation = meta.get("gripper_representation")
-    if isinstance(representation, dict) and representation.get("max_width_m"):
-        replay_args.gripper_max_width_m = float(representation["max_width_m"])
+    override = meta.get("controller_tcp_calibration_override")
+    if override:
+        source_tool = repo_path(str(override))
+        if source_tool is None or not source_tool.is_file():
+            raise SystemExit("Recorded source TCP override is not available for verification.")
+        digest = (meta.get("controller_tcp_calibration") or {}).get("sha256")
+        if digest and hashlib.sha256(source_tool.read_bytes()).hexdigest() != digest:
+            raise SystemExit("Recorded source TCP override changed since conversion.")
+        replay_args.controller_tcp_calibration = source_tool
+    if "gripper_max_width_override_m" in meta:
+        width = meta["gripper_max_width_override_m"]
+        replay_args.gripper_max_width_m = float(width) if width is not None else None
+    else:
+        representation = meta.get("gripper_representation")
+        if isinstance(representation, dict) and representation.get("max_width_m"):
+            replay_args.gripper_max_width_m = float(representation["max_width_m"])
 
     recorded = meta.get("deployment_calibration")
     if isinstance(recorded, dict):
@@ -862,7 +909,21 @@ def _solve_source_episode(
             path = repo_path(str(recorded["path"]))
             if path is not None and path.is_file():
                 replay_args.deployment_calibration = path
-    return solve_episode(replay_args)
+    smoothing = meta.get("joint_smoothing")
+    if smoothing is not None and (
+        smoothing != JOINT_SMOOTHING_VERSION
+        or replay_args.robot != "rm75b"
+        or replay_args.retarget_mode != "absolute-tcp"
+    ):
+        raise SystemExit(f"Unsupported joint smoothing for verification: {smoothing!r}")
+    rollout = solve_episode(replay_args)
+    if smoothing is not None:
+        rollout = smooth_rm75b_rollout(
+            rollout,
+            max_position_m=replay_args.max_ik_position_error_m,
+            max_rotation_deg=replay_args.max_ik_rotation_error_deg,
+        )
+    return rollout
 
 
 # ---------------------------------------------------------------------------
@@ -889,12 +950,19 @@ def save_rollout(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Pa
     return output
 
 
-def _points(pose7: np.ndarray, base: np.ndarray | None = None) -> tuple[tuple[float, float, float], ...]:
-    """将 base 下轨迹按需转换到桌面显示坐标。"""
+def _display_poses(pose7: np.ndarray, base: np.ndarray | None) -> np.ndarray:
+    """将机器人基座系下的米制位姿转换到查看器坐标系。"""
     poses = np.asarray(pose7)
     if base is not None:
         poses = np.asarray([pose_mul(base, pose) for pose in poses])
-    return tuple((float(x), float(y), float(z)) for x, y, z in poses[:, :3])
+    return poses
+
+
+def _points(pose7: np.ndarray, base: np.ndarray | None = None) -> tuple[tuple[float, float, float], ...]:
+    """返回查看器坐标系中的轨迹位置，单位为米。"""
+    return tuple(
+        (float(x), float(y), float(z)) for x, y, z in _display_poses(pose7, base)[:, :3]
+    )
 
 
 def _prepare_joint_worker(values: dict[str, Any], episode: int, refresh: bool) -> dict:
@@ -921,6 +989,86 @@ def _display_data(rollout: dict[str, np.ndarray]):
         trajectory = _points(rollout[f"fk_{side}_pose7_robot_world"], base)
         points[side] = trajectory if len(trajectory) > 1 else trajectory * 2
     return base, display, points
+
+
+class _IkDebugView:
+    """显示调试回合的目标与实际 TCP 三轴、逐帧误差及超差跳转。"""
+
+    def __init__(
+        self, server: Any, sides: tuple[str, ...], *, show_paths: bool,
+    ) -> None:
+        """创建可随回合切换复用的控件和目标轨迹节点。"""
+        self.sides = sides
+        self.status = server.gui.add_text("TCP 精度", "-", disabled=True)
+        self.jump = server.gui.add_button("跳到首个超差帧")
+        self.paths = {}
+        self.markers = {}
+        self.axes = {}
+        if show_paths:
+            server.gui.add_markdown("目标 TCP（绿球、长轴） · 实际 TCP（右红球、左蓝球、短轴）")
+            for side in sides:
+                color = (80, 220, 130)
+                self.paths[side] = server.scene.add_spline_catmull_rom(
+                    f"/traj/target_{side}", points=((0, 0, 0), (0, 0, 0)),
+                    color=color, line_width=2.0,
+                )
+                self.markers[side] = server.scene.add_icosphere(
+                    f"/target/{side}", radius=0.018, color=color,
+                )
+                self.axes[side] = (
+                    server.scene.add_frame(
+                        f"/tcp_axes/target/{side}", axes_length=0.065,
+                        axes_radius=0.0015, origin_radius=0.0, visible=False,
+                    ),
+                    server.scene.add_frame(
+                        f"/tcp_axes/actual/{side}", axes_length=0.045,
+                        axes_radius=0.002, origin_radius=0.0, visible=False,
+                    ),
+                )
+
+    def update_episode(self, rollout: dict[str, np.ndarray], base: np.ndarray | None) -> None:
+        """以当前回合的桌面变换和采样帧更新目标及超差索引。"""
+        self.rollout = rollout
+        self.failed = ik_debug.failed_frames(rollout)
+        failures = np.flatnonzero(self.failed)
+        self.first_failure = int(failures[0]) if len(failures) else None
+        self.jump.disabled = self.first_failure is None
+        self.tcp_poses = {}
+        for side, path in self.paths.items():
+            target = _display_poses(rollout[f"target_{side}_pose7_robot_world"], base)
+            actual = _display_poses(rollout[f"fk_{side}_pose7_robot_world"], base)
+            self.tcp_poses[side] = (target, actual)
+            points = _points(target)
+            path.points = points if len(points) > 1 else points * 2
+
+    def draw(self, index: int, *, approach: bool) -> None:
+        """刷新当前帧的 TCP 标记、三轴与误差，接近段暂时隐藏三轴。"""
+        for side, marker in self.markers.items():
+            target, actual = self.tcp_poses[side]
+            marker.position = tuple(target[index, :3])
+            for axes, pose in zip(self.axes[side], (target[index], actual[index]), strict=True):
+                if not approach:
+                    axes.position = tuple(pose[:3])
+                    axes.wxyz = tuple(pose[[6, 3, 4, 5]])
+                axes.visible = not approach
+        if approach:
+            self.status.value = "HOME → 首帧"
+            return
+        rollout = self.rollout
+        source_frame = int(rollout["source_frame_indices"][index])
+        status = "超差" if self.failed[index] else "达标"
+        errors = [
+            f"{'左' if side == 'left' else '右'} "
+            f"{rollout[f'{side}_pos_error_m'][index] * 1000:.2f} mm / "
+            f"{rollout[f'{side}_rot_error_deg'][index]:.2f}°"
+            for side in self.sides
+        ]
+        if source_frame == 0 and rollout["initial_fidelity_exceeded"].item():
+            errors.append(
+                f"首帧准备 {rollout['initial_max_position_error_m'].item() * 1000:.2f} mm / "
+                f"{rollout['initial_max_rotation_error_deg'].item():.2f}°"
+            )
+        self.status.value = " · ".join([f"源帧 {source_frame}", status, *errors])
 
 
 class _EnvironmentApi:
@@ -981,6 +1129,20 @@ def _build_environment(server, runtime, urdf, args, display, base, serial):
     except BaseException:
         _remove_environment(handles)
         raise
+
+
+def _display_joint_positions(runtime: RobotRuntime, qpos: np.ndarray) -> np.ndarray:
+    """返回查看器关节值，按净宽标定插值计算 RM75B 双指的位置（米）。"""
+    if runtime.name != "rm75b":
+        return qpos
+    display_qpos = qpos.copy()
+    for finger in runtime.finger_joints["right"]:
+        opening = (finger.closed_value - qpos[finger.index]) / (
+            finger.closed_value - finger.open_value
+        )
+        width_m = np.interp(opening, RM75B_DISPLAY_OPENINGS, RM75B_DISPLAY_WIDTHS_M)
+        display_qpos[finger.index] = (RM75B_STL_OPEN_WIDTH_M - width_m) / 2
+    return display_qpos
 
 
 def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> None:
@@ -1046,7 +1208,23 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
         fps = float(rollout["fps"][0])
         play = server.gui.add_checkbox("Play", True)
         frame = server.gui.add_slider("Frame", 0, total_frames - 1, 1, 0)
-        gripper_text = server.gui.add_text("Gripper opening", "-", disabled=True)
+        gripper_label = "Gripper opening"
+        if runtime.name == "rm75b":
+            gripper_label += " (全开约 82 mm，显示近似)"
+        gripper_text = server.gui.add_text(gripper_label, "-", disabled=True)
+        debug_view = None
+        if "ik_threshold_exceeded" in rollout:
+            debug_view = _IkDebugView(server, runtime.active_sides, show_paths=not args.hide_trajectories)
+            debug_view.update_episode(rollout, base)
+
+            @debug_view.jump.on_click
+            def jump_to_failure(event: Any) -> None:
+                """暂停在当前可见回合的首个超差帧。"""
+                first = debug_view.first_failure
+                if first is not None:
+                    play.value = False
+                    frame.value = approach_frames + first
+
         requests: SimpleQueue[int] = SimpleQueue()
         # 开度和验证结果由每段重建，避免把初始段的大数组传给每个子进程。
         worker_args = argparse.Namespace(**{
@@ -1067,20 +1245,30 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
         def draw(index: int) -> None:
             """绘制当前帧的关节、轨迹标记与夹爪开度。"""
             if index < approach_frames:
-                robot_view.update_cfg(approach[index])
+                qpos = approach[index]
                 i = 0
             else:
                 i = index - approach_frames
-                robot_view.update_cfg(rollout["qpos"][i])
+                qpos = rollout["qpos"][i]
+            display_qpos = _display_joint_positions(runtime, qpos)
+            robot_view.update_cfg(display_qpos)
             for side, marker in markers.items():
                 marker.position = tuple(_points(rollout[f"fk_{side}_pose7_robot_world"][i:i + 1], base)[0])
+            if debug_view is not None:
+                debug_view.draw(i, approach=index < approach_frames)
             if index < approach_frames:
-                gripper_text.value = "home -> start approach"
+                gripper_status = "home -> start approach"
             else:
                 opening = rollout["gripper_normalized"][i]
-                gripper_text.value = f"L={opening[0] * 100:.0f}% R={opening[1] * 100:.0f}%"
+                gripper_status = f"L={opening[0] * 100:.0f}% R={opening[1] * 100:.0f}%"
+            if runtime.name == "rm75b":
+                inward_m = sum(display_qpos[finger.index] for finger in runtime.finger_joints["right"])
+                width_mm = (RM75B_STL_OPEN_WIDTH_M - inward_m) * 1000
+                gripper_status += f" · {width_mm:.1f} mm"
+            gripper_text.value = gripper_status
 
-        draw(0)
+        with server.atomic():
+            draw(0)
         print(f"[replay-joints] viewer: http://localhost:{server.get_port()}")
         current = 0
         while True:
@@ -1141,6 +1329,8 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
                         frame.max = total_frames - 1
                         for side, trajectory in trajectories.items():
                             trajectory.points = next_points[side]
+                        if debug_view is not None:
+                            debug_view.update_episode(rollout, base)
                         for side, path in references.items():
                             path.visible = active_episode == verified_episode
                             if path.visible:
@@ -1152,18 +1342,21 @@ def show_viewer(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> Non
                         draw(0)
             progress = f"后台处理 **{len(scheduler.completed)}/{episode_count}** · 失败 **{len(scheduler.failures)}**"
             if failure_status is not None:
-                status.content = failure_status + "\n\n" + progress
+                next_status = failure_status + "\n\n" + progress
             elif pending_episode is not None:
-                status.content = f"正在准备 Episode **{pending_episode}**，继续播放 **{active_episode}**。\n\n" + progress
+                next_status = f"正在准备 Episode **{pending_episode}**，继续播放 **{active_episode}**。\n\n" + progress
             else:
-                status.content = f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧\n\n" + progress
+                next_status = f"Episode **{active_episode}** · **{len(rollout['qpos'])}** 帧\n\n" + progress
             if play.value:
                 current = (current + 1) % total_frames
-                frame.value = current
             else:
                 current = min(max(int(frame.value), 0), total_frames - 1)
+            # 同一帧内的所有关节与界面更新打包原子发送，避免浏览器渲染半更新的撕裂姿态。
+            with server.atomic():
+                if status.content != next_status:
+                    status.content = next_status
                 frame.value = current
-            draw(current)
+                draw(current)
             time.sleep(1.0 / fps)
     finally:
         if scheduler is not None:

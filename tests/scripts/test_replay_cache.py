@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
 
@@ -355,18 +356,85 @@ class FakeExecutor:
         self.shutdown_args = kwargs
 
 
+@pytest.mark.parametrize("total_episodes", [None, 0])
+def test_replay_local_dataset_requires_recorded_episodes(
+    monkeypatch, tmp_path, capsys, total_episodes: int | None,
+) -> None:
+    """本地路径缺少元数据或回合时报告录制目录问题，阻止 Hub 下载。"""
+    root = tmp_path / "outputs" / "umi-demo"
+    root.mkdir(parents=True)
+    info_path = root / "meta/info.json"
+    if total_episodes is not None:
+        info_path.parent.mkdir()
+        info_path.write_text('{"total_episodes": 0}')
+    monkeypatch.setattr(
+        sys, "argv", ["handumi", str(root), "--robot", "rm75b"],
+    )
+
+    def reject_download(*args, **kwargs):
+        """禁止测试访问 Hub，并识别本地路径误触发的下载。"""
+        pytest.fail("A local recording path attempted a Hub download")
+
+    monkeypatch.setattr("handumi.dataset.reader._download_hub_snapshot", reject_download)
+    with pytest.raises(SystemExit) as error:
+        replay.main()
+
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert str(root) in diagnostic
+    assert ("meta/info.json" if total_episodes is None else "no recorded episodes") in diagnostic
+
+
+def test_replay_dry_run_accepts_a_local_path_without_metadata(monkeypatch, tmp_path, capsys) -> None:
+    """仅打印计划时允许使用尚未创建的录制目录。"""
+    root = tmp_path / "future-recording"
+    monkeypatch.setattr(sys, "argv", ["handumi", str(root), "--dry-run"])
+    replay.main()
+    assert str(root) in capsys.readouterr().out
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("robot", ["rm75b", "franka_emika_panda"])
+def test_cli_selects_absolute_start_for_local_single_arm(monkeypatch, tmp_path, capsys, robot):
+    """两个公开单臂目标均从录制的首帧绝对位姿起步。"""
+    monkeypatch.setattr(sys, "argv", ["handumi", str(tmp_path), "--robot", robot, "--dry-run"])
+    replay.main()
+    output = capsys.readouterr().out
+    assert "Start reference: absolute" in output
+    assert "Deployment profile: local" in output
+    assert "Base placement: fixed" in output
+
+
+def test_episode_start_reference_separates_cached_failures(tmp_path, monkeypatch):
+    """同段的绝对目标失败缓存与 HOME 起跑结果独立存取。"""
+    args, loaded, _ = _args_and_loaded(tmp_path, monkeypatch)
+    absolute_key, _ = prepare.episode_identity(args, tuple(loaded))
+    assert args.start_reference == "absolute"
+    EpisodeSolveCache(prepare.cache_directory(args)).store(
+        absolute_key, failure="Unable to prepare replay start pose: test",
+    )
+    args.start_reference = "episode-relative"
+
+    def solve(run_args):
+        """只在相对起跑时允许重新求解。"""
+        assert run_args.start_reference == "episode-relative"
+        return _rollout()
+
+    monkeypatch.setattr(replay, "solve_episode", solve)
+    assert len(prepare.prepare_episode(args)["qpos"]) == 2
+    args.start_reference = "absolute"
+    with pytest.raises(SystemExit, match="Unable to prepare replay start pose: test"):
+        prepare.prepare_episode(args)
+
+
 def test_prepare_all_continues_when_initial_episode_fails(monkeypatch, tmp_path):
     """全量 headless 的初始失败不能阻止其他段准备。"""
-    import sys
-
     observed = []
+    monkeypatch.setattr(replay, "check_local_tcp_input", lambda *args: None)
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta/info.json").write_text('{"total_episodes": 2}')
     monkeypatch.setattr(
         sys, "argv", ["handumi", str(tmp_path), "--headless", "--prepare-mode", "all"]
-    )
-    monkeypatch.setattr(
-        replay,
-        "resolve_dataset_selection",
-        lambda *args, **kwargs: SimpleNamespace(repo_id="local/test", root=tmp_path),
     )
     monkeypatch.setattr(
         replay,
@@ -588,12 +656,12 @@ def test_headless_batch_interrupt_closes_scheduler(tmp_path, monkeypatch):
 
 def test_main_headless_batch_saves_selected_once_and_preserves_output(tmp_path, monkeypatch):
     """命令行 headless 全量成功时只导出选中段一次，保留显式路径。"""
-    import sys
+    monkeypatch.setattr(replay, "check_local_tcp_input", lambda *args: None)
+    (tmp_path / "meta").mkdir()
+    (tmp_path / "meta/info.json").write_text('{"total_episodes": 4}')
     output = tmp_path / "selected.npz"
     monkeypatch.setattr(sys, "argv", ["handumi", str(tmp_path), "--headless",
         "--prepare-mode", "all", "--episode", "3", "--output", str(output)])
-    monkeypatch.setattr(replay, "resolve_dataset_selection", lambda *a, **k:
-        SimpleNamespace(repo_id="local/test", root=tmp_path))
     selected = _rollout()
     monkeypatch.setattr(replay, "_prepare_all_headless", lambda args: (selected, {}))
     saved = []
@@ -960,8 +1028,10 @@ def test_search_scratch_stores_only_fully_validated_rollout(tmp_path, monkeypatc
     assert EpisodeSolveCache(tmp_path / "isolated-scratch").load(failed_key) == (None, None)
 
 
-def test_context_cache_hit_checks_every_segment(tmp_path, monkeypatch):
-    """复用上下文命中缓存后仍重新检查首帧和全部运动段。"""
+def test_cache_hit_checks_every_segment(tmp_path, monkeypatch):
+    """命中轨迹缓存后仍重新检查首帧和全部运动段。"""
+    from handumi.robots import self_collision
+
     args, _, _ = _args_and_loaded(tmp_path, monkeypatch, collision_enabled=True)
     args.approach_seconds = 0
     args.strict_ik = False
@@ -984,13 +1054,18 @@ def test_context_cache_hit_checks_every_segment(tmp_path, monkeypatch):
             return SimpleNamespace(safe=True)
 
     checker = Checker()
-    context = SimpleNamespace(resources=lambda *a: (object(), checker))
+    monkeypatch.setattr(self_collision, "GripperBoxCollisionChecker", lambda *a: checker)
+    runtime = SimpleNamespace(
+        robot=object(),
+        solver_cls=lambda: SimpleNamespace(robot_collision=object()),
+        load_urdf=lambda: object(),
+    )
     monkeypatch.setattr(replay, "solve_episode", lambda *a: pytest.fail("缓存命中不能重新求解"))
-    prepare.prepare_episode(args, preparation_context=context)
+    prepare.prepare_episode(args, runtime_provider=lambda *a: runtime)
     assert calls == ["pose", "segment"]
 
 
-def test_no_cache_dataset_placement_context_still_finishes(tmp_path, monkeypatch):
+def test_no_cache_dataset_placement_still_finishes(tmp_path, monkeypatch):
     """禁用缓存的共享布局仍配置 observer 并执行严格终验。"""
     from handumi.calibration.deployment import DeploymentCalibration
 
@@ -1005,17 +1080,19 @@ def test_no_cache_dataset_placement_context_still_finishes(tmp_path, monkeypatch
     observer = SimpleNamespace(configure_frames=lambda count: seen.append(("frames", count)))
     args._placement_score = observer
     monkeypatch.setattr(prepare, "episode_identity", lambda *a: ("key", {}))
-    context = SimpleNamespace(resources=lambda *a: ("runtime", "checker"))
     def solve(run_args):
-        """记录预求解以非严格模式进行。"""
+        """记录预求解以非严格模式进行，并模拟求解器保存的检查器。"""
+        assert run_args._episode_runtime == "runtime"
+        run_args._episode_collision_checker = "checker"
         seen.append(("solve", run_args.strict_ik))
         return _rollout()
+
     def finish(run_args, rollout, **kwargs):
         """验证恢复严格模式并显式传递同一检查器。"""
         seen.append(("finish", run_args.strict_ik, kwargs["checker"]))
         return rollout
     monkeypatch.setattr(replay, "solve_episode", solve)
     monkeypatch.setattr(prepare, "_finish_rollout", finish)
-    prepare.prepare_episode(args, preparation_context=context)
+    prepare.prepare_episode(args, runtime_provider=lambda *a: "runtime")
     assert seen == [("frames", 2), ("solve", False), ("finish", True, "checker")]
     assert observer.identity_key == "key"

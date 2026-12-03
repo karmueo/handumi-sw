@@ -75,6 +75,7 @@ from handumi.robots.registry import (
     load_embodiment,
     resolve_home_q,
 )
+from handumi.scripts.replay.ik_debug import METADATA_KEY as IK_DEBUG_METADATA_KEY
 from handumi.scripts.replay.replay_in_sim import joint_approach_ramp
 from handumi.scripts.replay.replay_in_sim_joints import (
     dataset_info,
@@ -622,8 +623,11 @@ def approach_segment(
 
 
 def build_plan(args: argparse.Namespace) -> ReplayPlan:
-    """Decode every requested episode and check it against the robot limits."""
+    """读取并校验待执行关节轨迹，拒绝仅供仿真的调试数据。"""
     info = args.dataset_info
+    meta = handumi_metadata(info)
+    if meta.get(IK_DEBUG_METADATA_KEY) is True:
+        raise SystemExit("This debug dataset is for simulation only. Use handumi replay-joints.")
     external = args.external_layout
     robot = args.robot
     if external is not None and external.robot != robot:
@@ -631,7 +635,7 @@ def build_plan(args: argparse.Namespace) -> ReplayPlan:
             f"The dataset is written in the {external.robot_type} layout, which "
             f"describes {external.robot!r}; it cannot drive {robot!r}."
         )
-    target = handumi_metadata(info).get("target_robot")
+    target = meta.get("target_robot")
     if external is None and isinstance(target, dict) and target.get("name") not in (None, robot):
         raise SystemExit(
             f"The dataset was converted for {target.get('name')!r}; it cannot drive "

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import stat
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -160,6 +163,210 @@ def load_raw_episode_states(
     return loaded.states, loaded.fps
 
 
+_LOCAL_READ_LOCK = threading.Lock()
+_INFO_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+_EPISODE_INDEX_CACHE: OrderedDict[
+    tuple[str, tuple[tuple[str, int, int], ...]],
+    dict[int, tuple[int, int, int]],
+] = OrderedDict()
+_DATA_TABLE_CACHE: OrderedDict[
+    tuple[str, int, int],
+    tuple[Any, dict[int, tuple[int, int] | None]],
+] = OrderedDict()
+_MAX_INFO_CACHE = 16
+_MAX_EPISODE_INDEX_CACHE = 16
+_MAX_DATA_TABLE_CACHE = 8
+
+
+class _ArrowEpisodeTable:
+    """将切片后的 PyArrow 表适配为与 ``hf_dataset`` 兼容的列访问接口。"""
+
+    def __init__(self, table: Any) -> None:
+        self.data = table
+        self.column_names: list[str] = list(table.column_names)
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        import pyarrow as pa
+
+        column = self.data.column(key)
+        values = column.to_numpy(zero_copy_only=False)
+        if (
+            pa.types.is_list(column.type)
+            or pa.types.is_large_list(column.type)
+            or pa.types.is_fixed_size_list(column.type)
+            or (len(values) > 0 and isinstance(values[0], np.ndarray))
+        ):
+            if len(values) == 0:
+                return np.empty((0,), dtype=np.float32)
+            return np.stack(values)
+        return values
+
+
+def _cache_put(cache: OrderedDict, key: Any, value: Any, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _cached_local_info(root: Path) -> dict[str, Any] | None:
+    path = info_path(root)
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    with _LOCAL_READ_LOCK:
+        cached = _INFO_CACHE.get(key)
+        if cached is not None:
+            _INFO_CACHE.move_to_end(key)
+            return cached
+    try:
+        info = load_info(root)
+    except (OSError, ValueError):
+        return None
+    with _LOCAL_READ_LOCK:
+        _cache_put(_INFO_CACHE, key, info, _MAX_INFO_CACHE)
+    return info
+
+
+def _load_local_episode_index(root: Path) -> dict[int, tuple[int, int, int]] | None:
+    """读取并缓存本地 ``meta/episodes`` 中的数据分片与长度索引。"""
+    import pyarrow.parquet as pq
+
+    episodes_dir = root / "meta" / "episodes"
+    if not episodes_dir.is_dir():
+        return None
+    files = sorted(episodes_dir.glob("chunk-*/*.parquet"))
+    if not files:
+        return None
+    try:
+        signature = tuple(
+            (str(p.resolve()), p.stat().st_mtime_ns, p.stat().st_size) for p in files
+        )
+    except OSError:
+        return None
+    cache_key = (str(root.resolve()), signature)
+    with _LOCAL_READ_LOCK:
+        cached = _EPISODE_INDEX_CACHE.get(cache_key)
+        if cached is not None:
+            _EPISODE_INDEX_CACHE.move_to_end(cache_key)
+            return cached
+
+    required = ("episode_index", "data/chunk_index", "data/file_index", "length")
+    index_map: dict[int, tuple[int, int, int]] = {}
+    for path in files:
+        try:
+            schema = pq.read_schema(path)
+            if not all(col in schema.names for col in required):
+                return None
+            table = pq.read_table(path, columns=list(required))
+        except Exception:
+            return None
+        ep_col = table.column("episode_index").to_pylist()
+        chunk_col = table.column("data/chunk_index").to_pylist()
+        file_col = table.column("data/file_index").to_pylist()
+        len_col = table.column("length").to_pylist()
+        for ep, chunk, file_idx, length in zip(ep_col, chunk_col, file_col, len_col, strict=True):
+            index_map[int(ep)] = (int(chunk), int(file_idx), int(length))
+
+    with _LOCAL_READ_LOCK:
+        _cache_put(_EPISODE_INDEX_CACHE, cache_key, index_map, _MAX_EPISODE_INDEX_CACHE)
+    return index_map
+
+
+def _build_episode_spans(table: Any) -> dict[int, tuple[int, int] | None]:
+    """为数据表内各回合计算连续行切片区间；不连续时标记为 None 以回退过滤。"""
+    ep_ids = table.column("episode_index").to_numpy(zero_copy_only=False)
+    spans: dict[int, tuple[int, int] | None] = {}
+    if len(ep_ids) == 0:
+        return spans
+    # 利用相邻变化点一次提取所有连续片段，避免逐行 Python 遍历。
+    changes = np.flatnonzero(ep_ids[1:] != ep_ids[:-1]) + 1
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [len(ep_ids)]))
+    for start, end in zip(starts.tolist(), ends.tolist(), strict=True):
+        ep = int(ep_ids[start])
+        if ep in spans:
+            spans[ep] = None
+        else:
+            spans[ep] = (start, end - start)
+    return spans
+
+
+def _cached_data_table(data_path: Path) -> tuple[Any, dict[int, tuple[int, int] | None]] | None:
+    """读取并缓存已解析的普通 Parquet 分片及其回合行区间索引。"""
+    import pyarrow.parquet as pq
+
+    try:
+        st = data_path.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("data_path must point to a regular Parquet file.")
+    key = (str(data_path), st.st_mtime_ns, st.st_size)
+    with _LOCAL_READ_LOCK:
+        cached = _DATA_TABLE_CACHE.get(key)
+        if cached is not None:
+            _DATA_TABLE_CACHE.move_to_end(key)
+            return cached
+    try:
+        table = pq.read_table(data_path)
+        if "episode_index" not in table.column_names:
+            return None
+        spans = _build_episode_spans(table)
+    except Exception:
+        return None
+    entry = (table, spans)
+    with _LOCAL_READ_LOCK:
+        _cache_put(_DATA_TABLE_CACHE, key, entry, _MAX_DATA_TABLE_CACHE)
+    return entry
+
+
+def load_local_episode_table(
+    root: str | Path,
+    episode: int,
+) -> tuple[dict[str, Any], float, _ArrowEpisodeTable] | None:
+    """直读本地单回合 Parquet，缺分片返回 None，无效分片路径抛出 ValueError。"""
+    resolved_root = Path(root).resolve()
+    info = _cached_local_info(resolved_root)
+    if not isinstance(info, dict) or int(info.get("total_episodes", 0)) <= 0:
+        return None
+    index_map = _load_local_episode_index(resolved_root)
+    if index_map is None or episode not in index_map:
+        return None
+    chunk_idx, file_idx, expected_length = index_map[episode]
+    template = str(info.get("data_path") or "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
+    try:
+        rel_path = template.format(chunk_index=chunk_idx, file_index=file_idx)
+    except (KeyError, ValueError):
+        rel_path = f"data/chunk-{chunk_idx:03d}/file-{file_idx:03d}.parquet"
+    try:
+        data_path = (resolved_root / rel_path).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Could not resolve data_path inside the dataset root.") from exc
+    # 用解析后的路径读取，确保元数据和分片符号链接均无法越出根目录。
+    if data_path == resolved_root or not data_path.is_relative_to(resolved_root):
+        raise ValueError("data_path must resolve inside the dataset root.")
+    loaded = _cached_data_table(data_path)
+    if loaded is None:
+        return None
+    table, spans = loaded
+    if episode not in spans:
+        return None
+    span = spans[episode]
+    if span is not None:
+        ep_table = table.slice(span[0], span[1])
+    else:
+        import pyarrow.compute as pc
+
+        ep_table = table.filter(pc.equal(table.column("episode_index"), episode))
+    if ep_table.num_rows == 0 or (expected_length > 0 and ep_table.num_rows != expected_length):
+        return None
+    fps = float(info.get("fps", 30) or 30)
+    return info, fps, _ArrowEpisodeTable(ep_table)
+
+
 def load_raw_episode(
     ref: DatasetRef | None = None,
     *,
@@ -171,22 +378,27 @@ def load_raw_episode(
     download_videos: bool = False,
 ) -> RawEpisode:
     """Load state and non-image HandUMI diagnostics without decoding videos."""
-    dataset = open_dataset(
-        ref,
-        repo_id=repo_id,
-        root=root,
-        episode=episode,
-        revision=revision,
-        download_videos=download_videos,
-    )
-    info = getattr(getattr(dataset, "meta", None), "info", {})
-    if not isinstance(info, dict):
-        # LeRobot 0.6 解析为类型对象时会忽略扩展字段，应从原始文件读取。
-        info = load_info(Path(dataset.root))
+    resolved = _resolve_ref(ref, repo_id=repo_id, root=root, revision=revision)
+    local_loaded = None
+    if not download_videos or _dataset_snapshot_ready(resolved.root):
+        local_loaded = load_local_episode_table(resolved.root, episode)
+
+    if local_loaded is not None:
+        info, fps, table = local_loaded
+    else:
+        dataset = open_dataset(
+            resolved,
+            episode=episode,
+            download_videos=download_videos,
+        )
+        info = getattr(getattr(dataset, "meta", None), "info", {})
+        if not isinstance(info, dict):
+            # LeRobot 0.6 解析为类型对象时会忽略扩展字段，应从原始文件读取。
+            info = load_info(Path(dataset.root))
+        fps = float(getattr(dataset, "fps", 30) or 30)
+        table = dataset.hf_dataset
     validate_raw_state_metadata(info)
     metadata = handumi_metadata(info)
-    fps = float(getattr(dataset, "fps", 30) or 30)
-    table = dataset.hf_dataset
     if source not in table.column_names:
         raise ValueError(f"Dataset has no {source!r} feature.")
     states = np.asarray(table[source], dtype=np.float32)

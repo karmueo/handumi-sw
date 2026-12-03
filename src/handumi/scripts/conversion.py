@@ -1,100 +1,54 @@
 #!/usr/bin/env python3
-"""Convert a raw HandUMI LeRobot dataset to robot-specific joint angles.
-
-The script loads raw HandUMI controller states (``observation.state``), applies
-the same optional controller->TCP calibration and local-relative retargeting
-used by ``replay_in_sim.py``, then writes a LeRobot v3.0 dataset whose
-``observation.state`` and ``action`` columns contain physical robot joint
-values.
-
-All video streams are preserved unchanged (the last frame of each episode is
-dropped from the parquet data to produce ``action = state[t+1]``, but the
-video files themselves are copied as-is).
-
-Usage
------
-::
-
-    # Axol embodiment (output defaults to NONHUMAN-RESEARCH/handumi-dataset-v2-axol)
-    handumi convert NONHUMAN-RESEARCH/handumi-dataset-v2 --robot axol
-
-    # Piper embodiment, custom output repo-id, push to hub afterwards
-    handumi convert NONHUMAN-RESEARCH/handumi-dataset-v2 \
-        --robot piper \
-        --output NONHUMAN-RESEARCH/my-piper-dataset \
-        --push-to-hub
-"""
+"""通过本机桌面和工具标定将原始 HandUMI 录制转换为关节数据集。"""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
+import io
 import json
-import shutil
+import os
 import sys
+import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from dotenv import load_dotenv
 
 from handumi.calibration.control_tcp import (
     DEFAULT_DEVICE as DEFAULT_CONTROLLER_DEVICE,
-)
-from handumi.calibration.control_tcp import (
     ControllerTcpCalibration,
-    apply_controller_tcp_calibration,
-    calibration_path_for_device,
-    controller_tcp_calibration_from_metadata,
     controller_tcp_calibration_metadata,
-    is_identity_bound_controller_tcp_metadata,
-    load_controller_tcp_calibration,
 )
-from handumi.calibration.deployment import (
-    deployment_calibration_metadata,
-    print_deployment_calibration,
-    resolve_deployment_calibration,
-)
+from handumi.calibration.deployment import deployment_calibration_metadata
 from handumi.config import DEFAULT_RIG_CONFIG
-from handumi.dataset.canonical import (
-    canonical_joint_layout,
-    canonicalize_joint_trajectory,
-    raw_state_gripper_widths_m,
-)
-from handumi.dataset.raw import (
-    LEFT_GRIPPER_INDEX,
-    LEFT_POSE_SLICE,
-    RIGHT_GRIPPER_INDEX,
-    RIGHT_POSE_SLICE,
-)
+from handumi.dataset.canonical import canonical_joint_layout, canonicalize_joint_trajectory
 from handumi.dataset.reader import dataset_root_from_repo_id, handumi_metadata
-from handumi.dataset.screening import (
-    evaluate_screening_gate,
-    format_gate_guidance,
-    load_cached_solve,
-    solver_signature,
-)
 from handumi.dataset.tabular import row_scalar
-from handumi.retargeting.handumi_to_robot import (
-    local_frame_adapter,
-    local_relative_robot_target_pose7,
-    raw_state_pose7_pair,
-    raw_state_robot_target_pose7,
-    retarget_anchors_from_raw_state,
-)
-from handumi.robots.registry import (
-    EMBODIMENT_NAMES,
-    load_embodiment,
-    load_robot_config,
-    robot_config_metadata,
-)
+from handumi.robots.registry import load_embodiment, robot_config_metadata
+from handumi.scripts.replay import ik_debug
+from handumi.scripts.replay.joint_smoothing import JOINT_SMOOTHING_VERSION, smooth_rm75b_rollout
+from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOTS, check_local_tcp_input
+
+if TYPE_CHECKING:
+    from handumi.dataset import EpisodeResult
+    from handumi.dataset.quality import EpisodeQualityConfig, EpisodeQualityReport
+    from handumi.scripts.replay.replay_in_sim import TcpCalibrationSelection
 
 load_dotenv()
 
 
 @dataclass(frozen=True)
 class ConversionTcpCalibrationSelection:
+    """存放实际应用的源 TCP 标定和写入数据集的来源信息。"""
+
     calibration: ControllerTcpCalibration
     metadata: dict[str, Any]
     source: str
@@ -116,6 +70,7 @@ def _positive_jobs(value: str) -> int:
 
 
 def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
+    """构建固定本机单臂转换的参数解析器。"""
     def advanced(text: str) -> str:
         return text if show_advanced else argparse.SUPPRESS
 
@@ -158,46 +113,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "--source",
         default="observation.state",
         help=advanced("Raw 16D HandUMI feature column to convert."),
-    )
-    ds.add_argument(
-        "--output-layout",
-        default="canonical",
-        help=(
-            "Joint vector of the written dataset. 'canonical' is HandUMI's "
-            "physical layout (radians + meters). A LeRobot robot_type "
-            "(e.g. bi_piper_follower, bi_openarm_follower) writes that "
-            "plugin's own vector directly, ready for its training and "
-            "deployment stack, without keeping an intermediate dataset."
-        ),
-    )
-    ds.add_argument(
-        "--use-degrees",
-        action="store_true",
-        help=(
-            "With --output-layout: record arm joints in degrees, as LeRobot's "
-            "use_degrees config does for plugins that expose it."
-        ),
-    )
-    ds.add_argument(
-        "--camera-map",
-        default=None,
-        help=advanced(
-            "With --output-layout: comma-separated old=new camera names; "
-            "defaults to the layout's own map."
-        ),
-    )
-    ds.add_argument(
-        "--keep-canonical",
-        action="store_true",
-        help=advanced(
-            "With --output-layout: also keep the canonical dataset under its "
-            "default '<source>-<robot>-joints' name."
-        ),
-    )
-    ds.add_argument(
-        "--replace-output",
-        action="store_true",
-        help=advanced("With --output-layout: replace an existing output directory."),
     )
     ds.add_argument(
         "--episodes",
@@ -245,8 +160,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     emb.add_argument(
         "--robot",
         dest="embodiment",
-        choices=EMBODIMENT_NAMES,
-        default="axol",
+        choices=LOCAL_TCP_ROBOTS,
+        default="rm75b",
         help="Target robot; loads its validated retargeting profile.",
     )
 
@@ -254,25 +169,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     # Shared IK parameters
     # ------------------------------------------------------------------
     ik = parser.add_argument_group("Shared IK parameters")
-    ik.add_argument("--scale", type=float, default=1.0, help=advanced("Legacy global scale."))
-    ik.add_argument(
-        "--axis-map",
-        default=None,
-        help=advanced(
-            "PICO delta → robot delta mapping, e.g. z,x,y or z,y,-x.  "
-            "Defaults to the selected embodiment's validated mapping."
-        ),
-    )
-    ik.add_argument("--left-only", action="store_true", help=advanced("Solve only the left arm."))
-    ik.add_argument("--right-only", action="store_true", help=advanced("Solve only the right arm."))
-    ik.add_argument(
-        "--gripper",
-        type=float,
-        default=1.0,
-        help=advanced("Fallback gripper opening in [0, 1], used only when the recording "
-        "carries no Feetech widths (e.g. --skip-feetech). Otherwise the "
-        "recorded opening drives the finger joints frame by frame."),
-    )
     ik.add_argument(
         "--gripper-max-width-m",
         type=float,
@@ -280,33 +176,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help=advanced("HandUMI full opening (m) that maps to the robot gripper fully "
         "open; defaults to the selected robot configuration. Recorded normalized "
         "Feetech values take precedence in replay-parity conversion."),
-    )
-    ik.add_argument("--pos-weight", type=float, default=None, help=advanced("IK position weight."))
-    ik.add_argument("--ori-weight", type=float, default=None, help=advanced("IK orientation weight."))
-    ik.add_argument("--max-joint-delta", type=float, default=None, help=advanced("IK joint step limit."))
-    ik.add_argument("--max-reach", type=float, default=None, help=advanced("Workspace reach limit."))
-    ik.add_argument(
-        "--retarget-mode",
-        choices=("auto", "local-relative", "anchored", "absolute-table", "absolute-tcp"),
-        default="auto",
-        help=advanced(
-            "Retargeting mode shared with replay_in_sim.py. auto selects "
-            "absolute-table when the source dataset declares a calibrated table "
-            "workspace, otherwise local-relative."
-        ),
-    )
-    ik.add_argument(
-        "--compose-source",
-        choices=("commanded", "achieved"),
-        default="commanded",
-        help=advanced("For local-relative mode, compose on previous target or achieved FK."),
-    )
-    ik.add_argument("--base-placement", choices=("auto", "fixed", "episode-xy", "dataset-xy-yaw"), default="auto")
-    ik.add_argument(
-        "--translation-scale",
-        type=float,
-        default=1.0,
-        help=advanced("Scale local-relative translation deltas after frame adaptation."),
     )
     ik.add_argument(
         "--controller-device",
@@ -324,48 +193,12 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help=advanced("Override the source robot/device Controller->TCP calibration."),
     )
     ik.add_argument(
-        "--raw-controller-debug",
-        action="store_true",
-        help=advanced("Use raw controller poses without Controller->TCP calibration."),
-    )
-    ik.add_argument(
         "--robot-tcp-calibration", type=Path, default=None,
         help=advanced("Robot end-link to TCP calibration snapshot."),
     )
-    ik.add_argument(
-        "--deployment-calibration",
-        type=Path,
-        default=None,
-        help=advanced(
-            "YAML containing robot_from_table for absolute-table conversion. "
-            "Overrides both lab-local and canonical simulation profiles."
-        ),
-    )
-    ik.add_argument(
-        "--deployment-profile",
-        choices=("auto", "local", "sim"),
-        default="auto",
-        help=(
-            "Table placement source: auto uses rig.yaml when configured, "
-            "otherwise the canonical simulation profile."
-        ),
-    )
-    ik.add_argument(
-        "--absolute-orientation",
-        choices=("relative-start", "table-absolute"),
-        default=None,
-        help=advanced("Absolute-table tool orientation policy used by replay."),
-    )
-    ik.add_argument("--initial-solve-iterations", type=int, default=12, help=advanced("Initial unrestricted IK iterations."))
-    ik.add_argument("--initial-position-tolerance-m", type=float, default=None, help=advanced("Initial TCP tolerance."))
-    ik.add_argument("--max-ik-position-error-m", type=float, default=None, help=advanced("Maximum TCP position error."))
+    ik.add_argument("--max-ik-position-error-m", type=float, default=0.02, help=advanced("Maximum TCP position error in meters."))
     ik.add_argument("--max-ik-rotation-error-deg", type=float, default=None, help=advanced("Maximum TCP rotation error."))
     ik.add_argument("--table-clearance-warning-m", type=float, default=0.10, help=advanced("Table-clearance warning threshold."))
-    ik.add_argument(
-        "--strict-ik",
-        action="store_true",
-        help=advanced("Reject an episode when IK thresholds are exceeded."),
-    )
 
     parser.add_argument(
         "--help-advanced", action="store_true", help="Show expert IK and calibration options."
@@ -380,22 +213,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-solve-cache",
         action="store_true",
-        help=(
-            "Re-solve every episode instead of reusing the trajectories "
-            "screening produced under identical solver settings."
-        ),
+        help="Solve without reading or writing replay caches.",
     )
     parser.add_argument("--cache-dir", type=Path, default=None,
                         help="Directory for complete per-episode replay caches.")
     parser.add_argument("--refresh-cache", action="store_true",
                         help="Recompute complete per-episode caches.")
     parser.add_argument(
-        "--allow-flagged-episodes",
-        action="store_true",
-        help=(
-            "Convert even when the retargeting screening is missing, stale, or "
-            "still flags episodes."
-        ),
+        "--debug", action="store_true",
+        help="Keep finite IK trajectories that exceed TCP error limits for simulation.",
     )
     parser.add_argument(
         "--dry-run",
@@ -403,6 +229,11 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help="Resolve and print the conversion plan without loading episodes.",
     )
 
+    parser.set_defaults(
+        **LOCAL_TCP_DEFAULTS, compose_source="commanded", translation_scale=1.0,
+        raw_controller_debug=False, initial_solve_iterations=12, initial_position_tolerance_m=None,
+        use_dataset_tcp_calibration=False,
+    )
     return parser
 
 
@@ -436,14 +267,15 @@ def _resolve_conversion_output(
     *,
     source_repo_id: str,
     embodiment: str,
-    layout_suffix: str | None = None,
+    debug: bool = False,
 ) -> tuple[str, Path]:
+    """解析标准关节数据的默认路径或显式输出。"""
+    if debug:
+        default = dataset_root_from_repo_id(f"{_default_output_repo_id(source_repo_id, embodiment)}-debug")
+        root = Path(value).expanduser() if value is not None else default
+        return f"local/{root.name}", root
     if value is None:
-        if layout_suffix is None:
-            repo_id = _default_output_repo_id(source_repo_id, embodiment)
-        else:
-            # The plugin's robot_type says both which robot and which vector.
-            repo_id = f"{source_repo_id.rstrip('/')}-{layout_suffix}"
+        repo_id = _default_output_repo_id(source_repo_id, embodiment)
         return repo_id, dataset_root_from_repo_id(repo_id)
 
     candidate = Path(value).expanduser()
@@ -457,6 +289,21 @@ def _resolve_conversion_output(
     return value, dataset_root_from_repo_id(value)
 
 
+@contextmanager
+def _conversion_destination(root: Path, *, debug: bool) -> Iterator[Path]:
+    """正常转换直接写入，调试数据和诊断全部就绪后发布到新目录。"""
+    if not debug:
+        yield root
+        return
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{root.name}-", dir=root.parent) as staging:
+        prepared = Path(staging) / root.name
+        yield prepared
+        if root.exists() or root.is_symlink():
+            raise FileExistsError(f"Debug output already exists: {root}")
+        os.rename(prepared, root)
+
+
 def _capture_target_robot(source_info: dict[str, Any]) -> str | None:
     """Name of the robot profile the capture itself recorded, if any."""
     handumi = source_info.get("handumi")
@@ -466,43 +313,15 @@ def _capture_target_robot(source_info: dict[str, Any]) -> str | None:
     return None
 
 
-def _resolve_output_layout(parser: argparse.ArgumentParser, args: argparse.Namespace):
-    """The LeRobot layout to write, or None for the canonical vector."""
-    if args.output_layout == "canonical":
-        return None
-    from handumi.dataset.external_layouts import (
-        EXTERNAL_LAYOUTS,
-        external_layout_for_name,
-    )
-
-    try:
-        layout = external_layout_for_name(args.output_layout)
-    except ValueError:
-        known = ", ".join(sorted(EXTERNAL_LAYOUTS))
-        parser.error(f"--output-layout must be 'canonical' or one of: {known}.")
-    if layout.robot != args.embodiment:
-        parser.error(
-            f"--output-layout {layout.robot_type} describes {layout.robot!r}; "
-            f"pass --robot {layout.robot} or choose a layout for {args.embodiment!r}."
-        )
-    if args.use_degrees:
-        from handumi.scripts.export_dataset import apply_use_degrees
-
-        try:
-            layout = apply_use_degrees(layout, True)
-        except SystemExit as exc:
-            parser.error(str(exc))
-    return layout
-
-
 def _resolve_cli_profile(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
 ) -> None:
-    """Resolve conversion defaults that do not require source dataset metadata."""
-    args.piper = args.embodiment == "piper"
+    """解析固定工作流的误差门槛并校验缓存选项。"""
     if getattr(args, "refresh_cache", False) and args.no_solve_cache:
         parser.error("--refresh-cache and --no-solve-cache are mutually exclusive.")
+    if getattr(args, "debug", False) and args.push_to_hub:
+        parser.error("--debug writes a local simulation dataset and cannot be used with --push-to-hub.")
     from handumi.scripts.replay.replay_in_sim import resolve_replay_options
 
     resolve_replay_options(args)
@@ -519,61 +338,6 @@ def _resolve_cli_profile(
         parser.error("--table-clearance-warning-m must be > 0.")
 
 
-def _resolve_retarget_mode(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-    source_info: dict[str, Any],
-) -> None:
-    """Resolve ``--retarget-mode auto`` with the same rule replay uses."""
-    from handumi.scripts.replay.replay_in_sim import (
-        _resolved_retarget_mode as resolve_replay_retarget_mode,
-    )
-
-    requested = args.retarget_mode
-    args.retarget_mode = resolve_replay_retarget_mode(args, source_info)
-    if requested == "auto":
-        workspace = handumi_metadata(source_info).get("tracking_workspace")
-        print(
-            f"Retarget mode: auto -> {args.retarget_mode} "
-            f"(tracking_workspace={workspace!r})"
-        )
-
-    if args.retarget_mode in {"absolute-table", "absolute-tcp"}:
-        from handumi.scripts.replay.replay_deployment import estimate_dataset_deployment
-
-        def estimate_deployment():
-            """使用同一数据集与输入标定估计转换所需的仿真布局。"""
-            trial = argparse.Namespace(**vars(args))
-            trial.robot = args.embodiment
-            trial.dataset_root = args.root
-            return estimate_dataset_deployment(trial)
-
-        try:
-            selection = getattr(args, "deployment_selection", None) or resolve_deployment_calibration(
-                args.embodiment,
-                explicit_path=args.deployment_calibration,
-                profile=args.deployment_profile,
-                rig_config=args.rig_config,
-                identity_fallback=args.retarget_mode == "absolute-tcp",
-                simulation_fallback=estimate_deployment,
-            )
-        except SystemExit as exc:
-            parser.error(str(exc))
-        args.deployment_selection = selection
-        if args.base_placement != "dataset-xy-yaw":
-            args.deployment_calibration = selection.path
-        print_deployment_calibration(selection, prefix="[convert]")
-        if args.retarget_mode == "absolute-tcp":
-            from handumi.calibration.robot_tcp import load_robot_tcp_calibration
-            from handumi.robots.registry import load_robot_config
-
-            config = load_robot_config(args.embodiment)
-            args.robot_tcp_selection = load_robot_tcp_calibration(
-                args.embodiment, config.arms,
-                explicit_path=args.robot_tcp_calibration,
-            )
-
-
 def _deployment_calibration_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
     selection = getattr(args, "deployment_selection", None)
     if selection is None:
@@ -584,15 +348,12 @@ def _deployment_calibration_metadata(args: argparse.Namespace) -> dict[str, Any]
         if selection.path is not None else None
     )
     metadata["robot_from_table_pose7"] = selection.pose7.tolist()
-    if args.retarget_mode == "absolute-tcp":
-        metadata["role"] = "reference"
-        metadata["per_episode"] = True
+    metadata["role"] = "reference"
+    metadata["per_episode"] = True
     return metadata
 
 
 def _write_calibration_catalog(output_root: Path, args: argparse.Namespace) -> None:
-    if args.raw_controller_debug:
-        return
     selection = getattr(args, "controller_tcp_selection", None)
     if selection is None:
         return
@@ -655,373 +416,152 @@ def _load_source_tasks(source_root: Path) -> dict[int, str]:
     return task_map
 
 
-def _source_tcp_snapshot(source_info: dict[str, Any]) -> dict[str, Any] | None:
-    snapshot = handumi_metadata(source_info).get("controller_tcp_calibration")
-    if not isinstance(snapshot, dict) or snapshot.get("applied_to_state") is True:
-        return None
-    return dict(snapshot)
-
-
 def _resolve_conversion_tcp_calibration(
     args: argparse.Namespace,
     source_info: dict[str, Any],
+    selection: TcpCalibrationSelection | None = None,
 ) -> ConversionTcpCalibrationSelection:
-    """Resolve the source robot-tool transform before converting to target joints."""
-    metadata = handumi_metadata(source_info)
-    snapshot = _source_tcp_snapshot(source_info)
-    target_robot = metadata.get("target_robot")
-    legacy_source_robot = (
-        str(target_robot.get("name"))
-        if isinstance(target_robot, dict) and target_robot.get("name")
-        else ""
-    )
-    source_robot = str(
-        (snapshot or {}).get("source_robot")
-        or legacy_source_robot
-        or args.embodiment
-    )
-    snapshot_device = str((snapshot or {}).get("tracking_device") or "")
-    if (
-        args.controller_device is not None
-        and snapshot is not None
-        and is_identity_bound_controller_tcp_metadata(snapshot)
-        and str(args.controller_device) != snapshot_device
-    ):
-        raise ValueError(
-            f"--controller-device {args.controller_device!r} conflicts with the "
-            f"identity-bound dataset snapshot ({snapshot_device!r})."
-        )
-    controller_device = str(
-        args.controller_device
-        or (snapshot or {}).get("tracking_device")
-        or metadata.get("recording_device")
-        or DEFAULT_CONTROLLER_DEVICE
-    )
-    args.controller_device = controller_device
+    """按共享求解顺序选择源标定，并生成转换数据集的标定快照。"""
+    from handumi.scripts.replay.replay_in_sim import select_source_tcp
 
+    if selection is None:
+        selection = select_source_tcp(args, source_info, robot=args.embodiment, require_tool_frame=True)
+    calibration = selection.calibration
+    if calibration.source is None:
+        metadata = dict(handumi_metadata(source_info)["controller_tcp_calibration"])
+        metadata["applied_to_state"] = True
+    else:
+        metadata = controller_tcp_calibration_metadata(
+            calibration.source,
+            applied_to_state=True,
+            source_robot=selection.source_robot,
+            source_gripper=selection.source_gripper,
+            tracking_device=selection.tracking_device,
+            controller_mount=selection.controller_mount,
+        )
+    args.controller_device = selection.tracking_device
+    return ConversionTcpCalibrationSelection(calibration, metadata, selection.source)
+
+
+class _ThreadLocalStdout:
+    """将工作线程的标准输出隔离到线程局部缓冲区，避免多线程相互篡改 sys.stdout。"""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+        self._local = threading.local()
+
+    def set_buffer(self, buffer: io.StringIO | None) -> io.StringIO | None:
+        previous = getattr(self._local, "buffer", None)
+        self._local.buffer = buffer
+        return previous
+
+    def write(self, data: str) -> int:
+        buffer = getattr(self._local, "buffer", None)
+        if buffer is not None:
+            return buffer.write(data)
+        return self._wrapped.write(data)
+
+    def writelines(self, lines: Any) -> None:
+        buffer = getattr(self._local, "buffer", None)
+        if buffer is not None:
+            buffer.writelines(lines)
+            return
+        self._wrapped.writelines(lines)
+
+    def flush(self) -> None:
+        buffer = getattr(self._local, "buffer", None)
+        if buffer is not None:
+            buffer.flush()
+            return
+        self._wrapped.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._wrapped, "isatty", lambda: False)())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+@contextmanager
+def _thread_local_stdout_proxy() -> Iterator[None]:
+    """在并发求解期间安装线程局部 stdout 代理，退出时恢复原 stdout。"""
+    original = sys.stdout
+    if isinstance(original, _ThreadLocalStdout):
+        yield
+        return
+    proxy = _ThreadLocalStdout(original)
+    sys.stdout = proxy
     try:
-        source_config = load_robot_config(source_robot)
-    except (TypeError, ValueError):
-        source_config = None
-    source_gripper = (
-        source_config.handumi_gripper if source_config is not None else None
+        yield
+    finally:
+        sys.stdout = original
+
+
+@contextmanager
+def _capture_thread_stdout(buffer: io.StringIO) -> Iterator[None]:
+    """在并发代理存在时隔离本线程输出，否则回退单线程 redirect_stdout。"""
+    current = sys.stdout
+    if isinstance(current, _ThreadLocalStdout):
+        previous = current.set_buffer(buffer)
+        try:
+            yield
+        finally:
+            current.set_buffer(previous)
+        return
+    import contextlib
+
+    with contextlib.redirect_stdout(buffer):
+        yield
+
+
+def _shared_conversion_runtime(args: argparse.Namespace) -> None:
+    """预加载转换共享的机器人模型与基准自碰撞检查器，避免每段重复构建。"""
+    collision_kind = (
+        "gripper-box"
+        if args.embodiment == "rm75b" and args.retarget_mode == "absolute-tcp"
+        else "full"
     )
-    controller_mount = (
-        source_config.handumi_controller_mount if source_config is not None else None
-    )
+    runtime = load_embodiment(args.embodiment, collision_kind=collision_kind)
+    args._runtime = runtime
+    checker = None
+    if (
+        args.embodiment == "rm75b"
+        and args.retarget_mode == "absolute-tcp"
+        and runtime.config.ik_weights.collision_enabled
+    ):
+        from handumi.robots.self_collision import GripperBoxCollisionChecker
 
-    if args.controller_tcp_calibration is not None:
-        path = args.controller_tcp_calibration
-        calibration = load_controller_tcp_calibration(path)
-        output_metadata = controller_tcp_calibration_metadata(
-            path,
-            applied_to_state=True,
-            source_robot=source_robot,
-            source_gripper=source_gripper,
-            tracking_device=controller_device,
-            controller_mount=controller_mount,
+        solver = runtime.solver_cls()
+        checker = GripperBoxCollisionChecker(
+            runtime.robot,
+            solver.robot_collision,
+            runtime.load_urdf(),
+            runtime.config.ik_weights.self_collision_margin,
         )
-        return ConversionTcpCalibrationSelection(
-            calibration=calibration,
-            metadata=output_metadata,
-            source=f"explicit {path} sha256={output_metadata['sha256']}",
-        )
-
-    if snapshot is not None and is_identity_bound_controller_tcp_metadata(snapshot):
-        output_metadata = dict(snapshot)
-        output_metadata["applied_to_state"] = True
-        source_identity = snapshot.get("source_robot") or snapshot.get("source_tool")
-        return ConversionTcpCalibrationSelection(
-            calibration=controller_tcp_calibration_from_metadata(snapshot),
-            metadata=output_metadata,
-            source=(
-                "dataset robot-tool snapshot "
-                f"{source_identity}/{snapshot['tracking_device']} "
-                f"sha256={snapshot.get('sha256', 'unknown')}"
-            ),
-        )
-
-    configured_path = (
-        source_config.controller_tcp_calibrations.get(controller_device)
-        if source_config is not None
-        else None
-    )
-    if configured_path is not None:
-        output_metadata = controller_tcp_calibration_metadata(
-            configured_path,
-            applied_to_state=True,
-            source_robot=source_robot,
-            source_gripper=source_gripper,
-            tracking_device=controller_device,
-            controller_mount=controller_mount,
-        )
-        return ConversionTcpCalibrationSelection(
-            calibration=load_controller_tcp_calibration(configured_path),
-            metadata=output_metadata,
-            source=(
-                f"configured {source_robot}/{controller_device}: {configured_path} "
-                f"sha256={output_metadata['sha256']}"
-            ),
-        )
-
-    if snapshot is not None:
-        output_metadata = dict(snapshot)
-        output_metadata["applied_to_state"] = True
-        return ConversionTcpCalibrationSelection(
-            calibration=controller_tcp_calibration_from_metadata(snapshot),
-            metadata=output_metadata,
-            source=f"legacy dataset metadata sha256={snapshot.get('sha256', 'unknown')}",
-        )
-
-    fallback_path = calibration_path_for_device(controller_device)
-    output_metadata = controller_tcp_calibration_metadata(
-        fallback_path,
-        applied_to_state=True,
-        source_robot=source_robot,
-        tracking_device=controller_device,
-    )
-    return ConversionTcpCalibrationSelection(
-        calibration=load_controller_tcp_calibration(fallback_path),
-        metadata=output_metadata,
-        source=(
-            f"legacy device fallback {controller_device}: {fallback_path} "
-            f"sha256={output_metadata['sha256']}"
-        ),
-    )
-
-
-def _apply_tcp_calibration_to_states(
-    states: np.ndarray,
-    calibration: ControllerTcpCalibration,
-) -> np.ndarray:
-    """Return raw states whose left/right pose slots are calibrated TCP poses."""
-    raw_left: list[np.ndarray] = []
-    raw_right: list[np.ndarray] = []
-    for state in states:
-        left, right = raw_state_pose7_pair(state)
-        raw_left.append(left)
-        raw_right.append(right)
-
-    left_tcp, right_tcp = apply_controller_tcp_calibration(
-        np.asarray(raw_left, dtype=np.float32),
-        np.asarray(raw_right, dtype=np.float32),
-        calibration,
-    )
-    calibrated = np.asarray(states, dtype=np.float32).copy()
-    calibrated[:, LEFT_POSE_SLICE] = left_tcp
-    calibrated[:, RIGHT_POSE_SLICE] = right_tcp
-    return calibrated
-
-
-def _solver_config(runtime, args: argparse.Namespace):
-    base = runtime.config.ik_weights
-
-    def override(name: str, fallback):
-        value = getattr(args, name, None)
-        return fallback if value is None else float(value)
-
-    return runtime.config_cls(
-        pos_weight=override("pos_weight", base.pos_weight),
-        ori_weight=override("ori_weight", base.ori_weight),
-        rest_weight=override("rest_weight", base.rest_weight),
-        posture_weight=override("posture_weight", base.posture_weight),
-        manipulability_weight=override(
-            "manipulability_weight",
-            base.manipulability_weight,
-        ),
-        max_joint_delta=override("max_joint_delta", base.max_joint_delta)
-        if base.max_joint_delta is not None or args.max_joint_delta is not None
-        else None,
-        max_reach=override("max_reach", base.max_reach)
-        if base.max_reach is not None or args.max_reach is not None
-        else None,
-    )
-
-
-def solve_joint_trajectory_from_raw_states(
-    *,
-    args: argparse.Namespace,
-    states: np.ndarray,
-) -> tuple[np.ndarray, str | None]:
-    """Solve joints with the same retargeting loop used by replay_in_sim.py."""
-    if args.raw_controller_debug:
-        states_for_retarget = np.asarray(states, dtype=np.float32)
-        calibration_source = None
-    else:
-        selection = getattr(args, "controller_tcp_selection", None)
-        if selection is None:
-            calibration = load_controller_tcp_calibration(
-                args.controller_tcp_calibration
-            )
-            calibration_source = str(args.controller_tcp_calibration)
-        else:
-            calibration = selection.calibration
-            calibration_source = selection.source
-        states_for_retarget = _apply_tcp_calibration_to_states(
-            states,
-            calibration,
-        )
-
-    runtime = load_embodiment(args.embodiment)
-    cfg = _solver_config(runtime, args)
-    q = runtime.config.home_q.astype(np.float32).copy()
-    solver = runtime.solver_cls(config=cfg)
-    home_left_pose7, home_right_pose7 = solver.fk_pose7(q)
-    first_left_pose7, first_right_pose7 = raw_state_pose7_pair(states_for_retarget[0])
-
-    anchors = None
-    left_adapter = None
-    right_adapter = None
-    if args.retarget_mode == "anchored":
-        anchors = retarget_anchors_from_raw_state(
-            states_for_retarget[0],
-            left_robot_pose7=home_left_pose7,
-            right_robot_pose7=home_right_pose7,
-            max_reach=cfg.max_reach,
-        )
-    else:
-        left_adapter = local_frame_adapter(first_left_pose7, home_left_pose7)
-        right_adapter = local_frame_adapter(first_right_pose7, home_right_pose7)
-
-    qs: list[np.ndarray] = []
-    left_targets: list[np.ndarray] = []
-    right_targets: list[np.ndarray] = []
-    left_achieved: list[np.ndarray] = []
-    right_achieved: list[np.ndarray] = []
-
-    for i, state in enumerate(states_for_retarget):
-        raw_left, raw_right = raw_state_pose7_pair(state)
-        if args.retarget_mode == "anchored":
-            if anchors is None:
-                raise RuntimeError("Anchored retarget mode was not initialized.")
-            left_pose7, right_pose7 = raw_state_robot_target_pose7(state, anchors)
-            q = solver.ik(
-                q,
-                left_pose=(left_pose7[:3], left_pose7[3:7]),
-                right_pose=(right_pose7[:3], right_pose7[3:7]),
-            )
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
-        elif i == 0:
-            left_pose7 = home_left_pose7.copy()
-            right_pose7 = home_right_pose7.copy()
-            fk_left_pose7 = home_left_pose7.copy()
-            fk_right_pose7 = home_right_pose7.copy()
-        else:
-            if left_adapter is None or right_adapter is None:
-                raise RuntimeError("Local-relative retarget mode was not initialized.")
-            prev_left, prev_right = raw_state_pose7_pair(states_for_retarget[i - 1])
-            base_left = (
-                left_targets[-1]
-                if args.compose_source == "commanded"
-                else left_achieved[-1]
-            )
-            base_right = (
-                right_targets[-1]
-                if args.compose_source == "commanded"
-                else right_achieved[-1]
-            )
-            left_pose7 = local_relative_robot_target_pose7(
-                previous_source_pose7=prev_left,
-                current_source_pose7=raw_left,
-                base_robot_pose7=base_left,
-                adapter_rot=left_adapter,
-                home_robot_pose7=home_left_pose7,
-                translation_scale=args.translation_scale,
-                max_reach=cfg.max_reach,
-            )
-            right_pose7 = local_relative_robot_target_pose7(
-                previous_source_pose7=prev_right,
-                current_source_pose7=raw_right,
-                base_robot_pose7=base_right,
-                adapter_rot=right_adapter,
-                home_robot_pose7=home_right_pose7,
-                translation_scale=args.translation_scale,
-                max_reach=cfg.max_reach,
-            )
-            q = solver.ik(
-                q,
-                left_pose=(left_pose7[:3], left_pose7[3:7]),
-                right_pose=(right_pose7[:3], right_pose7[3:7]),
-            )
-            fk_left_pose7, fk_right_pose7 = solver.fk_pose7(q)
-
-        qs.append(q.copy())
-        left_targets.append(left_pose7)
-        right_targets.append(right_pose7)
-        left_achieved.append(fk_left_pose7)
-        right_achieved.append(fk_right_pose7)
-        if (i + 1) % 100 == 0 or (i + 1) == len(states_for_retarget):
-            print(f"    frame {i + 1}/{len(states_for_retarget)}", end="\r", flush=True)
-
-    print()
-    joints = np.asarray(qs, dtype=np.float32)
-    _write_gripper_joints(joints, states=states, runtime=runtime, args=args)
-    return joints, calibration_source
-
-
-def _write_gripper_joints(
-    joints: np.ndarray,
-    *,
-    states: np.ndarray,
-    runtime,
-    args: argparse.Namespace,
-) -> None:
-    """Drive the finger joints from the recorded HandUMI opening widths.
-
-    ``state[14]``/``state[15]`` carry the left/right opening in meters;
-    normalized by --gripper-max-width-m and scaled to each finger's URDF
-    range (same mapping ``handumi teleop`` renders). Recordings without Feetech
-    (widths all zero) fall back to the constant --gripper opening.
-    """
-    widths_m = np.asarray(states, dtype=np.float32)[
-        :, [LEFT_GRIPPER_INDEX, RIGHT_GRIPPER_INDEX]
-    ]
-    configured_max_width = (
-        runtime.config.gripper_max_width_m
-        if args.gripper_max_width_m is None
-        else args.gripper_max_width_m
-    )
-    max_w = max(float(configured_max_width), 1e-6)
-    normalized = np.clip(widths_m / max_w, 0.0, 1.0)
-    if not np.any(widths_m > 0):
-        normalized[:] = float(np.clip(args.gripper, 0.0, 1.0))
-        print(f"    no recorded widths — constant gripper opening {args.gripper:.2f}")
-    for column, side in enumerate(("left", "right")):
-        for finger in runtime.finger_joints.get(side, ()):
-            if hasattr(finger, "closed_value") and hasattr(finger, "open_value"):
-                joints[:, finger.index] = finger.closed_value + (
-                    normalized[:, column] * (finger.open_value - finger.closed_value)
-                )
-            else:
-                # Compatibility with lightweight test/runtime doubles.
-                joint_index, open_value = finger
-                joints[:, joint_index] = normalized[:, column] * open_value
-
-
-# ---------------------------------------------------------------------------
-# Per-episode IK processing
-# ---------------------------------------------------------------------------
+    args._collision_checker = checker
 
 
 def _presolve_worker_state(*, args: argparse.Namespace) -> dict[str, object]:
-    """在每个 spawn 进程中保存可序列化的转换配置。"""
+    """在共享进程内保存转换配置供多线程预求解读取。"""
     return {"args": args}
 
 
 def _presolve_one(episode: int, state: dict[str, object]) -> dict[str, object]:
-    """预求解一段；失败留给主进程按原有流程处理。"""
-    import contextlib
-    import io
-
-    from handumi.scripts.replay.replay_prepare import prepare_episode as _solve
-
+    """预求解一段；失败留给主进程按原有流程处理或复用确定性错误。"""
     args = state["args"]
     captured = io.StringIO()
     try:
         replay_args = _replay_args_for_episode(args, episode)
-        with contextlib.redirect_stdout(captured):
-            rollout = _solve(replay_args)
-    except (Exception, SystemExit) as exc:
+        with _capture_thread_stdout(captured):
+            rollout = _prepare_conversion_rollout(args, replay_args)
+    except SystemExit as exc:
+        return {
+            "episode": episode,
+            "error": str(exc),
+            "is_system_exit": True,
+            "initial_fidelity_failure": _debug_initial_fidelity_failure(args, exc),
+        }
+    except Exception as exc:
         return {"episode": episode, "error": str(exc)}
     return {
         "episode": episode,
@@ -1036,21 +576,9 @@ def _presolve_one(episode: int, state: dict[str, object]) -> dict[str, object]:
 def _cached_solve_for(
     args: argparse.Namespace, episode: int
 ) -> dict[str, np.ndarray] | None:
-    """查找配置有效的筛选轨迹或完整回放缓存。"""
+    """读取与本次求解设置匹配的完整回放缓存。"""
     if args.no_solve_cache or getattr(args, "refresh_cache", False):
         return None
-    selection = getattr(args, "deployment_selection", None)
-    cached = load_cached_solve(
-        args.root,
-        robot=args.embodiment,
-        episode=episode,
-        signature=solver_signature(
-            _replay_args_for_episode(args, episode),
-            deployment_path=selection.path if selection is not None else None,
-        ),
-    )
-    if cached is not None:
-        return cached
     # 完整回放缓存与消费端使用相同校验；出错时留给逐段处理报告。
     from handumi.scripts.replay.replay_prepare import load_prepared_episode
 
@@ -1060,27 +588,77 @@ def _cached_solve_for(
         return None
 
 
+_DEFAULT_CACHED_SOLVE_FOR = _cached_solve_for
+
+
+def _probe_cached_solve(
+    args: argparse.Namespace, episode: int
+) -> tuple[str, dict[str, np.ndarray] | str | None]:
+    """探测完整回放缓存，区分命中轨迹、确定性失败与未命中。"""
+    from handumi.scripts.replay.replay_prepare import load_prepared_episode
+
+    captured = io.StringIO()
+    try:
+        replay_args = _replay_args_for_episode(args, episode)
+        with _capture_thread_stdout(captured):
+            cached = load_prepared_episode(replay_args)
+    except SystemExit as exc:
+        if not _debug_initial_fidelity_failure(args, exc):
+            return "failed", str(exc)
+        return "miss", None
+    except Exception:
+        return "miss", None
+    if cached is not None:
+        return "hit", cached
+    return "miss", None
+
+
 def presolve_episodes(
     args: argparse.Namespace,
     episodes: list[int],
     *,
     jobs: int | None,
 ) -> dict[int, dict[str, np.ndarray]]:
-    """Solve the episodes the screening cache does not already hold.
+    """多线程预求解没有完整回放缓存的回合，返回按源回合编号索引的轨迹。"""
+    from handumi.dataset.parallel import describe_jobs, resolve_jobs
 
-    Conversion writes one dataset sequentially, but the IK it needs per episode
-    is independent, so the solving is done up front and the writing stays in
-    order. Episodes already cached by screening are skipped: the cached solve is
-    the one the review graded, and re-solving it would only invite the float32
-    drift the cache exists to avoid.
-    """
-    from handumi.dataset.parallel import describe_jobs, map_episodes, resolve_jobs
+    cached_rollouts: dict[int, dict[str, np.ndarray]] = {}
+    presolve_failures: dict[int, str] = {}
+    missing: list[int] = []
 
-    missing = [
-        episode
-        for episode in episodes
-        if _cached_solve_for(args, episode) is None
-    ]
+    use_default_probe = (
+        _cached_solve_for is _DEFAULT_CACHED_SOLVE_FOR
+        and not getattr(args, "no_solve_cache", False)
+        and not getattr(args, "refresh_cache", False)
+    )
+    if use_default_probe:
+        probe_workers = resolve_jobs(jobs, len(episodes), min_episodes_per_job=1)
+        if probe_workers > 1:
+            with _thread_local_stdout_proxy(), ThreadPoolExecutor(max_workers=probe_workers) as pool:
+                probe_results = list(pool.map(lambda ep: (ep, _probe_cached_solve(args, ep)), episodes))
+        else:
+            probe_results = [(ep, _probe_cached_solve(args, ep)) for ep in episodes]
+        for episode, (status, payload) in probe_results:
+            if status == "hit":
+                assert isinstance(payload, dict)
+                cached_rollouts[episode] = payload
+            elif status == "failed":
+                presolve_failures[episode] = str(payload)
+            else:
+                missing.append(episode)
+    else:
+        for episode in episodes:
+            cached = _cached_solve_for(args, episode)
+            if cached is not None:
+                cached_rollouts[episode] = cached
+            else:
+                missing.append(episode)
+
+    try:
+        args._cached_rollouts = cached_rollouts
+        args._presolve_failures = presolve_failures
+    except Exception:
+        pass
     workers = resolve_jobs(jobs, len(missing), min_episodes_per_job=1)
     if not missing:
         print("[convert] pre-solving: 0 episodes; no worker pool needed")
@@ -1088,29 +666,30 @@ def presolve_episodes(
     print(f"[convert] pre-solving {describe_jobs(workers, len(missing))}")
     if workers <= 1:
         return {}
-    results = map_episodes(
-        missing,
-        setup=_presolve_worker_state,
-        setup_kwargs={"args": args},
-        task=_presolve_one,
-        jobs=workers,
-    )
+
+    state = _presolve_worker_state(args=args)
+    with _thread_local_stdout_proxy(), ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_presolve_one, episode, state) for episode in missing]
+        results = [future.result() for future in futures]
+
     solved: dict[int, dict[str, np.ndarray]] = {}
     for item in results:
+        ep = int(item["episode"])
         if "rollout" in item:
-            solved[int(item["episode"])] = item["rollout"]
+            solved[ep] = item["rollout"]
+        elif item.get("is_system_exit") and not item.get("initial_fidelity_failure"):
+            presolve_failures[ep] = str(item["error"])
+    try:
+        args._presolve_failures = presolve_failures
+    except Exception:
+        pass
     return solved
 
 
 def _replay_args_for_episode(
     args: argparse.Namespace, source_episode_index: int
 ) -> argparse.Namespace:
-    """The replay solver's arguments for one episode.
-
-    Shared by the in-line solve and the parallel pre-solve so both ask the
-    solver for exactly the same thing; a divergence here would show up as
-    joints that disagree with the screening report that graded them.
-    """
+    """为单段和并行求解构造相同的回放参数和 IK 精度策略。"""
     from handumi.scripts.replay.replay_in_sim import (
         build_parser as build_replay_parser,
     )
@@ -1123,7 +702,9 @@ def _replay_args_for_episode(
     replay_args.robot = args.embodiment
     replay_args.source = args.source
     replay_args.retarget_mode = args.retarget_mode
-    replay_args.base_placement = getattr(args, "base_placement", "auto")
+    replay_args.base_placement = args.base_placement
+    replay_args.start_reference = args.start_reference
+    replay_args.approach_seconds = args.approach_seconds
     replay_args.compose_source = args.compose_source
     replay_args.translation_scale = args.translation_scale
     replay_args.controller_device = args.controller_device
@@ -1141,11 +722,41 @@ def _replay_args_for_episode(
     replay_args.max_ik_position_error_m = args.max_ik_position_error_m
     replay_args.max_ik_rotation_error_deg = args.max_ik_rotation_error_deg
     replay_args.table_clearance_warning_m = args.table_clearance_warning_m
-    replay_args.strict_ik = args.strict_ik or args.retarget_mode == "absolute-tcp"
+    replay_args.strict_ik = not getattr(args, "debug", False)
+    replay_args.report_ik_fidelity_warning = replay_args.strict_ik
     replay_args.cache_dir = getattr(args, "cache_dir", None)
     replay_args.no_cache = args.no_solve_cache
     replay_args.refresh_cache = getattr(args, "refresh_cache", False)
+    shared_runtime = getattr(args, "_runtime", None)
+    if shared_runtime is not None:
+        replay_args._episode_runtime = shared_runtime
+    shared_checker = getattr(args, "_collision_checker", None)
+    if shared_checker is not None:
+        replay_args._episode_collision_checker = shared_checker.clone()
     return replay_args
+
+
+def _debug_initial_fidelity_failure(args: argparse.Namespace, exc: SystemExit) -> bool:
+    """识别可在调试模式下继续求解的首帧精度错误。"""
+    return getattr(args, "debug", False) and str(exc).startswith(ik_debug.INITIAL_FIDELITY_FAILURE)
+
+
+def _prepare_conversion_rollout(
+    args: argparse.Namespace, replay_args: argparse.Namespace, *, initial_failed: bool = False,
+) -> dict[str, np.ndarray]:
+    """首帧准备超差时在本次调用内续算，并隔离共享缓存。"""
+    from handumi.scripts.replay.replay_prepare import prepare_episode
+
+    if not initial_failed:
+        try:
+            return prepare_episode(replay_args)
+        except SystemExit as exc:
+            if not _debug_initial_fidelity_failure(args, exc):
+                raise
+    debug_args = argparse.Namespace(**vars(replay_args))
+    debug_args.no_cache = True
+    debug_args.allow_initial_tcp_error = True
+    return prepare_episode(debug_args)
 
 
 def _solve_with_replay_pipeline(
@@ -1153,70 +764,48 @@ def _solve_with_replay_pipeline(
     args: argparse.Namespace,
     source_episode_index: int,
 ) -> dict[str, np.ndarray]:
-    """Run the replay solver so absolute-table conversion has exact qpos parity."""
-    from handumi.scripts.replay.replay_prepare import (
-        load_prepared_episode,
-        prepare_episode,
-    )
+    """优先复用内存预求解或完整缓存轨迹，缺失时求解并验收。"""
+    from handumi.scripts.replay.replay_prepare import load_prepared_episode
 
-    replay_args = _replay_args_for_episode(args, source_episode_index)
-    # Screening already solved every episode with this solver; repeating it here
-    # doubles the IK cost of the pipeline for an identical result. The cached
-    # trajectory is only used when the solver settings match exactly, and the
-    # gate has already refused a stale dataset or robot geometry.
-    if not args.no_solve_cache and not getattr(args, "refresh_cache", False):
-        complete = load_prepared_episode(replay_args)
-        if complete is not None:
-            _require_absolute_tcp_fidelity(args, complete)
-            print(f"[convert] reusing complete replay cache for episode {source_episode_index}")
-            return complete
-        selection = getattr(args, "deployment_selection", None)
-        cached = load_cached_solve(
-            args.root,
-            robot=args.embodiment,
-            episode=source_episode_index,
-            signature=solver_signature(
-                replay_args,
-                deployment_path=selection.path if selection is not None else None,
-            ),
-        )
-        if cached is not None:
-            _require_absolute_tcp_fidelity(args, cached)
-            print(
-                f"[convert] reusing the screened solve for episode "
-                f"{source_episode_index}"
-            )
-            return cached
     presolved = getattr(args, "presolved", {}).get(source_episode_index)
     if presolved is not None:
         _require_absolute_tcp_fidelity(args, presolved)
         return presolved
-    return prepare_episode(replay_args)
+    cached_mem = getattr(args, "_cached_rollouts", {}).get(source_episode_index)
+    if cached_mem is not None:
+        _require_absolute_tcp_fidelity(args, cached_mem)
+        print(f"[convert] reusing complete replay cache for episode {source_episode_index}")
+        return cached_mem
+    presolve_failure = getattr(args, "_presolve_failures", {}).get(source_episode_index)
+    if presolve_failure is not None:
+        raise SystemExit(presolve_failure)
+
+    replay_args = _replay_args_for_episode(args, source_episode_index)
+    initial_failed = False
+    if not args.no_solve_cache and not getattr(args, "refresh_cache", False):
+        try:
+            complete = load_prepared_episode(replay_args)
+        except SystemExit as exc:
+            if not _debug_initial_fidelity_failure(args, exc):
+                raise
+            initial_failed = True
+        else:
+            if complete is not None:
+                _require_absolute_tcp_fidelity(args, complete)
+                print(f"[convert] reusing complete replay cache for episode {source_episode_index}")
+                return complete
+    return _prepare_conversion_rollout(args, replay_args, initial_failed=initial_failed)
 
 
 def _require_absolute_tcp_fidelity(args: argparse.Namespace, rollout: dict[str, np.ndarray]) -> None:
-    """复核缓存和预求解的 TCP 误差，拒绝输出任何超差帧。"""
-    if args.retarget_mode != "absolute-tcp":
+    """复核完整轨迹，调试模式仅放宽 TCP 误差门槛。"""
+    frames, pos, rot = ik_debug.fidelity_errors(rollout)
+    if getattr(args, "debug", False):
         return
-    frames = rollout.get("frame_indices", np.arange(len(rollout["qpos"])))
-    if (len(frames) != len(rollout["qpos"]) or any(
-        len(rollout[f"{side}_{metric}"]) != len(frames)
-        for side in ("left", "right") for metric in ("pos_error_m", "rot_error_deg")
-    )):
-        raise SystemExit("Invalid cached TCP rollout: frame, joint and error lengths differ.")
-    failures = []
-    for i, frame in enumerate(frames):
-        values = [float(rollout[f"{side}_{metric}"][i])
-                  for side in ("left", "right")
-                  for metric in ("pos_error_m", "rot_error_deg")]
-        if not np.isfinite(rollout["qpos"][i]).all() or not np.isfinite(values).all():
-            raise SystemExit(f"Invalid non-finite cached joint or TCP error at frame {int(frame)}.")
-        pos = max(values[0], values[2])
-        rot = max(values[1], values[3])
-        if pos > args.max_ik_position_error_m or rot > args.max_ik_rotation_error_deg:
-            failures.append(f"{int(frame)}: {pos * 1000:.2f}mm/{rot:.2f}deg")
-    if failures:
-        raise SystemExit("IK fidelity threshold exceeded; frames (position/rotation): " + ", ".join(failures))
+    bad = np.flatnonzero((pos > args.max_ik_position_error_m) | (rot > args.max_ik_rotation_error_deg))
+    if len(bad):
+        failures = ", ".join(f"{int(frames[i])}: {pos[i] * 1000:.2f}mm/{rot[i]:.2f}deg" for i in bad)
+        raise SystemExit("IK fidelity threshold exceeded; frames (position/rotation): " + failures)
 
 
 def _canonical_command_states_from_rollout(
@@ -1236,36 +825,6 @@ def _canonical_command_states_from_rollout(
     )
 
 
-def _piper_command_states_from_rollout(
-    rollout: dict[str, np.ndarray],
-    *,
-    actuated_names: list[str] | tuple[str, ...],
-    gripper_max_width_m: float,
-) -> np.ndarray:
-    """Backward-compatible Piper helper kept for older callers/tests."""
-    qpos = np.asarray(rollout["qpos"], dtype=np.float32)
-    openings = np.asarray(rollout["gripper_normalized"], dtype=np.float32)
-    if openings.shape != (len(qpos), 2):
-        raise ValueError(
-            "Piper conversion requires replay gripper_normalized with shape "
-            f"({len(qpos)}, 2), got {openings.shape}."
-        )
-    names = list(actuated_names)
-    arm_indices = {
-        side: [names.index(f"{side}_joint{joint}") for joint in range(1, 7)]
-        for side in ("left", "right")
-    }
-    width_m = np.clip(openings, 0.0, 1.0) * np.float32(gripper_max_width_m)
-    return np.column_stack(
-        [
-            qpos[:, arm_indices["left"]],
-            width_m[:, 0],
-            qpos[:, arm_indices["right"]],
-            width_m[:, 1],
-        ]
-    ).astype(np.float32)
-
-
 def _output_joint_names(
     args: argparse.Namespace,
     runtime,
@@ -1281,29 +840,8 @@ def process_episode(
     episode_index: int,
     source_episode_index: int,
     task: str,
-) -> Any:
-    """Run IK retargeting on one episode and return an EpisodeResult.
-
-    A fresh retargeter is built for each episode so the local-relative
-    calibration is relative to that episode's first frame.
-
-    Parameters
-    ----------
-    args:
-        Parsed CLI args.
-    states:
-        Raw HandUMI states of shape ``(T, 16)``.
-    episode_index:
-        Index in the *output* dataset.
-    source_episode_index:
-        Index in the *source* dataset (for video copying).
-    task:
-        Task description string.
-
-    Returns
-    -------
-    EpisodeResult
-    """
+) -> EpisodeResult:
+    """求解完整回合，平滑合格的 RM75B 轨迹，再配对相邻帧关节状态和动作。"""
     from handumi.dataset import EpisodeResult
 
     if len(states) < 2:
@@ -1312,92 +850,119 @@ def process_episode(
             "cannot construct (state, action) pairs."
         )
 
-    if args.retarget_mode in {"absolute-table", "absolute-tcp"} or getattr(args, "umi_v2", False):
-        try:
-            rollout = _solve_with_replay_pipeline(
-                args=args,
-                source_episode_index=source_episode_index,
-            )
-        except SystemExit as exc:
-            raise RuntimeError(str(exc)) from exc
-        qpos = np.asarray(rollout["qpos"], dtype=np.float32)
-        if len(qpos) != len(states):
-            raise RuntimeError(
-                "Replay-parity solver returned "
-                f"{len(qpos)} frames for {len(states)} source frames."
-            )
-        if hasattr(args, "embodiment"):
-            runtime = load_embodiment(args.embodiment)
-            joint_array = _canonical_command_states_from_rollout(
-                rollout,
-                runtime=runtime,
-            )
-        else:
-            joint_array = qpos
-        args.ik_reports.append(
-            {
-                "source_episode_index": source_episode_index,
-                "qpos_sha256": hashlib.sha256(qpos.tobytes()).hexdigest(),
-                "output_state_sha256": hashlib.sha256(
-                    joint_array.tobytes()
-                ).hexdigest(),
-                "frames": len(qpos),
-                "retarget_mode": str(rollout["retarget_mode"][0]),
-                "base_placement": {
-                    "policy": str(rollout["base_placement_policy"][0]),
-                    "scope": str(rollout["base_placement_scope"][0]),
-                    "verified": bool(rollout["base_placement_verified"][0]),
-                    "table_from_robot_pose7": rollout["table_from_robot_pose7"][0].tolist(),
-                    "robot_from_table_pose7": rollout["robot_from_table_pose7"][0].tolist(),
-                    "diagnostics": json.loads(str(rollout["base_placement_diagnostics_json"][0]) or "{}"),
-                } if args.retarget_mode == "absolute-tcp" else None,
-                "max_position_error_m": float(
-                    max(
-                        np.max(rollout["left_pos_error_m"]),
-                        np.max(rollout["right_pos_error_m"]),
-                    )
-                ),
-                "max_rotation_error_deg": float(
-                    max(
-                        np.max(rollout["left_rot_error_deg"]),
-                        np.max(rollout["right_rot_error_deg"]),
-                    )
-                ),
-                "initial_solve_iterations": int(
-                    rollout["initial_solve_iterations"][0]
-                ),
-                "gripper_source": str(rollout["gripper_source"][0]),
-            }
-        )
-    else:
-        qpos, _ = solve_joint_trajectory_from_raw_states(
+    try:
+        rollout = _solve_with_replay_pipeline(
             args=args,
-            states=states,
+            source_episode_index=source_episode_index,
         )
-        if hasattr(args, "embodiment"):
-            runtime = load_embodiment(args.embodiment)
-            joint_array = canonicalize_joint_trajectory(
-                qpos,
-                runtime=runtime,
-                gripper_widths_m=raw_state_gripper_widths_m(states),
-                fallback_gripper=getattr(args, "gripper", 1.0),
+        if args.embodiment == "rm75b" and args.retarget_mode == "absolute-tcp" and not getattr(args, "debug", False):
+            smooth_kwargs: dict[str, Any] = {}
+            shared_runtime = getattr(args, "_runtime", None)
+            if shared_runtime is not None:
+                smooth_kwargs["runtime"] = shared_runtime
+                shared_checker = getattr(args, "_collision_checker", None)
+                if shared_checker is not None:
+                    smooth_kwargs["checker"] = shared_checker.clone()
+            rollout = smooth_rm75b_rollout(
+                rollout,
+                max_position_m=args.max_ik_position_error_m,
+                max_rotation_deg=args.max_ik_rotation_error_deg,
+                **smooth_kwargs,
             )
-        else:
-            joint_array = qpos
+            rejected = rollout["joint_smoothing_rejected_frames"].tolist()
+            if rejected:
+                print(f"[convert] episode {source_episode_index} retained original joints near frames {rejected}")
+        debug_data = (
+            ik_debug.diagnostics(
+                rollout,
+                max_position_m=args.max_ik_position_error_m,
+                max_rotation_deg=args.max_ik_rotation_error_deg,
+            )
+            if getattr(args, "debug", False) else None
+        )
+    except SystemExit as exc:
+        raise RuntimeError(str(exc)) from exc
+    qpos = np.asarray(rollout["qpos"], dtype=np.float32)
+    if len(qpos) != len(states):
+        raise RuntimeError(
+            "Replay-parity solver returned "
+            f"{len(qpos)} frames for {len(states)} source frames."
+        )
+    runtime = getattr(args, "_runtime", None) or load_embodiment(args.embodiment)
+    joint_array = _canonical_command_states_from_rollout(rollout, runtime=runtime)
+    args.ik_reports.append(
+        {
+            "source_episode_index": source_episode_index,
+            "qpos_sha256": hashlib.sha256(qpos.tobytes()).hexdigest(),
+            "output_state_sha256": hashlib.sha256(
+                joint_array.tobytes()
+            ).hexdigest(),
+            "frames": len(qpos),
+            "retarget_mode": str(rollout["retarget_mode"][0]),
+            "base_placement": {
+                "policy": str(rollout["base_placement_policy"][0]),
+                "scope": str(rollout["base_placement_scope"][0]),
+                "verified": bool(rollout["base_placement_verified"][0]),
+                "table_from_robot_pose7": rollout["table_from_robot_pose7"][0].tolist(),
+                "robot_from_table_pose7": rollout["robot_from_table_pose7"][0].tolist(),
+                "diagnostics": json.loads(str(rollout["base_placement_diagnostics_json"][0]) or "{}"),
+            },
+            "max_position_error_m": float(
+                max(
+                    np.max(rollout["left_pos_error_m"]),
+                    np.max(rollout["right_pos_error_m"]),
+                )
+            ),
+            "max_rotation_error_deg": float(
+                max(
+                    np.max(rollout["left_rot_error_deg"]),
+                    np.max(rollout["right_rot_error_deg"]),
+                )
+            ),
+            "initial_solve_iterations": int(
+                rollout["initial_solve_iterations"][0]
+            ),
+            "gripper_source": str(rollout["gripper_source"][0]),
+            **{
+                key: rollout[key].tolist()
+                for key in ("joint_smoothing_accepted_frames", "joint_smoothing_rejected_frames")
+                if key in rollout
+            },
+        }
+    )
     states = joint_array[:-1]               # t = 0 … T-2
     actions = joint_array[1:]               # t = 1 … T-1
 
-    return EpisodeResult(
+    result = EpisodeResult(
         episode_index=episode_index,
         states=states,
         actions=actions,
         task=task,
         source_episode_index=source_episode_index,
-        calibration_id=-1 if getattr(args, "raw_controller_debug", False) else 0,
+        calibration_id=0,
         source_kind=0,
         gripper_normalized=np.asarray(rollout["gripper_normalized"][:-1], dtype=np.float32) if getattr(args, "umi_v2", False) else None,
         action_gripper_normalized=np.asarray(rollout["gripper_normalized"][1:], dtype=np.float32) if getattr(args, "umi_v2", False) else None,
     )
+    if debug_data is not None:
+        args.debug_diagnostics[episode_index] = debug_data
+        report = args.ik_reports[-1]
+        failures = debug_data["source_frame_indices"][ik_debug.failed_frames(debug_data)]
+        report["failed_frames"] = len(failures)
+        report["initial_fidelity_exceeded"] = bool(debug_data["initial_fidelity_exceeded"].item())
+        first = f", first source frame={failures[0]}" if len(failures) else ""
+        print(
+            f"  DEBUG: {len(failures)}/{len(qpos)} frames exceeded TCP limits{first}, "
+            f"peak={report['max_position_error_m'] * 1000:.2f}mm/"
+            f"{report['max_rotation_error_deg']:.2f}deg"
+        )
+        if report["initial_fidelity_exceeded"]:
+            print(
+                "  DEBUG: initial TCP preparation exceeded limits, "
+                f"error={debug_data['initial_max_position_error_m'].item() * 1000:.2f}mm/"
+                f"{debug_data['initial_max_rotation_error_deg'].item():.2f}deg"
+            )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1430,6 +995,55 @@ def push_to_hub(
     print(f"Pushed dataset to https://huggingface.co/datasets/{repo_id}")
 
 
+_DEFAULT_DATASET_CARD_TEMPLATE = """---
+# For reference on dataset card metadata, see the spec: https://github.com/huggingface/hub-docs/blob/main/datasetcard.md?plain=1
+# Doc / guide: https://huggingface.co/docs/hub/datasets-cards
+# prettier-ignore
+{{card_data}}
+---
+
+This dataset was created using [LeRobot](https://github.com/huggingface/lerobot).
+
+{% if repo_id is defined and repo_id %}
+<a class="flex" href="https://huggingface.co/spaces/lerobot/visualize_dataset?path={{ repo_id }}">
+<img class="block dark:hidden" src="https://huggingface.co/datasets/huggingface/badges/resolve/main/visualize-this-dataset-xl.svg"/>
+<img class="hidden dark:block" src="https://huggingface.co/datasets/huggingface/badges/resolve/main/visualize-this-dataset-xl-dark.svg"/>
+</a>
+{% endif %}
+
+## Dataset Description
+
+{{ dataset_description | default("", true) }}
+
+- **Homepage:** {{ url | default("[More Information Needed]", true)}}
+- **Paper:** {{ paper | default("[More Information Needed]", true)}}
+- **License:** {{ license | default("[More Information Needed]", true)}}
+
+## Dataset Structure
+
+{{ dataset_structure | default("[More Information Needed]", true)}}
+
+## Citation
+
+**BibTeX:**
+
+```bibtex
+{{ citation_bibtex | default("[More Information Needed]", true)}}
+```
+"""
+
+
+def _load_lerobot_card_template() -> str:
+    """读取 LeRobot 数据卡片模板而不触发重量级顶层包导入。"""
+    spec = importlib.util.find_spec("lerobot")
+    if spec is not None and spec.submodule_search_locations:
+        for base in spec.submodule_search_locations:
+            template = Path(base) / "datasets" / "card_template.md"
+            if template.is_file():
+                return template.read_text(encoding="utf-8")
+    return _DEFAULT_DATASET_CARD_TEMPLATE
+
+
 def _write_converted_dataset_readme(
     output_root: Path,
     *,
@@ -1438,9 +1052,7 @@ def _write_converted_dataset_readme(
     embodiment: str,
 ) -> None:
     """Write a Hub card that identifies the joint-level derivation."""
-    from lerobot.datasets.utils import create_lerobot_dataset_card
-
-    from handumi.dataset.lerobot_compat import DatasetCardInfo
+    from huggingface_hub import DatasetCard, DatasetCardData
 
     info = json.loads((output_root / "meta" / "info.json").read_text())
     handumi_info = info.get("handumi", {})
@@ -1462,16 +1074,36 @@ def _write_converted_dataset_readme(
         )
     else:
         representation = "The state uses the selected embodiment joint layout."
-    card = create_lerobot_dataset_card(
-        tags=["HandUMI", embodiment, "joint-level"],
-        dataset_info=DatasetCardInfo(info),
+    debug_note = (
+        "Simulation debug data may contain TCP tracking errors. "
+        if handumi_info.get(ik_debug.METADATA_KEY) is True else ""
+    )
+    dataset_structure = (
+        "[meta/info.json](meta/info.json):\n"
+        f"```json\n{json.dumps(info, indent=4)}\n```\n"
+    )
+    card_data = DatasetCardData(
+        license="other",
+        tags=["LeRobot", "HandUMI", embodiment, "joint-level"],
+        task_categories=["robotics"],
+        configs=[
+            {
+                "config_name": "default",
+                "data_files": "data/*/*.parquet",
+            }
+        ],
+    )
+    card = DatasetCard.from_template(
+        card_data=card_data,
+        template_str=_load_lerobot_card_template(),
         license="other",
         repo_id=repo_id,
         dataset_description=(
-            f"Joint-level {embodiment} dataset derived from "
+            f"{debug_note}Joint-level {embodiment} dataset derived from "
             f"{source_repo_id}. {representation} observation.state[t] contains "
             "the command at t and action[t] contains the command at t+1."
         ),
+        dataset_structure=dataset_structure,
         url="https://github.com/murobotics-ai/handumi-sw",
     )
     card.save(output_root / "README.md")
@@ -1483,6 +1115,7 @@ def _write_converted_dataset_readme(
 
 
 def main() -> None:
+    """校验本机标定和录制数据，求解并写入标准关节数据集。"""
     raw_argv = list(sys.argv[1:])
     show_advanced = "--help-advanced" in raw_argv
     raw_argv = [value for value in raw_argv if value != "--help-advanced"]
@@ -1492,9 +1125,8 @@ def main() -> None:
         return
     args = parser.parse_args(raw_argv)
     args.ik_reports = []
+    args.debug_diagnostics = {}
 
-    if args.left_only and args.right_only:
-        parser.error("Use only one of --left-only or --right-only.")
     from handumi.dataset.selection import resolve_dataset_selection
 
     try:
@@ -1506,9 +1138,7 @@ def main() -> None:
         parser.error(str(exc))
     args.repo_id = selection.repo_id
     args.root = selection.root
-    from handumi.scripts.replay.replay_deployment import select_saved_dataset_placement
-
-    select_saved_dataset_placement(args, allow_explicit=True)
+    args.robot = args.embodiment
     _resolve_cli_profile(parser, args)
 
     # ------------------------------------------------------------------
@@ -1516,29 +1146,15 @@ def main() -> None:
     # ------------------------------------------------------------------
     source_repo_id = args.repo_id
     source_root = selection.root
-    output_layout = _resolve_output_layout(parser, args)
     output_repo_id, output_root = _resolve_conversion_output(
         args.output,
         source_repo_id=source_repo_id,
         embodiment=args.embodiment,
-        layout_suffix=None if output_layout is None else output_layout.robot_type,
+        debug=args.debug,
     )
-    final_root = output_root
-    if output_layout is not None:
-        if final_root.exists():
-            if not args.replace_output:
-                parser.error(f"{final_root} exists; pass --replace-output to overwrite it.")
-            shutil.rmtree(final_root)
-        # The canonical dataset is still solved and written first: it is the
-        # physical record and what the export transforms at the file level.
-        output_root = final_root.parent / f".{final_root.name}.canonical"
-        if output_root.exists():
-            shutil.rmtree(output_root)
-
-    # ------------------------------------------------------------------
-    # Ensure source metadata is available, then resolve metadata-driven defaults
-    # ------------------------------------------------------------------
-    from handumi.dataset import ensure_metadata, validate_raw_state_metadata
+    if args.debug and (output_root.exists() or output_root.is_symlink()):
+        parser.error(f"Debug output already exists: {output_root}")
+    from handumi.dataset import ensure_metadata
 
     source_info = ensure_metadata(
         repo_id=source_repo_id,
@@ -1546,40 +1162,30 @@ def main() -> None:
         revision=args.revision,
     )
     try:
-        validate_raw_state_metadata(source_info)
-    except ValueError as exc:
+        source_tcp, args.robot_tcp_selection = check_local_tcp_input(args, source_info)
+        args.controller_tcp_selection = _resolve_conversion_tcp_calibration(args, source_info, source_tcp)
+    except (OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))
     args.umi_v2 = source_info.get("handumi", {}).get("capture_schema") == "synchronized_sources_v2"
-    _resolve_retarget_mode(parser, args, source_info)
 
     print(
         "Conversion plan\n"
         f"  Source: {source_root} ({source_repo_id})\n"
         f"  Output: {output_root} ({output_repo_id})\n"
         f"  Robot profile: {args.embodiment}\n"
-        f"  Retargeting: {args.retarget_mode}\n"
+        f"  Retargeting: {args.retarget_mode} ({args.start_reference})\n"
         f"  Base placement: {args.base_placement}\n"
-        f"  Placement file: {getattr(getattr(args, 'deployment_selection', None), 'path', None) or args.deployment_calibration or 'automatic'}\n"
+        f"  Placement file: {args.deployment_selection.path}\n"
         f"  Episodes: {args.episodes or 'all'}\n"
-        f"  Output layout: {'canonical (radians + meters)' if output_layout is None else output_layout.robot_type + (' (use_degrees)' if output_layout.use_degrees and output_layout.degrees_option == 'optional' else '')}"
+        "  Output layout: canonical (radians + meters)"
     )
+    if args.debug:
+        print("  Debug: keep TCP precision failures for simulation")
     if args.dry_run:
         return
 
-    # ------------------------------------------------------------------
-    # Resolve calibration, then read episode count
-    # ------------------------------------------------------------------
-    if not args.raw_controller_debug:
-        try:
-            args.controller_tcp_selection = _resolve_conversion_tcp_calibration(
-                args,
-                source_info,
-            )
-        except (OSError, ValueError) as exc:
-            parser.error(f"Could not resolve source Controller->TCP calibration: {exc}")
-        print(f"Controller->TCP: {args.controller_tcp_selection.source}")
+    print(f"Controller->TCP: {args.controller_tcp_selection.source}")
     total_source_episodes = int(source_info.get("total_episodes", 0))
-    dataset_fps = int(source_info.get("fps", 30))
 
     if total_source_episodes <= 0:
         parser.error(
@@ -1598,43 +1204,6 @@ def main() -> None:
         f"Processing: {len(episode_indices)}  "
         f"{episode_indices[:5]}{'…' if len(episode_indices) > 5 else ''}"
     )
-
-    # Retargeting screening gate: never turn episodes a human has not cleared
-    # for this embodiment into joint targets.
-    gate = evaluate_screening_gate(
-        source_root,
-        robot=args.embodiment,
-        episodes=episode_indices,
-        expected_solver_signature=(
-            solver_signature(
-                _replay_args_for_episode(args, episode_indices[0]),
-                deployment_path=args.deployment_selection.path,
-            ) if args.retarget_mode == "absolute-tcp" and episode_indices else None
-        ),
-        expected_deployment_path=(args.deployment_selection.path
-                                  if args.retarget_mode == "absolute-tcp" else None),
-        expected_robot_tcp_path=(args.robot_tcp_selection.path
-                                 if args.retarget_mode == "absolute-tcp" else None),
-    )
-    if gate.blocks:
-        guidance = format_gate_guidance(
-            gate, root=source_root, robot=args.embodiment
-        )
-        if not args.allow_flagged_episodes:
-            raise SystemExit(f"[convert] {guidance}")
-        print(f"[convert] warning: screening gate overridden.\n{gate.detail}")
-    elif gate.status == "review":
-        # Warnings were a reviewer's call during curation, so they are recorded
-        # here rather than blocking; overriding for them would make the override
-        # habitual and cover the checks that must never be waived.
-        print(f"[convert] {gate.detail}")
-        for index in sorted(gate.flagged):
-            codes = ", ".join(
-                str(finding.get("code")) for finding in gate.flagged[index]
-            )
-            print(f"[convert]   episode {index}: {codes}")
-    else:
-        print(f"[convert] screening: clear ({gate.report_path})")
 
     # ------------------------------------------------------------------
     # Load task descriptions for each episode
@@ -1662,9 +1231,11 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             parser.error(f"Could not load quality config: {exc}")
 
-    args.presolved = {}
-    if args.retarget_mode in {"absolute-table", "absolute-tcp"}:
-        args.presolved = presolve_episodes(args, list(episode_indices), jobs=args.jobs)
+    from handumi.cache import configure_jax_runtime
+
+    configure_jax_runtime(force_cpu=True, single_thread_ops=True)
+    _shared_conversion_runtime(args)
+    args.presolved = presolve_episodes(args, list(episode_indices), jobs=args.jobs)
 
     for position, src_idx in enumerate(episode_indices, start=1):
         print(f"\nEpisode {position}/{len(episode_indices)}  (source ep {src_idx})")
@@ -1697,24 +1268,13 @@ def main() -> None:
                     for finding in report.findings
                     if finding.severity == "reject"
                 )
-                # Refuse rather than skip. Dropping episodes here produces an
-                # output that silently disagrees with the curated input, and it
-                # decides a second time what curation already decided once.
-                if not args.allow_flagged_episodes:
-                    raise SystemExit(
-                        f"[convert] episode {src_idx} fails recording quality "
-                        f"({reasons}).\n"
-                        "Recording quality is decided during curation, not "
-                        "here. Refresh the review and remove it:\n"
-                        f"  handumi validate {source_root}\n"
-                        f"  handumi dataset analyze {source_root}\n"
-                        f"  handumi dataset curate {source_root} "
-                        "--output <new_root> --exclude <indices>\n"
-                        "To convert it anyway, pass --allow-flagged-episodes."
-                    )
-                print(
-                    f"  WARNING: converting despite quality filter — {reasons}",
-                    file=sys.stderr,
+
+                raise SystemExit(
+                    f"[convert] episode {src_idx} fails recording quality ({reasons}).\n"
+                    "Review the recording before converting:\n"
+                    f"  handumi dataset qa {source_root}\n"
+                    f"  handumi dataset curate {source_root} "
+                    "--output <new_root> --exclude-rejected"
                 )
 
         task = get_task(src_idx)
@@ -1740,26 +1300,42 @@ def main() -> None:
         print("No episodes processed successfully. Exiting.", file=sys.stderr)
         sys.exit(1)
 
-    # ------------------------------------------------------------------
-    # Determine joint names and robot_type from the embodiment spec
-    # ------------------------------------------------------------------
-    runtime = load_embodiment(args.embodiment)
+    with _conversion_destination(output_root, debug=args.debug) as destination:
+        _write_conversion(
+            destination, output_repo_id, args=args, source_info=source_info,
+            results=results, quality_config=quality_config, quality_reports=quality_reports,
+        )
+    print(f"Wrote {output_repo_id} to {output_root}")
+
+    if args.push_to_hub:
+        push_to_hub(output_root, output_repo_id, token=args.hub_token)
+
+
+def _write_conversion(
+    output_root: Path,
+    output_repo_id: str,
+    *,
+    args: argparse.Namespace,
+    source_info: dict[str, Any],
+    results: list[EpisodeResult],
+    quality_config: EpisodeQualityConfig | None,
+    quality_reports: list[EpisodeQualityReport],
+) -> None:
+    """写入转换数据、标定快照、质量报告和逐段诊断。"""
+    from handumi.dataset import write_dataset
+
+    runtime = getattr(args, "_runtime", None) or load_embodiment(args.embodiment)
     robot_type = runtime.config.kind
     joint_names = _output_joint_names(args, runtime)
 
-    # ------------------------------------------------------------------
-    # Write output dataset
-    # ------------------------------------------------------------------
-    from handumi.dataset import write_dataset
-
     write_dataset(
         output_root=output_root,
-        source_root=source_root,
+        source_root=args.root,
         source_info=source_info,
         episodes=results,
         robot_type=robot_type,
         joint_names=joint_names,
-        fps=dataset_fps,
+        fps=int(source_info.get("fps", 30)),
         handumi_metadata={
             # The capture's target_robot is the HandUMI tool used to record;
             # a converted dataset must name the embodiment it was solved for.
@@ -1767,11 +1343,20 @@ def main() -> None:
             "capture_target_robot": _capture_target_robot(source_info),
             "conversion_source": args.source,
             "retarget_mode": args.retarget_mode,
+            "start_reference": args.start_reference,
+            "gripper_max_width_override_m": args.gripper_max_width_m,
             "base_placement": getattr(args, "base_placement", "auto"),
             "compose_source": args.compose_source,
             "translation_scale": float(args.translation_scale),
             "replay_qpos_parity": False,
-            "replay_arm_qpos_parity": args.retarget_mode in {"absolute-table", "absolute-tcp"},
+            "replay_arm_qpos_parity": not any(
+                report.get("joint_smoothing_accepted_frames") for report in args.ik_reports
+            ),
+            **(
+                {"joint_smoothing": JOINT_SMOOTHING_VERSION}
+                if any("joint_smoothing_accepted_frames" in report for report in args.ik_reports)
+                else {}
+            ),
             "state_layout": "yaml_arm_joints_plus_logical_gripper_width_m",
             "gripper_representation": {
                 "type": "opening_width",
@@ -1794,12 +1379,13 @@ def main() -> None:
             "max_ik_position_error_m": float(args.max_ik_position_error_m),
             "max_ik_rotation_error_deg": float(args.max_ik_rotation_error_deg),
             "ik_fidelity": args.ik_reports,
+            **({ik_debug.METADATA_KEY: True} if args.debug else {}),
             "controller_device": args.controller_device,
-            "raw_controller_debug": bool(args.raw_controller_debug),
-            "controller_tcp_calibration": (
-                args.controller_tcp_selection.metadata
-                if not args.raw_controller_debug
-                else None
+            "raw_controller_debug": False,
+            "controller_tcp_calibration": args.controller_tcp_selection.metadata,
+            "controller_tcp_calibration_override": (
+                args.controller_tcp_selection.metadata.get("source_path")
+                if args.controller_tcp_calibration is not None else None
             ),
             "quality_filter_enabled": not args.skip_quality_filter,
             "quality_source_accepted": sum(
@@ -1811,6 +1397,8 @@ def main() -> None:
             "converted_source_episodes": len(results),
         },
     )
+    for episode, data in args.debug_diagnostics.items():
+        ik_debug.write_diagnostics(output_root, episode, data)
     _write_calibration_catalog(output_root, args)
     if quality_config is not None:
         from handumi.dataset.quality import write_quality_report
@@ -1819,74 +1407,15 @@ def main() -> None:
             output_root / "meta" / "source_quality.json",
             quality_reports,
             config=quality_config,
-            dataset=source_repo_id,
+            dataset=args.repo_id,
         )
-
-    if output_layout is not None:
-        from handumi.scripts.export_dataset import export_dataset, parse_camera_map
-
-        video_keys = [
-            key
-            for key, feature in source_info.get("features", {}).items()
-            if feature.get("dtype") == "video"
-        ]
-        camera_map = parse_camera_map(
-            args.camera_map, layout=output_layout, video_keys=video_keys
-        )
-        keep_root: Path | None = None
-        if args.keep_canonical:
-            keep_repo_id = _default_output_repo_id(source_repo_id, args.embodiment)
-            keep_root = dataset_root_from_repo_id(keep_repo_id)
-            if keep_root.exists() and not args.replace_output:
-                shutil.rmtree(output_root)
-                raise SystemExit(
-                    f"--keep-canonical would replace {keep_root}; pass "
-                    "--replace-output to allow it."
-                )
-        # Strict on purpose: the point of this layout is deployment, and the
-        # plugin's driver freezes the robot on an out-of-range command.
-        try:
-            export_dataset(
-                output_root,
-                final_root,
-                layout=output_layout,
-                camera_map=camera_map,
-                source_repo_id=source_repo_id,
-                strict=True,
-            )
-        except SystemExit:
-            # Leave nothing half-written behind: the export already removed
-            # its own output, and the staging canonical is only a by-product.
-            shutil.rmtree(output_root, ignore_errors=True)
-            raise
-        if keep_root is not None:
-            if keep_root.exists():
-                shutil.rmtree(keep_root)
-            shutil.move(str(output_root), str(keep_root))
-            _write_converted_dataset_readme(
-                keep_root,
-                repo_id=_default_output_repo_id(source_repo_id, args.embodiment),
-                source_repo_id=source_repo_id,
-                embodiment=args.embodiment,
-            )
-            print(f"Kept canonical dataset at {keep_root}")
-        else:
-            shutil.rmtree(output_root)
-        output_root = final_root
 
     _write_converted_dataset_readme(
         output_root,
         repo_id=output_repo_id,
-        source_repo_id=source_repo_id,
+        source_repo_id=args.repo_id,
         embodiment=args.embodiment,
     )
-    print(f"Wrote {output_repo_id} to {output_root}")
-
-    # ------------------------------------------------------------------
-    # Optional: push to Hub
-    # ------------------------------------------------------------------
-    if args.push_to_hub:
-        push_to_hub(output_root, output_repo_id, token=args.hub_token)
 
 
 if __name__ == "__main__":

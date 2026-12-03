@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -15,10 +16,54 @@ from handumi.dataset.episode_solve_cache import (
     digest_file,
     fingerprint,
 )
+from handumi.scripts.replay.ik_debug import INITIAL_FIDELITY_FAILURE
 from handumi.scripts.replay.replay_progress import report
 
+_RAW_DIGEST_FILE = digest_file
+_DIGEST_LOCK = threading.Lock()
+_FILE_DIGEST_CACHE: dict[tuple[str, int, int], str | None] = {}
+_DEPENDENCY_VERSIONS: dict[str, str | None] | None = None
+
+
+def _cached_digest_file(path: str | Path | None) -> str | None:
+    """进程内按文件修改时间缓存哈希；若测试替换了 digest_file 则直接透传。"""
+    if digest_file is not _RAW_DIGEST_FILE or path is None:
+        return digest_file(path)
+    target = Path(path)
+    try:
+        st = target.stat()
+    except OSError:
+        return digest_file(path)
+    if not target.is_file():
+        return None
+    key = (str(target.resolve()), st.st_mtime_ns, st.st_size)
+    with _DIGEST_LOCK:
+        if key in _FILE_DIGEST_CACHE:
+            return _FILE_DIGEST_CACHE[key]
+    value = digest_file(target)
+    with _DIGEST_LOCK:
+        if len(_FILE_DIGEST_CACHE) > 256:
+            _FILE_DIGEST_CACHE.clear()
+        _FILE_DIGEST_CACHE[key] = value
+    return value
+
+
+def _cached_dependency_versions() -> dict[str, str | None]:
+    """进程内缓存关键数值库版本号，避免每回合重复扫描包元数据。"""
+    global _DEPENDENCY_VERSIONS
+    if _DEPENDENCY_VERSIONS is not None:
+        return _DEPENDENCY_VERSIONS
+    versions: dict[str, str | None] = {}
+    for name in ("numpy", "scipy", "jax", "jaxlib", "pyroki", "jaxls", "yourdfpy", "trimesh", "rtree"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    _DEPENDENCY_VERSIONS = versions
+    return versions
+
 # 变更求解语义或缓存身份规则时提高版本；桌面和机器人几何仍按内容摘要。
-SOLVE_CACHE_ALGORITHM = "replay-complete-v3-mesh-collision"
+SOLVE_CACHE_ALGORITHM = "replay-complete-v4-perframe-ik"
 _SOURCE_META_KEYS = (
     "tracking_schema",
     "capture_schema",
@@ -36,6 +81,7 @@ _SETTING_KEYS = (
     "compose_source",
     "translation_scale",
     "absolute_orientation",
+    "start_reference",
     "initial_solve_iterations",
     "initial_position_tolerance_m",
     "max_ik_position_error_m",
@@ -83,7 +129,7 @@ _REQUIRED_ARRAYS = (
     "retarget_mode_requested",
 )
 _FAILURE_PREFIXES = (
-    "Unable to prepare replay start pose:",
+    INITIAL_FIDELITY_FAILURE,
     "Unable to find strict episode XY placement:",
 )
 
@@ -189,6 +235,7 @@ def episode_identity(
             args.robot,
             config.arms,
             explicit_path=getattr(args, "robot_tcp_calibration", None),
+            rig_config=args.rig_config,
         )
         tool = {
             "sha256": robot_tool.sha256,
@@ -217,12 +264,7 @@ def episode_identity(
         "scripts/replay/replay_placement_cache.py",
         "scripts/replay/replay_placement_pool.py",
     )
-    dependencies = {}
-    for name in ("numpy", "scipy", "jax", "jaxlib", "pyroki", "jaxls", "yourdfpy", "trimesh", "rtree"):
-        try:
-            dependencies[name] = importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            dependencies[name] = None
+    dependencies = dict(_cached_dependency_versions())
     collision_meshes = None
     if config.ik_weights.collision_enabled:
         import yourdfpy
@@ -236,7 +278,7 @@ def episode_identity(
             for link in urdf.robot.links for collision in link.collisions
             if collision.geometry is not None and collision.geometry.mesh is not None
         })
-        collision_meshes = {name: digest_file(resolver(name)) for name in names}
+        collision_meshes = {name: _cached_digest_file(resolver(name)) for name in names}
         if args.robot == "rm75b" and (not collision_meshes or any(
             value is None for value in collision_meshes.values()
         )):
@@ -249,11 +291,11 @@ def episode_identity(
         "algorithm": SOLVE_CACHE_ALGORITHM,
         "collision_meshes": collision_meshes,
         "base_algorithm": ALGORITHM_VERSION,
-        "code": {name: digest_file(code_root / name) for name in code_files},
+        "code": {name: _cached_digest_file(code_root / name) for name in code_files},
         "dependencies": dependencies,
         "robot": args.robot,
-        "robot_config_sha256": digest_file(CONFIG_DIR / f"{args.robot}.yaml"),
-        "urdf_sha256": digest_file(config.urdf),
+        "robot_config_sha256": _cached_digest_file(CONFIG_DIR / f"{args.robot}.yaml"),
+        "urdf_sha256": _cached_digest_file(config.urdf),
         "active_arms": {
             side: {"ee_link": arm.ee_link, "joint_names": list(arm.joint_names)}
             for side, arm in config.arms.items()
@@ -324,7 +366,7 @@ def _strict_gate(
     args: argparse.Namespace, rollout: dict[str, np.ndarray], *, warn: bool = False
 ) -> None:
     """缓存命中或新解均按本次 strict 参数重新检查全部帧。"""
-    if not getattr(args, "strict_ik", False) and not warn:
+    if not getattr(args, "strict_ik", False) and not (warn and getattr(args, "report_ik_fidelity_warning", True)):
         return
     pos = np.maximum(rollout["left_pos_error_m"], rollout["right_pos_error_m"])
     rot = np.maximum(rollout["left_rot_error_deg"], rollout["right_rot_error_deg"])
@@ -453,7 +495,8 @@ def load_prepared_episode(args: argparse.Namespace) -> dict[str, np.ndarray] | N
     _require_dataset_placement(args)
     if getattr(args, "no_cache", False) or getattr(args, "refresh_cache", False):
         return None
-    loaded = replay.load_episode_states(args)
+    existing_loaded = getattr(args, "_episode_loaded", None)
+    loaded = existing_loaded if existing_loaded is not None else replay.load_episode_states(args)
     key, _ = episode_identity(args, loaded)
     observer = getattr(args, "_placement_score", None)
     if observer is not None:
@@ -469,52 +512,17 @@ def load_prepared_episode(args: argparse.Namespace) -> dict[str, np.ndarray] | N
     if cached is None or not _valid_rollout(cached) or not _valid_collision_summary(args, cached):
         return None
     print(f"[replay] cache hit episode={args.episode} key={key[:12]}")
-    return _finish_rollout(args, cached, cached=True)
-
-
-class EpisodePreparationContext:
-    """在单个进程内按几何身份复用模型和连续碰撞检查器。
-
-    不保存 episode 的目标、关节或标定状态；配置、URDF、网格或碰撞模式
-    改变时丢弃旧对象，避免将旧的碰撞证明用于新模型。
-    """
-
-    def __init__(self):
-        """初始化空的单模型缓存。"""
-        self._key = None
-        self._runtime = None
-        self._checker = None
-
-    def resources(self, args, identity):
-        """按内容身份取得模型及对应检查器，必要时重新构建。"""
-        from handumi.robots.registry import load_embodiment
-        from handumi.robots.self_collision import (
-            CollisionChecker,
-            GripperBoxCollisionChecker,
-        )
-
-        is_box = args.robot == "rm75b" and identity.get("mode", args.retarget_mode) == "absolute-tcp"
-        key = fingerprint({
-            "robot": args.robot, "config": identity.get("robot_config_sha256"),
-            "urdf": identity.get("urdf_sha256"),
-            "meshes": identity.get("collision_meshes"), "box": is_box,
-            "code": identity.get("code"), "settings": identity.get("settings"),
-        })
-        if key != self._key:
-            runtime = load_embodiment(args.robot, collision_kind="gripper-box") if is_box else load_embodiment(args.robot)
-            checker = None
-            if args.robot == "rm75b" and runtime.config.ik_weights.collision_enabled:
-                solver = runtime.solver_cls()
-                checker_type = GripperBoxCollisionChecker if is_box else CollisionChecker
-                checker = checker_type(runtime.robot, solver.robot_collision, runtime.load_urdf(),
-                                       runtime.config.ik_weights.self_collision_margin)
-            self._key, self._runtime, self._checker = key, runtime, checker
-        return self._runtime, self._checker
+    return _finish_rollout(
+        args,
+        cached,
+        cached=True,
+        runtime=getattr(args, "_episode_runtime", None),
+        checker=getattr(args, "_episode_collision_checker", None),
+    )
 
 
 def prepare_episode(
     args: argparse.Namespace, *, runtime_provider=None,
-    preparation_context: EpisodePreparationContext | None = None,
 ) -> dict[str, np.ndarray]:
     """载入或求解单段；非严格结果也可共享，严格调用始终重新检查。"""
     from handumi.scripts.replay import replay_in_sim as replay
@@ -522,29 +530,14 @@ def prepare_episode(
     report(args, "读取数据与缓存查找")
     replay.resolve_replay_options(args)
     _require_dataset_placement(args)
-    if getattr(args, "no_cache", False) and preparation_context is not None:
-        loaded = replay.load_episode_states(args)
-        key, identity = episode_identity(args, loaded)
-        runtime, checker = preparation_context.resources(args, identity)
-        run_args = argparse.Namespace(**vars(args))
-        run_args._episode_loaded = loaded
-        run_args._episode_runtime = runtime
-        run_args._episode_collision_checker = checker
-        if getattr(args, "base_placement", None) == "dataset-xy-yaw":
-            observer = getattr(args, "_placement_score", None)
-            if observer is not None:
-                observer.configure_frames(len(loaded[0]))
-                observer.identity_key = key
-            run_args.strict_ik = False
-            rollout = replay.solve_episode(run_args)
-            run_args.strict_ik = args.strict_ik
-            return _finish_rollout(run_args, rollout, runtime=runtime, checker=checker)
-        return replay.solve_episode(run_args)
+    existing_runtime = getattr(args, "_episode_runtime", None)
+    existing_checker = getattr(args, "_episode_collision_checker", None)
+    existing_loaded = getattr(args, "_episode_loaded", None)
     if getattr(args, "no_cache", False):
         if getattr(args, "base_placement", None) == "dataset-xy-yaw":
             run_args = argparse.Namespace(**vars(args))
             run_args.strict_ik = False
-            loaded = replay.load_episode_states(args)
+            loaded = existing_loaded if existing_loaded is not None else replay.load_episode_states(args)
             key, identity = episode_identity(args, loaded)
             observer = getattr(args, "_placement_score", None)
             if observer is not None:
@@ -560,14 +553,14 @@ def prepare_episode(
                 checker=getattr(run_args, "_episode_collision_checker", None),
             )
         if runtime_provider is not None:
-            loaded = replay.load_episode_states(args)
+            loaded = existing_loaded if existing_loaded is not None else replay.load_episode_states(args)
             _, identity = episode_identity(args, loaded)
             run_args = argparse.Namespace(**vars(args))
             run_args._episode_loaded = loaded
             run_args._episode_runtime = runtime_provider(args, identity)
             return replay.solve_episode(run_args)
         return replay.solve_episode(args)
-    loaded = replay.load_episode_states(args)
+    loaded = existing_loaded if existing_loaded is not None else replay.load_episode_states(args)
     observer = getattr(args, "_placement_score", None)
     if observer is not None:
         observer.configure_frames(len(loaded[0]))
@@ -586,11 +579,10 @@ def prepare_episode(
         raise SystemExit(failure)
     was_hit = (cached is not None and _valid_rollout(cached)
                and _valid_collision_summary(args, cached))
-    finish_runtime = finish_checker = None
-    if preparation_context is not None:
-        finish_runtime, finish_checker = preparation_context.resources(args, identity)
+    finish_runtime = existing_runtime
+    finish_checker = existing_checker
     if was_hit:
-        if runtime_provider is not None and preparation_context is None:
+        if runtime_provider is not None:
             finish_runtime = runtime_provider(args, identity)
         report(args, "cache_hit")
         print(f"[replay] cache hit episode={args.episode} key={key[:12]}")
@@ -599,10 +591,7 @@ def prepare_episode(
         print(f"[replay] cache miss episode={args.episode} key={key[:12]}")
         run_args = argparse.Namespace(**vars(args))
         run_args._episode_loaded = loaded
-        if preparation_context is not None:
-            run_args._episode_runtime = finish_runtime
-            run_args._episode_collision_checker = finish_checker
-        if runtime_provider is not None and preparation_context is None:
+        if runtime_provider is not None:
             report(args, "模型初始化")
             run_args._episode_runtime = runtime_provider(args, identity)
         run_args.strict_ik = False
