@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from handumi.scripts import cli, record, umi_capture
+from handumi.scripts import cli, record, record_umi_raw
 
 
 @pytest.mark.parametrize(
@@ -32,12 +32,11 @@ def test_resume_routes_using_dataset_device(
     calls = []
     monkeypatch.setattr(record, "main", lambda: calls.append(("legacy", sys.argv[1:])))
 
-    def fake_umi_main(argv, *, mode):
-        """记录 Vive 入口收到的参数和调用模式。"""
-        assert mode == "record"
+    def fake_umi_main(argv):
+        """记录 Vive 原始录制入口收到的参数。"""
         calls.append(("vive", argv))
 
-    monkeypatch.setattr(umi_capture, "main", fake_umi_main)
+    monkeypatch.setattr(record_umi_raw, "main", fake_umi_main)
     output_arg = (
         [f"--output-dir={root}"] if equals_syntax else ["--output-dir", str(root)]
     )
@@ -64,9 +63,7 @@ def test_resume_explicit_device_has_priority(
     )
     calls = []
     monkeypatch.setattr(record, "main", lambda: calls.append("legacy"))
-    monkeypatch.setattr(
-        umi_capture, "main", lambda argv, *, mode: calls.append("vive")
-    )
+    monkeypatch.setattr(record_umi_raw, "main", lambda argv: calls.append("vive"))
     device_arg = (
         [f"--device={selected_device}"]
         if equals_syntax

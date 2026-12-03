@@ -47,7 +47,7 @@ def snapshot():
 
 
 @pytest.fixture
-def capture(tmp_path, table_setup):
+def capture(tmp_path, table_setup, request):
     """写入可被项目真实 reader 打开的 32 帧原始数据集。"""
     from lerobot.configs.video import RGBEncoderConfig
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -79,10 +79,14 @@ def capture(tmp_path, table_setup):
     from handumi.dataset.lerobot_compat import preserve_dataset_info
 
     preserve_dataset_info(dataset, {"handumi": metadata(profile, session)})
+    start_variant = getattr(request, "param", 0)
     for i in range(32):
         stamp = 1_000_000_000 + round(i * 1e9 / 30)
         anchor = np.r_[
-            i * 0.0001, 0.0, 0.0, Rotation.from_rotvec([0, 0, i * 0.0002]).as_quat()
+            start_variant * 0.015 + i * 0.0001,
+            0.0,
+            0.0,
+            Rotation.from_rotvec([0, 0, start_variant * 0.12 + i * 0.0002]).as_quat(),
         ]
         tracking = replace(
             ControllerPairSample.empty("vive"),
@@ -144,9 +148,9 @@ def no_collision_for_motion_tests(monkeypatch):
 
     original = replay.load_embodiment
 
-    def load_for_test(name):
+    def load_for_test(name, **kwargs):
         """禁用该测试运行时的碰撞代价与验收。"""
-        runtime = original(name)
+        runtime = original(name, **kwargs)
         weights = replace(runtime.config.ik_weights, self_collision_weight=0.0)
         return replace(runtime, config=replace(runtime.config, ik_weights=weights))
 
@@ -230,10 +234,44 @@ def test_rm75_replay_and_conversion(capture, tmp_path, no_collision_for_motion_t
     )
 
 
-def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeypatch, no_collision_for_motion_tests):
-    """真实转换入口读取 UMI 工具标定并保留相邻帧的夹爪开度。"""
+@pytest.fixture
+def conversion_calibrations(tmp_path, table_setup):
+    """用已知可达的非 HOME 姿态构造固定桌面和机器人 TCP 标定。"""
+    from handumi.robots.registry import load_embodiment
+    from handumi.robots.utils import pose7_to_mat
+
+    runtime = load_embodiment("rm75b")
+    joints = runtime.config.home_q.copy()
+    joints[0] += 0.22
+    joints[3] -= 0.20
+    _, flange = runtime.solver_cls().fk_pose7(joints)
+    flange_from_tcp = np.eye(4)
+    flange_from_tcp[:3, :3] = Rotation.from_euler("x", 15, degrees=True).as_matrix()
+    flange_from_tcp[:3, 3] = [0.01, 0.02, 0.12]
+    profile, _, session, _ = table_setup
+    first_table_tcp = np.asarray(session["table_from_device"]) @ np.asarray(profile["tracker_tcp"])
+    robot_from_table = pose7(pose7_to_mat(flange) @ flange_from_tcp @ np.linalg.inv(first_table_tcp))
+    rig = tmp_path / "rig.yaml"
+    rig.write_text("deployment: {lab: fixture, table_calibrations: {rm75b: table.yaml}}\n")
+    (tmp_path / "table.yaml").write_text(
+        "kind: handumi_robot_table_calibration\nrobot: rm75b\nscope: physical\n"
+        f"calibration: {{robot_from_table: {{position: {robot_from_table[:3].tolist()}, "
+        f"quaternion: {robot_from_table[3:].tolist()}}}}}\n"
+    )
+    tool = tmp_path / "tool.yaml"
+    tool.write_text("T_end_tcp: " + json.dumps(flange_from_tcp.tolist()))
+    return rig, tool
+
+
+@pytest.mark.parametrize("capture", [0, 1], indirect=True)
+def test_convert_command_uses_source_tool_calibration(
+    capture, tmp_path, monkeypatch, no_collision_for_motion_tests, conversion_calibrations,
+):
+    """两种录制起点经转换及预览后均保持桌面 TCP，并保留逐帧夹爪开度。"""
     import pandas as pd
 
+    from handumi.robots.registry import load_embodiment
+    from handumi.robots.utils import pose7_to_mat
     from handumi.scripts import cli
     from handumi.scripts.replay import replay_in_sim as replay
 
@@ -247,12 +285,14 @@ def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeyp
         return result
 
     monkeypatch.setattr(replay, "apply_tcp_calibration_to_states", track_tcp_application)
+    rig, tool = conversion_calibrations
     output = tmp_path / "converted-command"
+    assert not (capture / "meta/handumi_screening_rm75b.json").exists()
     cli.main(
         [
             "convert", str(capture), "--robot", "rm75b", "--output", str(output),
-            "--allow-flagged-episodes", "--no-solve-cache", "--jobs", "1",
-            "--retarget-mode", "local-relative",
+            "--no-solve-cache", "--jobs", "1",
+            "--rig-config", str(rig), "--robot-tcp-calibration", str(tool),
         ]
     )
 
@@ -265,10 +305,24 @@ def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeyp
 
     converted_info = json.loads((output / "meta/info.json").read_text())
     calibration = converted_info["handumi"]["controller_tcp_calibration"]
+    assert converted_info["handumi"]["start_reference"] == "absolute"
     assert calibration["source_tool"] == "handumi"
     assert calibration["tracking_device"] == "vive"
     assert calibration["applied_to_state"] is True
     rows = pd.read_parquet(output / "data/chunk-000/file-000.parquet")
+    runtime = load_embodiment("rm75b")
+    joints = runtime.config.home_q.copy()
+    joints[:7] = rows["observation.state"].iloc[0]
+    _, flange = runtime.solver_cls().fk_pose7(joints)
+    metadata = converted_info["handumi"]
+    table_from_robot = np.linalg.inv(
+        pose7_to_mat(metadata["deployment_calibration"]["robot_from_table_pose7"])
+    )
+    flange_from_tcp = np.asarray(metadata["robot_tcp_calibration"]["arms"]["right"]["ee_to_tcp"])
+    first_tcp = table_from_robot @ pose7_to_mat(flange) @ flange_from_tcp
+    recorded_tcp = pose7_to_mat(recorded.signals["observation.tracking.right_tcp_pose"])
+    assert np.linalg.norm(first_tcp[:3, 3] - recorded_tcp[0, :3, 3]) <= 0.005
+    assert Rotation.from_matrix(first_tcp[:3, :3].T @ recorded_tcp[0, :3, :3]).magnitude() <= np.deg2rad(5)
     np.testing.assert_allclose(
         rows["observation.gripper.right.normalized"],
         np.linspace(0, 1, 32)[:-1],
@@ -279,6 +333,23 @@ def test_convert_command_uses_source_tool_calibration(capture, tmp_path, monkeyp
         np.linspace(0, 1, 32)[1:],
         atol=1e-6,
     )
+
+    preview = tmp_path / "preview.npz"
+    cli.main([
+        "replay", str(capture), "--robot", "rm75b", "--headless", "--no-cache",
+        "--start-frame", "1", "--max-frames", "1", "--output", str(preview),
+        "--rig-config", str(rig), "--robot-tcp-calibration", str(tool),
+    ])
+    with np.load(preview) as rollout:
+        assert rollout["start_reference"].item() == "absolute"
+        assert rollout["frame_indices"].tolist() == [1]
+        np.testing.assert_allclose(
+            table_from_robot @ pose7_to_mat(rollout["target_right_pose7_robot_world"][0]),
+            recorded_tcp[1],
+            atol=1e-6,
+        )
+        assert rollout["right_pos_error_m"].item() <= 0.005
+        assert rollout["right_rot_error_deg"].item() <= 5.0
 
 
 @pytest.mark.parametrize(
@@ -330,7 +401,9 @@ def test_table_record_preserves_raw_transform_and_auto_mode(capture):
     assert replay._resolved_retarget_mode(args, info) == "local-relative"
 
 
-def test_legacy_vive_dataset_without_tcp_column_reads_and_converts(capture, tmp_path, no_collision_for_motion_tests):
+def test_legacy_vive_dataset_without_tcp_column_reads_and_converts(
+    capture, tmp_path, no_collision_for_motion_tests, conversion_calibrations,
+):
     """旧 Vive 格式缺少 TCP 列及声明时仍可读取并经真实转换入口处理。"""
     import shutil
 
@@ -353,12 +426,33 @@ def test_legacy_vive_dataset_without_tcp_column_reads_and_converts(capture, tmp_
     assert episode.states.shape == (32, 16)
     assert feature not in episode.signals
     output = tmp_path / "legacy-converted"
+    rig, tool = conversion_calibrations
+    obsolete = legacy / "meta/handumi_screening_rm75b.json"
+    obsolete.write_text("invalid historical report", encoding="utf-8")
     cli.main([
         "convert", str(legacy), "--robot", "rm75b", "--output", str(output),
-        "--allow-flagged-episodes", "--no-solve-cache", "--jobs", "1",
-        "--retarget-mode", "local-relative",
+        "--no-solve-cache", "--jobs", "1",
+        "--rig-config", str(rig), "--robot-tcp-calibration", str(tool),
     ])
     assert (output / "data/chunk-000/file-000.parquet").is_file()
+    assert obsolete.read_text(encoding="utf-8") == "invalid historical report"
+
+
+def test_convert_stops_on_recording_quality_failure(capture, tmp_path, conversion_calibrations):
+    """录制质量不合格时报告源回合，且不写入关节数据集。"""
+    from handumi.scripts import cli
+
+    rig, tool = conversion_calibrations
+    output = tmp_path / "rejected-conversion"
+    quality = tmp_path / "quality.yaml"
+    quality.write_text("min_duration_s: 10\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"episode 0 fails recording quality"):
+        cli.main([
+            "convert", str(capture), "--output", str(output),
+            "--rig-config", str(rig), "--robot-tcp-calibration", str(tool),
+            "--quality-config", str(quality), "--no-solve-cache", "--jobs", "1",
+        ])
+    assert not output.exists()
 
 
 def test_real_new_dataset_passes_resume_contract(capture, table_setup):

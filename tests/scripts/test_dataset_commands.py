@@ -50,16 +50,8 @@ def test_joint_dataset_names_state_their_robot_and_kind() -> None:
 
 def test_output_layout_names_the_plugin_vector() -> None:
     from handumi.dataset.external_layouts import BI_PIPER_FOLLOWER
-    from handumi.scripts.conversion import _resolve_conversion_output
     from handumi.scripts.export_dataset import default_output_name
 
-    repo_id, root = _resolve_conversion_output(
-        None, source_repo_id="local/handumi-demo-clean", embodiment="piper",
-        layout_suffix="bi_piper_follower",
-    )
-    assert repo_id == "local/handumi-demo-clean-bi_piper_follower"
-    assert root == Path("outputs/datasets/handumi-demo-clean-bi_piper_follower")
-    # Exporting an existing canonical dataset lands on the same name.
     assert default_output_name("handumi-demo-clean-piper-joints", BI_PIPER_FOLLOWER) == (
         "handumi-demo-clean-bi_piper_follower"
     )
@@ -68,19 +60,31 @@ def test_output_layout_names_the_plugin_vector() -> None:
     )
 
 
-def test_output_layout_must_describe_the_chosen_robot() -> None:
+def test_convert_writes_only_single_arm_canonical_layout() -> None:
+    """公开转换接受单臂目标，旧插件布局改由独立导出命令处理。"""
     import pytest
 
-    from handumi.scripts.conversion import _resolve_output_layout, build_parser
+    from handumi.scripts.conversion import build_parser
 
     parser = build_parser()
-    args = parser.parse_args(["raw", "--robot", "piper", "--output-layout", "bi_openarm_follower"])
+    assert parser.parse_args(["raw"]).embodiment == "rm75b"
+    assert parser.parse_args(["raw", "--robot", "franka_emika_panda"]).embodiment == "franka_emika_panda"
     with pytest.raises(SystemExit):
-        _resolve_output_layout(parser, args)
-    args = parser.parse_args(["raw", "--robot", "piper", "--output-layout", "bi_piper_follower", "--use-degrees"])
-    with pytest.raises(SystemExit):  # XHUMAN's Piper plugin has no use_degrees
-        _resolve_output_layout(parser, args)
-    args = parser.parse_args(["raw", "--robot", "piper", "--output-layout", "bi_piper_follower"])
-    assert _resolve_output_layout(parser, args).robot_type == "bi_piper_follower"
-    args = parser.parse_args(["raw", "--robot", "piper"])
-    assert _resolve_output_layout(parser, args) is None
+        parser.parse_args(["raw", "--robot", "piper"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["raw", "--output-layout", "bi_piper_follower"])
+
+
+def test_convert_defaults_to_twenty_mm_tcp_position_error() -> None:
+    """转换默认允许 20 mm 的单帧 TCP 位置误差，并接受显式覆盖。"""
+    from handumi.scripts.conversion import _resolve_cli_profile, build_parser
+
+    parser = build_parser()
+    options = ["outputs/umi-demo", "--robot", "rm75b"]
+    args = parser.parse_args(options)
+    _resolve_cli_profile(parser, args)
+    assert args.max_ik_position_error_m == 0.02
+
+    args = parser.parse_args([*options, "--max-ik-position-error-m", "0.01"])
+    _resolve_cli_profile(parser, args)
+    assert args.max_ik_position_error_m == 0.01

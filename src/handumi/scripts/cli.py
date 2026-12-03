@@ -55,11 +55,7 @@ COMMANDS = {
     ),
     ("dataset", "qa"): Command(
         "handumi.scripts.qa_dataset",
-        "Run every episode review a conversion depends on",
-    ),
-    ("dataset", "screen"): Command(
-        "handumi.scripts.screen_dataset",
-        "Grade episodes by how well a robot can retarget them",
+        "Review recording quality and demonstration direction",
     ),
     ("dataset", "inpaint"): Command(
         "handumi.scripts.inpaint_context",
@@ -68,6 +64,9 @@ COMMANDS = {
     ("dataset", "curate"): Command(
         "handumi.scripts.curate_dataset",
         "Create a validated dataset from an analysis report",
+    ),
+    ("dataset", "convert-umi"): Command(
+        "handumi.scripts.convert_umi", "Convert a Vive UMI raw recording to LeRobot"
     ),
     ("dataset", "merge"): Command(
         "handumi.scripts.merge_datasets",
@@ -226,11 +225,22 @@ def main(argv: list[str] | None = None) -> None:
         )
     path, command = match
     rest = values[len(path) :]
-    if path in {("teleop-real",), ("teleop-record",), ("replay-real",)}:
+    if path in {
+        ("teleop-real",),
+        ("teleop-record",),
+        ("replay-real",),
+        ("replay",),
+        ("convert",),
+    }:
         # This IK is a tiny latency-sensitive dense solve. On the supported
         # NVIDIA setup, CPU execution has far lower tail latency than CUDA.
         # Respect an explicit user override for benchmarking/debugging.
-        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        from handumi.cache import configure_jax_runtime
+
+        configure_jax_runtime(
+            force_cpu=True,
+            single_thread_ops=(path == ("convert",)),
+        )
     if path in {("record",), ("visualize",), ("doctor",)}:
         # 显式设备优先，其次是续录数据集，最后使用本机 rig。
         selected = None
@@ -254,15 +264,14 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 selected = "vive"
         if selected == "vive":
+            if path == ("record",):
+                from handumi.scripts.record_umi_raw import main as record_raw
+
+                record_raw(rest)
+                return
             from handumi.scripts.umi_capture import main as umi_main
             umi_main(rest, mode=path[0])
             return
-    if path in {("replay",), ("convert",)} and not any(value == "--robot" or value.startswith("--robot=") for value in rest):
-        import yaml
-        rig = Path("configs/rig.yaml")
-        preferred = (yaml.safe_load(rig.read_text()) or {}).get("recording", {}).get("robot") if rig.exists() else "rm75b"
-        if preferred:
-            rest.extend(["--robot", str(preferred)])
     module = importlib.import_module(command.module)
     previous_argv = sys.argv
     try:

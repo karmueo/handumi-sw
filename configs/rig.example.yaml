@@ -47,3 +47,11 @@ umi:
   # survive_configfile: configs/calibration/lighthouse_config.json
   # 可选：Tracker 低电量报警阈值（0-100 整数，默认 15；0 表示关闭报警）。
   # low_battery_percent: 15
+
+deployment:
+  table_calibrations:
+    # RM75B 机械臂基座与当前物理实验桌面之间的实测外参标定文件。
+    rm75b: configs/calibration/table/local/rm75b.yaml
+  robot_tcp_calibrations:
+    # RM75B 机械臂末端法兰到工具 TCP 的标定文件（ee_to_tcp）。
+    rm75b: configs/calibration/T_end_tcp.yaml

@@ -11,6 +11,8 @@ from scipy.spatial.transform import Rotation
 
 from handumi.grippers.aruco import GripperOpennessEstimator
 
+V4L2_TIMESTAMP_SOURCES = ("eof", "soe")
+
 
 def transform(value):
     """检查米制 SE(3) 齐次矩阵，拒绝非有限和非刚体变换。"""
@@ -165,13 +167,17 @@ def geometry_payload(snapshot):
     if snapshot.get("schema") != "umi_calibration_v1":
         raise ValueError("不支持的 UMI 标定版本")
     normalized = deepcopy(snapshot)
+    # 旧试用偏移没有记录帧开始或帧结束，无法用于原始录制的时间对齐。
+    v4l2_time = normalized.get("time_v4l2")
+    if not isinstance(v4l2_time, dict) or "timestamp_source" not in v4l2_time:
+        normalized.pop("time_v4l2", None)
     normalized.setdefault("fps", 30)
     normalized.setdefault("fourcc", "MJPG")
     normalized.setdefault("time", None)
     return {
         key: value
         for key, value in normalized.items()
-        if key not in ("time", "geometry_digest")
+        if key not in ("time", "time_v4l2", "geometry_digest")
     }, normalized
 
 
@@ -212,8 +218,21 @@ def estimator(snapshot):
     )
 
 
-def verify(snapshot, *, require_time=True):
-    """核对独立标定配置及时间结果有效性；无有效时间标定时禁止正式采集。"""
+def v4l2_timing(snapshot: dict) -> tuple[int, str]:
+    """返回经验证的 V4L2 偏移（纳秒）及驱动取戳来源，禁止使用来源不明的偏移。"""
+    timing = snapshot.get("time_v4l2")
+    if (
+        not isinstance(timing, dict)
+        or timing.get("accepted") is not True
+        or timing.get("timestamp_source") not in V4L2_TIMESTAMP_SOURCES
+    ):
+        raise ValueError("缺少带时间戳来源的 V4L2 时间标定，请运行 handumi calibrate umi time --v4l2")
+    offset_s = _require_finite_number(timing.get("offset_s"), "V4L2 时间标定的 offset_s")
+    return round(offset_s * 1e9), timing["timestamp_source"]
+
+
+def verify(snapshot: dict, *, require_time: bool = True, check_estimator: bool = True) -> dict:
+    """核对独立标定配置，按需要求传统 OpenCV 采集的时间偏移。"""
     _, normalized = geometry_payload(snapshot)
     _validate_camera_fields(normalized)
     if "tracker_camera" not in normalized or "tracker_tcp" not in normalized:
@@ -221,7 +240,8 @@ def verify(snapshot, *, require_time=True):
     transform(normalized["tracker_camera"])
     transform(normalized["tracker_tcp"])
     _validate_gripper_fields(normalized)
-    estimator(normalized)
+    if check_estimator:
+        estimator(normalized)
 
     # 静默剔除历史配置或 time 中残留的 geometry_digest，兼容旧文件且不再落盘。
     normalized.pop("geometry_digest", None)

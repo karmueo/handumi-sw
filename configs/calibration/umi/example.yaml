@@ -48,5 +48,7 @@ gripper:
   #   right_x: 540
   #   bottom_y: 440
 
-# 时间标定结果：首次填写配置时保持为 null，由 handumi calibrate umi time 自动填充
+# OpenCV 采集的时间偏移，由 handumi calibrate umi time 填充。
 time: null
+# 原始录制的驱动取戳点及偏移，由 handumi calibrate umi time --v4l2 填充。
+time_v4l2: null

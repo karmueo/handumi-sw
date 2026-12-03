@@ -12,10 +12,13 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 
+from handumi.calibration.vive_frame import save_desk_frame
 from handumi.cameras.base import CameraSample
 from handumi.grippers.base import GripperObservation
-from handumi.scripts import umi_capture
+from handumi.robots.utils import pose7_to_mat
+from handumi.scripts import cli, umi_capture
 from handumi.tracking.base import ControllerPairSample
 
 
@@ -168,6 +171,127 @@ def test_dry_run_does_not_open_devices_or_modify_output(tmp_path, monkeypatch):
     monkeypatch.setattr(umi_capture, "NativeUmi", Mock(side_effect=AssertionError))
     umi_capture.main(["--calibration", str(calibration), "--output-dir", str(output), "--dry-run"])
     assert marker.read_text() == "original"
+
+
+@pytest.mark.parametrize("placement", [
+    "default", "override", "missing", "unverified", "invalid", "wrong_lab", "simulation",
+    "aprilgrid", "no_preview", "dry_run",
+])
+def test_rgb_preview_shows_only_verified_local_base(placement, tmp_path, monkeypatch, capsys):
+    """录制入口把本机基座变换显示在桌面下，定位丢失与无可用标定时仍可采集。"""
+    import rerun as rr
+
+    monkeypatch.chdir(tmp_path)
+    rig_path = Path("configs/rig.yaml")
+    rig_path.parent.mkdir()
+    calibration_path = Path("umi.yaml")
+    calibration_path.write_text("{}")
+    desk_path = save_desk_frame("desk.frame", (0.2, 0.1, 0.3), (1.0, 0.0, 0.0, 0.0))
+    robot = "piper" if placement == "override" else "rm75b"
+    local_path = rig_path.parent / "calibration/table/local" / f"{robot}.yaml"
+    local_path.parent.mkdir(parents=True)
+    rig = {"deployment": {"lab": "test-lab"}}
+    calibration = {
+        "kind": "handumi_robot_table_calibration",
+        "robot": robot,
+        "scope": "simulation" if placement == "simulation" else "physical",
+        "lab": "other-lab" if placement == "wrong_lab" else "test-lab",
+        "verified": placement not in {"unverified", "simulation"},
+        "calibration": {
+            "robot_from_table": {
+                "position": [1.0, -2.0, 3.0],
+                "quaternion": [2 ** -0.5, 0, 0, 2 ** -0.5],
+            },
+        },
+    }
+    if placement == "override":
+        rig["recording"] = {"robot": robot}
+        rig["deployment"]["table_calibrations"] = {robot: "published.yaml"}
+        (rig_path.parent / "published.yaml").write_text(yaml.safe_dump(calibration))
+        local_path.write_text("malformed: [")
+        rig_path = rig_path.with_name("custom.yaml")
+    elif placement in {"invalid", "aprilgrid", "no_preview", "dry_run"}:
+        local_path.write_text("malformed: [")
+    elif placement != "missing":
+        local_path.write_text(yaml.safe_dump(calibration))
+    rig_path.write_text(yaml.safe_dump(rig))
+
+    stream = Mock()
+    proc = Mock()
+    proc.poll.return_value = None
+    monkeypatch.setattr(rr, "RecordingStream", Mock(return_value=stream))
+    monkeypatch.setattr(rr, "connect_grpc", Mock())
+    monkeypatch.setattr(umi_capture, "spawn_managed_viewer", Mock(return_value=(proc, 9877)))
+    monkeypatch.setattr(umi_capture, "verify", lambda *a, **k: {"tracker_camera": np.eye(4).tolist()})
+    monkeypatch.setattr(umi_capture, "metadata", lambda *a: {"recording_device": "vive"})
+    monkeypatch.setattr(umi_capture, "load_session", lambda *a, **k: {})
+    sample = ControllerPairSample.empty("vive")
+    health = umi_capture.CaptureHealth(False, False, 150_000_000, 0)
+
+    def capture(now):
+        """让第一帧触发动态 Tracker 实体清理。"""
+        image = CameraSample(np.zeros((24, 32, 3), np.uint8), now - 150_000_000, 1)
+        gripper = GripperObservation(0.5, False, image.capture_time_ns, image.sequence)
+        return image, sample, gripper, now, False
+
+    device = SimpleNamespace(sample=Mock(side_effect=capture), last_health=health)
+    monkeypatch.setattr(umi_capture, "NativeUmi", Mock(return_value=nullcontext(device)))
+    keys = iter(["", "\x1b"])
+    monkeypatch.setattr(umi_capture, "keyboard", lambda: nullcontext(lambda: next(keys)))
+    dataset = Mock()
+    output = tmp_path / "dataset"
+
+    def open_dataset(*_):
+        """为无硬件录制准备收尾所需的元数据。"""
+        (output / "meta").mkdir(parents=True)
+        (output / "meta/info.json").write_text("{}")
+        return dataset
+
+    monkeypatch.setattr(umi_capture, "_open_recording_dataset", open_dataset)
+    args = ["record", "--device", "vive", "--calibration", str(calibration_path), "--output-dir", str(output)]
+    if placement == "override":
+        args += ["--rig-config", str(rig_path)]
+    if placement == "aprilgrid":
+        args += ["--session-calibration", "session.yaml"]
+    else:
+        args += ["--survive-frame", str(desk_path)]
+    if placement in {"no_preview", "dry_run"}:
+        args.append("--" + placement.replace("_", "-"))
+    umi_capture.main(args[1:], mode="record")
+
+    messages = capsys.readouterr().err
+    warning_count = int(placement in {"unverified", "invalid", "wrong_lab", "simulation"})
+    assert messages.count("机械臂 base 标定") == warning_count
+    if placement == "dry_run":
+        assert not output.exists()
+        device.sample.assert_not_called()
+    else:
+        assert device.sample.called
+        dataset.finalize.assert_called_once()
+    if placement in {"no_preview", "dry_run"}:
+        rr.RecordingStream.assert_not_called()
+        return
+
+    calls = stream.log.call_args_list
+    base = "tracking/robot_base"
+    base_calls = {call.args[0]: call for call in calls if call.args[0].startswith(base)}
+    assert any(call.args[0] == "tracking/tracker" and isinstance(call.args[1], rr.Clear) for call in calls)
+    if placement not in {"default", "override"}:
+        assert not base_calls
+        return
+    assert set(base_calls) == {base, f"{base}/axes", f"{base}/origin"}
+    assert all(call.kwargs == {"static": True} for call in base_calls.values())
+    transform = base_calls[base].args[1]
+    translation = transform.translation.as_arrow_array().to_pylist()[0]
+    quaternion = transform.quaternion.as_arrow_array().to_pylist()[0]
+    np.testing.assert_allclose(translation, [-1.0, -3.0, -2.0], atol=1e-6)
+    vectors = base_calls[f"{base}/axes"].args[1].vectors.as_arrow_array().to_pylist()
+    rotation = pose7_to_mat(np.array([*translation, *quaternion]))[:3, :3]
+    np.testing.assert_allclose(vectors @ rotation.T, [[0.12, 0, 0], [0, 0, -0.12], [0, 0.12, 0]], atol=1e-6)
+    origin = base_calls[f"{base}/origin"].args[1]
+    assert origin.positions.as_arrow_array().to_pylist() == [[0, 0, 0]]
+    assert origin.labels.as_arrow_array().to_pylist() == ["Robot Base"]
+    assert origin.show_labels.as_arrow_array().to_pylist() == [True]
 
 
 class ImmediateExecutor:

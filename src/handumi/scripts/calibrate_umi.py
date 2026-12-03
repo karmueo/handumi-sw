@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
@@ -12,11 +13,12 @@ import numpy as np
 import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
-from handumi.calibration.umi import transform, verify
+from handumi.calibration.umi import V4L2_TIMESTAMP_SOURCES, transform, v4l2_timing, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
 from handumi.calibration.umi_time import detect_board_details, solve_time
 from handumi.calibration.umi_vive_tcp import DEFAULT_IMAGE_TOPIC, DEFAULT_MIN_FRAMES
 from handumi.calibration.vive_frame import frame_from_points, load_desk_frame, save_desk_frame
+from handumi.cameras.v4l2 import MjpegFrame, V4L2MjpegCamera
 from handumi.scripts._umi_session import (
     DEFAULT_TRACKER_CAMERA,
     atomic_write_yaml,
@@ -44,7 +46,7 @@ from handumi.scripts._umi_vive_tcp_cmd import (
     collect_vive_tcp_camera,
     vive_tcp_command,
 )
-from handumi.scripts.umi_capture import NativeUmi
+from handumi.scripts.umi_capture import NativeUmi, make_umi_tracker
 from handumi.tracking.battery import format_battery_short
 from handumi.tracking.vive import ViveTrackingProvider
 from handumi.visualize.rerun_viewer import open_managed_rerun
@@ -138,14 +140,22 @@ def table_preview(rgb, markers, view_capture):
     return canvas
 
 
-def collect(snapshot, duration, *, preview=True, survive_configfile=None):
-    """采集标定观测和 Tracker 时间线，可实时预览，但不将图像写入采集文件。"""
+def collect(
+    snapshot: dict,
+    duration: float,
+    *,
+    preview: bool = True,
+    survive_configfile: Path | None = None,
+    v4l2: bool = False,
+) -> dict:
+    """采集指定秒数的标定观测和 Tracker 时间线，V4L2 模式记录驱动取戳点。"""
     fx, fy, cx, cy = snapshot["intrinsics"]
     matrix = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], float)
     distortion = np.array(snapshot["distortion"], float)
     times, observations, tracks = [], [], {}
     previous = None
     viewer = None
+    timestamp_source = None
     try:
         if preview:
             viewer = open_managed_rerun("handumi_umi_time_calibration")
@@ -154,42 +164,68 @@ def collect(snapshot, duration, *, preview=True, survive_configfile=None):
             if survive_configfile is not None
             else {}
         )
-        with NativeUmi(snapshot, **native_kwargs) as devices:
+        with ExitStack() as stack:
+            if v4l2:
+                fps = int(snapshot["fps"])
+                if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
+                    raise ValueError("V4L2 时间标定要求 MJPG 和整数帧率")
+                camera = stack.enter_context(
+                    V4L2MjpegCamera(snapshot["camera_device"], *snapshot["resolution"], fps)
+                )
+                tracker = make_umi_tracker(snapshot, **native_kwargs)
+                tracker.start()
+                stack.callback(tracker.stop)
+                read_frame = camera.read
+            else:
+                devices = stack.enter_context(NativeUmi(snapshot, **native_kwargs))
+                tracker = devices.tracker
+                read_frame = devices.camera.sample_at
             end = time.monotonic() + duration
             print("固定 AprilGrid，保持可见并进行变速、多轴平移和旋转。")
             while time.monotonic() < end:
-                image = devices.camera.sample_at()
-                if image.sequence != previous:
-                    previous = image.sequence
-                    if image.sequence % 2 == 0:
+                frame = read_frame()
+                if frame is not None and frame.sequence != previous:
+                    previous = frame.sequence
+                    if frame.sequence % 2 == 0:
+                        if isinstance(frame, MjpegFrame):
+                            bgr = cv2.imdecode(np.frombuffer(frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                            if bgr is None:
+                                raise ValueError(f"无法解码 V4L2 相机帧 {frame.sequence}")
+                            image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                        else:
+                            image = frame.image
                         found, markers = detect_board_details(
-                            image.image, matrix, distortion
+                            image, matrix, distortion
                         )
+                        stamp_s = frame.capture_time_ns / 1e9
                         if found is not None:
-                            times.append(image.capture_time_ns / 1e9)
+                            times.append(stamp_s)
                             observations.append([part.tolist() for part in found])
                         if viewer is not None:
                             annotated = board_preview(
-                                image.image,
+                                image,
                                 markers,
                                 found is not None,
                                 len(observations),
                                 end - time.monotonic(),
                             )
-                            viewer.set_time(
-                                "capture", duration=image.capture_time_ns / 1e9
-                            )
+                            viewer.set_time("capture", duration=stamp_s)
                             viewer.log(
                                 "calibration/camera",
                                 viewer.Image(annotated).compress(jpeg_quality=75),
                             )
-                with devices.tracker._lock:
-                    for sample in devices.tracker._history:
+                with tracker._lock:
+                    for sample in tracker._history:
                         tracks[sample.pc_monotonic_ns] = (
                             sample.right_controller_pose.tolist(),
                             sample.right_tracked,
                         )
-                time.sleep(0.005)
+                if not v4l2:
+                    time.sleep(0.005)
+            if v4l2:
+                timestamp_source = camera.timestamp_source
+                if timestamp_source is None:
+                    raise ValueError("V4L2 相机未返回带采集时间戳的帧")
     finally:
         if viewer is not None:
             viewer.disconnect()
@@ -200,6 +236,7 @@ def collect(snapshot, duration, *, preview=True, survive_configfile=None):
         "tracker_times": [stamp / 1e9 for stamp in stamps],
         "tracker_poses": [tracks[stamp][0] for stamp in stamps],
         "tracker_valid": [tracks[stamp][1] for stamp in stamps],
+        **({"timestamp_source": timestamp_source} if timestamp_source is not None else {}),
     }
 
 
@@ -851,11 +888,17 @@ def main(argv=None):
         "--geometry-only", action="store_true",
         help="仅用于 verify：仅校验几何、相机、Tracker 与夹爪配置（时间标定前使用）",
     )
+    parser.add_argument(
+        "--v4l2", action="store_true",
+        help="time 或 verify 使用原始录制的 V4L2 驱动时间戳标定",
+    )
     args = parser.parse_args(argv)
     if args.stationary and args.command not in {"table", "verify-table"}:
         parser.error("--stationary 仅用于 table 和 verify-table")
     if args.geometry_only and args.command != "verify":
         parser.error("--geometry-only 仅用于 verify")
+    if args.v4l2 and args.command not in {"time", "verify"}:
+        parser.error("--v4l2 仅用于 time 和 verify")
     if args.output is not None and args.command not in {"vive-table", "vive-tcp"}:
         parser.error("--output 仅用于 vive-table 和 vive-tcp")
     if args.survive_frame is not None and args.command != "verify-vive-table":
@@ -925,7 +968,7 @@ def main(argv=None):
     raw_snapshot = yaml.safe_load(args.calibration.read_text())
     require_time = (
         args.command in {"table", "verify-table"}
-        or (args.command == "verify" and not args.geometry_only)
+        or (args.command == "verify" and not args.geometry_only and not args.v4l2)
     )
     snapshot = verify(raw_snapshot, require_time=require_time)
     if args.command in {"table", "verify-table"}:
@@ -941,12 +984,20 @@ def main(argv=None):
                 f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
             )
             print("几何与硬件配置检查通过；如需标定时间偏移，请确认实物安装后运行 handumi calibrate umi time。")
+        elif args.v4l2:
+            try:
+                offset_ns, timestamp_source = v4l2_timing(snapshot)
+            except (TypeError, ValueError) as error:
+                parser.error(str(error))
+            print(f"V4L2 时间标定检查通过，来源 {timestamp_source}，偏移 {offset_ns / 1e6:.3f} ms。")
         else:
             print("几何与时间标定检查通过；实物安装仍需按操作文档核验。")
         return
     if args.duration < 4:
         parser.error("采集至少需要 4 秒")
     collect_kwargs = {"preview": not args.no_preview}
+    if args.v4l2:
+        collect_kwargs["v4l2"] = True
     if args.survive_configfile is not None:
         collect_kwargs["survive_configfile"] = args.survive_configfile
     data = (
@@ -954,6 +1005,12 @@ def main(argv=None):
         if args.input
         else collect(snapshot, args.duration, **collect_kwargs)
     )
+    time_field = "time"
+    timestamp_source = data.get("timestamp_source")
+    if args.v4l2 or "timestamp_source" in data:
+        if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
+            parser.error("V4L2 时间标定观测须记录驱动时间戳来源 eof 或 soe")
+        time_field = "time_v4l2"
     if args.capture_output:
         args.capture_output.parent.mkdir(parents=True, exist_ok=True)
         args.capture_output.write_text(json.dumps(data))
@@ -961,7 +1018,7 @@ def main(argv=None):
         tuple(np.asarray(part, float) for part in obs)
         for obs in data["observations"]
     ]
-    snapshot["time"] = solve_time(
+    timing = solve_time(
         data["camera_times"],
         observations,
         data["tracker_times"],
@@ -969,5 +1026,8 @@ def main(argv=None):
         data["tracker_valid"],
         snapshot,
     )
-    print(json.dumps(snapshot["time"], indent=2))
+    if time_field == "time_v4l2":
+        timing["timestamp_source"] = timestamp_source
+    snapshot[time_field] = timing
+    print(json.dumps(timing, indent=2))
     atomic_write_yaml(args.calibration, snapshot)

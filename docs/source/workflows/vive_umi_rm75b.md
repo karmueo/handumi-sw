@@ -31,7 +31,7 @@ cp configs/calibration/umi/example.yaml configs/calibration/umi/local/calibratio
    - `resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`：分辨率、帧率、格式及鱼眼内参 `[fx, fy, cx, cy]` 和 `equidistant` 畸变 `[k1, k2, k3, k4]`。
    - `tracker_camera`、`tracker_tcp`：米制 4×4 齐次变换矩阵（列向量约定，$T_{\text{tracker}}^{\text{cam}}$ 与 $T_{\text{tracker}}^{\text{tcp}}$）。
    - `gripper`：双 ArUco 字典、左右指 ID、标记边长及闭合/张开三维距离（mm），可选 `crop_reference` 检测框。
-   - `time`：首次配置保持为 `null`，由下一节时间标定自动写入。
+   - `time` 和 `time_v4l2` 由下一节时间标定写入，分别用于 OpenCV 采集和 V4L2 原始录制。
 
 3. 校验配置完整性与参数合法性：
 
@@ -65,6 +65,16 @@ handumi calibrate umi time \
 ```
 
 求解固定安装外参，仅优化固定板位姿和时间偏移。质量门包括至少 30 帧、时间块验证集、重投影中位数 ≤1 px/P95 ≤2 px、闭环 ≤5 mm/1°。静止或退化运动、跟踪缺失、偏移触边、几何不符都会拒绝；Tracker 的实际位移或旋转需要明显超过静止时的定位噪声。失败时不会覆盖原标定；修改设备、分辨率、帧率或几何配置后必须重新标定。
+
+以上命令生成桌面标定和 MCAP 采集使用的 `time`。准备原始录制时，用同一块 AprilGrid 和相同的运动覆盖采集 V4L2 时间观测。
+
+```bash
+handumi calibrate umi time --v4l2 --duration 30 \
+  --capture-output configs/calibration/umi/local/v4l2-time-observations.json
+handumi calibrate umi verify --v4l2
+```
+
+该命令把偏移和相机驱动取戳点写入 `time_v4l2`。`eof` 表示帧结束，`soe` 表示曝光开始。用 `time --input` 复算时，观测文件内的 `timestamp_source` 决定结果写入哪个字段。
 
 ## 4. 桌面坐标系标定
 
@@ -128,7 +138,7 @@ handumi calibrate umi verify-table --stationary --duration 60
 `verify-table` 默认重新采集约 30 秒，保持板固定，缓慢移动 UMI，覆盖至少四个
 不同视角。两个命令选中的视角之间均需相距至少 5 cm 或旋转至少 10°，每帧至少
 识别六个标签；`verify-table` 总计至少 30 帧有效观测。采集使用现有相机内参、
-Tracker→Camera 外参及原生时间偏移，无须夹爪上的双标签同时可见。
+Tracker→Camera 外参及 `time` 偏移，无须夹爪上的双标签同时可见。
 
 桌面求解和独立验证均要求平移闭环 RMS ≤8 mm、旋转 RMS ≤1°，原图重投影
 中位数 ≤3 px/P95 ≤10 px。`table` 创建新的会话身份，之后必须通过
@@ -166,129 +176,54 @@ Tracker→Camera 外参及原生时间偏移，无须夹爪上的双标签同时
 随后使用新的数据集目录。板移走后，单个移动 Tracker 无法可靠判断全局原点
 是否漂移。通过软件质量门仍需人工确认板的尺寸、方向和真实桌面高度。
 
-## 5. 诊断和录制
+## 5. 原始录制与离线转换
+
+录制使用 30 FPS MJPG 相机模式、已完成的桌面标定，以及通过验收的
+`time_v4l2`。开录前会比对实际驱动的取戳点和标定记录。
 
 ```bash
-handumi doctor --device vive --no-preview
-handumi record --device vive --output-dir outputs/umi-demo \
+handumi record --device vive --output-dir outputs/umi-demo-raw \
   --repo-id local/umi-demo --task 'Pick and place'
 ```
 
-在终端中操作：
+- 空格开始录制，再按一次保存。等当前段保存结束后再开录下一段。
+- Esc 取消当前段，待录时按 Esc 退出。Ctrl+C 取消当前段并退出。
+- `--no-preview` 关闭 Rerun。预览在独立进程中最多刷新 10 次/秒，忙时跳过预览帧。
+- `--dry-run` 检查参数和标定。使用相同任务、仓库标识、相机配置和标定快照，
+  加 `--resume` 在原始目录追加。用新的目录名开始另一场录制。
 
-- 空格：开始录制；录制中再次按下则保存。
-- Esc：录制中取消当前段；待录时退出。
-- Ctrl+C：取消当前段并退出。
+原始目录的 `videos/` 保存相机 JPEG 直接封装的 MJPEG AVI。`data/` 保存相机
+驱动帧号、采集和接收时间，以及独立的 Vive 位姿和有效状态。真实时间以
+Parquet 单调时钟为准。`meta/episodes/` 中的清单记录每段帧数和实测 FPS。
+遇到相机停帧、缺帧或写盘故障，保留已写数据并记录异常。未提交的暂存数据
+位于 `.partial/`。
 
-保存时状态显示“保存中”，Rerun 继续刷新。保存完成前按空格不会开始下一段；
-按 Esc 或 Ctrl+C 会在保存完成后退出。终端显示“已保存 N 段”后才能开始下一段。
+### 5.1 离线转换
 
-录制时持续进行 H.264 视频编码，默认 `--encoder auto`：启动时先用实际图像尺寸
-探测硬件编码，无法使用时回退到软件编码，终端显示最终选择和探测失败原因。
-可显式使用 `--encoder cpu` 强制软件编码，或使用 `--encoder gpu` 要求硬件编码；
-后者无可用硬编码时直接报错。编码期间队列丢帧、编码器故障或视频解码帧数与
-采集数据行数不一致时，录制报错退出，该段不会被标记为已保存。
-VIVE 的视频编码在独立进程中执行，进程在开始录制前启动；帧传输队列最多缓存
-8 帧 1080p RGB 图像，约额外占用 48 MiB（实际还包含传输及编码器自身内存）。
-队列持续饱和或编码进程意外退出时，当前段报错并终止，采集数据不会静默丢帧。
-
-每段保存成功后，终端输出 `录制性能：` 和一行 JSON。其中 `capture_fps` 为
-实际采集帧率，`frame_interval_ms_p95` 和 `camera_interval_ms_p95` 分别为主机
-帧间隔和相机时间戳间隔的 P95，`add_frame_ms_p95` 为写入一帧的耗时 P95；
-`encode_finish_s` 包含编码收尾与视频解码帧数验证，`commit_s` 为数据集提交
-耗时，`save_total_s` 为按空格到收到保存结果的时间，单位为秒。
-其中 `encoder_flush_s` 为等待编码器收尾耗时，`video_verify_s` 为检查输出文件并
-完整解码核对帧数的耗时；二者均包含在 `encode_finish_s` 中。NVENC 的 RGB 视频
-使用最多 4 个 CPU 解码线程跨帧校验，软件编码与深度视频保留原有解码策略。
-`codec`、`hardware` 显示实际编码器和硬件标识。
-
-需要独立评估编码负载时，可运行以下基准。它使用固定种子的动态合成画面、真实
-LeRobot 编码和独立进程，比较旧流程、软件流式编码及自动流式编码；默认每组先
-预热，再各运行三段 30 秒的 1920×1080、30 FPS 数据：
+退出录制后运行转换，将正常片段保存为独立的 LeRobot 数据集：
 
 ```bash
-.venv/bin/python -m handumi.scripts.benchmark_vive_encoding \
-  --output-dir outputs/vive-encoding-benchmark
+handumi dataset convert-umi outputs/umi-demo-raw \
+  --output outputs/umi-demo --gripper-max-gap-ms 500
 ```
 
-输出目录必须不存在；`report.json` 保存逐段数据、故障及汇总，`report.txt` 保存
-可读摘要，每次运行的日志和数据放在独立子目录。基准不占用采集设备，无法替代
-开启空间预览、Tracker、相机与夹爪检测后的实机采集验证。
+转换用相机采集时间加上录制时保存的 `time_v4l2.offset_s` 对齐 Vive 位姿，并计算 ArUco 夹爪开度。缺少驱动取戳来源的旧原始目录会在续录或转换前报错。
+漏检有有效的前后实测帧时，
+按采集时间线性插值。两个实测端点的间隔最多为 `--gripper-max-gap-ms`，默认
+500 ms，设为 0 可关闭插值。源片段异常、段首尾漏检、超限缺口和无法同步的片段
+会被跳过，原因写入 `outputs/umi-demo.report.json`。成功片段保留相机时间戳、
+桌面系 TCP 和逐帧插值标记，可供后续校验、回放和 IK 使用。
 
-每段从有效观测开始。ArUco 双标签短暂丢失时，默认在 500 毫秒内沿用最近一次有效开度；丢标超过保持期限、定位失效、图像重复或同步失败，都会丢弃当前段并回到待录；再次空格才开始新段。保存操作不会越过失效检查。退出不会删除已保存片段。
-
-录制时优先在尚未写入的相机帧中选择最接近目标时刻的帧。Tracker 和夹爪仍按所选
-图像的实际采集时间同步，原有帧龄与同步误差限制不变；没有新帧时会按重复帧丢段。
-
-正式录制在打开设备和处理输出目录前检查桌面文件及独立验证结果（支持 AprilGrid `session.yaml` 或三点法 `desk.frame`）。
-没有桌面标定时，`doctor` 和 `visualize` 仍可用于设备检查，并明确显示 `libsurvive` 世界
-原始参考系；显式指定了错误的桌面路径时会报错。
-
-Rerun 显示桌面参考坐标轴、Tracker、Camera 与 TCP 的完整坐标轴，红色表示 X、
-深绿色表示 Y、深蓝色表示 Z。原点旁的白色 `Table`（未标定时为
-`libsurvive`）、黄色 `Tracker`、浅蓝色 `Camera` 和青色 `TCP` 标记用于区分坐标系；标记颜色与
-三轴方向颜色各自独立。
-Camera 轴长为 6 cm。TCP 默认轴长 8 cm，可用 `--tcp-axis-length-m 0.12` 调整；只允许正的有限数值。
-
-需要检查 Tracker 与相机的空间关系时，可使用
-`handumi visualize --device vive --spatial-view`。三维面板会在已标定的相机
-位置显示视锥和对应的实时视频，视锥从 Camera 坐标原点发出；已有桌面标定时采用桌面坐标系，否则采用
-`libsurvive` 世界坐标系。`handumi record` 和 `handumi doctor` 也可显式添加
-`--spatial-view`，各命令默认关闭该功能；它不能与 `--no-preview` 同时使用。
-
-空间视图中的鱼眼画面经过显示用途的去畸变，视锥前的图像平面距离固定为
-12 cm，仅用于示意。原始视频面板和录制图像仍使用原图。空间画面可辅助
-检查相机朝向与设备安装关系，标定精度仍以 `verify-table` 的独立验证为准。
-
-夹爪漏检保持期限由 `--gripper-hold-ms` 控制，单位为整数毫秒，默认 `500`；
-`0` 彻底关闭保持，任何漏检帧都按无效处理。该参数在 `handumi doctor`、
-`handumi record` 和 `handumi visualize` 的 Vive UMI 模式中统一可用；负数或
-非整数会在加载标定、处理输出目录和打开设备前报错。
-保持期限从最近一次成功估计的图像采集时间起算，连续漏检不会延长期限；
-检测恢复后立即使用新估计。启动后尚无成功估计时无法保持。此机制仅处理
-检测器没有输出的情况，不过滤已输出开度的突跳或其他数值异常。
-
-使用相同参数添加 `--resume` 可续录；设备、几何/时间标定、桌面会话身份和
-数据契约必须一致。重复运行 `verify-table` 不改变桌面身份，可以继续原数据集，
-数据集保留初次录制的标定快照。重新运行 `table` 会生成新身份，必须使用新的
-`--output-dir`，旧的未标定数据集也不能续录。`--no-preview` 可关闭 Rerun，
-录制仍需要交互终端。
-
-### 5.1 记录内容与位姿预览
-
-每张图像对应一组 30 Hz 同步数据。原始 Tracker 位姿位于
-`observation.tracking.right_device_controller_pose`：在使用 `session.yaml` 时它处于 `libsurvive`
-世界坐标系（使用 `desk.frame` 时直接位于桌面坐标系），已在相机采集时刻加时间偏移后插值，尚未应用 TCP 变换。
-后台约 100 Hz 未插值查询流不会写入数据集。
-
-`observation.state[7:14]` 保存桌面坐标系中的 Tracker 位姿；
-`observation.tracking.right_tcp_pose` 保存同一时刻的桌面 TCP 位姿。
-位姿格式为 `[x,y,z,qx,qy,qz,qw]`，位置单位为米，四元数顺序为 xyzw。
-录制还保留图像、归一化夹爪开度、同步与健康字段及标定快照。
-采集阶段不求解机器人 IK；后续可按下节执行转换和回放。
-
-Rerun 的四个面板分别显示相机、三维位姿、夹爪开度和采集状态。中文显示使用系统
-已安装的中文字体；若出现方框，安装 Noto Sans CJK 等中文字体后重启预览窗口。
-运行 `uv sync --inexact --extra vive --locked` 更新项目依赖并保留其他已安装的
-可选包，使 Python SDK 和其启动的 Viewer 使用相同版本。
-三维视图中桌面、Tracker、Camera 和 TCP 均显示彩色坐标轴，原点使用始终面向屏幕的原生名称标签。
-参考角点用于稳定初始取景，
-不表示真实桌面边界。诊断或预览未加载桌面标定时，位姿显示在 `libsurvive` 世界
-参考系中。定位失效时 Tracker、Camera 和 TCP 隐藏，恢复后重显；夹爪漏检不隐藏有效位姿。
-
-旧 Vive 数据集若缺少 TCP 位姿列，仍可读取和离线转换，但不能使用新版
-`--resume` 追加；请使用新的 `--output-dir` 采集。带有 TCP 列的新数据集
-仍须通过设备、标定及桌面会话身份检查才能续录。`--dry-run` 只展示录制
-计划，不启动 Rerun、连接硬件或修改输出目录。
+H.264 编码在转换时执行。默认 `--encoder auto` 优先探测硬件，可用 `cpu` 强制
+软件编码，或用 `gpu` 要求硬件编码。原始视频仍可单独查看。检查实时夹爪识别
+或相机空间关系时，可在开录前使用 `handumi visualize --device vive --spatial-view`。
 
 ### 5.2 实机验收
 
-先完成时间和桌面标定，再分别录制静止、平移旋转、夹爪开合片段。检查图像与
-开度同帧、TCP 轴旋转正确且定位稳定，将 TCP 接触桌面时高度应接近零。
-录制中遮挡标签超过配置的保持期限时丢弃该段；Tracker 定位失效时立即丢弃该段，
-Tracker、Camera 和 TCP 三轴隐藏，恢复后需重新按空格。最后保存有效片段，并按第 6.1 节检查录制质量。
-
-自动测试不代替实机验收。需要设备操作者完成上述动作，并确认实物标定板尺寸、Lighthouse/`libsurvive` 定位和相机视野。
+在同一台 1920×1080、30 FPS 相机上，开启和关闭 Rerun 各录 60 秒。在片段清单中
+核对实测 FPS 均至少为 29.5，预览引入的降幅不超过 0.2 FPS。核对相机驱动帧号
+连续，AVI 帧数和相机数据行数一致。转换后检查图像与夹爪开度同帧、TCP 轴方向和
+桌面高度。再用第 6 节的质量检查验证可用片段。
 
 ## 6. 数据检查
 
@@ -300,44 +235,22 @@ Tracker、Camera 和 TCP 三轴隐藏，恢复后需重新按空格。最后保�
 handumi validate outputs/umi-demo
 ```
 
-检查 `outputs/umi-demo/meta/handumi_quality.json`，处理报告的录制质量问题后重检。第 7.1 节转换会跳过 `rejected` 段，并在输出 `meta/handumi_tcp.json` 中记录原因和源回合编号。录制质量报告与关节检查报告各自独立。
+检查 `outputs/umi-demo/meta/handumi_quality.json`，处理报告的录制质量问题后重检。第 7.1 节转换会跳过 `rejected` 段，并在输出 `meta/handumi_tcp.json` 中记录原因和源回合编号。
 
-### 6.2 关节检查
+### 6.2 汇总 QA 结果
 
-```bash
-handumi replay outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement dataset-xy-yaw \
-  --strict-ik --headless --prepare-mode all --approach-seconds 0
-```
-
-先完成 6.1 的录制质量检查，再运行上述准备。
-该命令为整个数据集搜索一个共享摆放，并验证全部 episode。至少一段完整通过后，
-摆放保存到 `outputs/umi-demo/.handumi/base_placement/rm75b.yaml`。
-这是仿真布局，不能直接用于实体安装。
-
-查看最终通过/失败数量。**部分 episode 失败时，命令会返回失败状态，已保存的布局和通过段仍可使用。**
-若全部失败，先核对标定、工作空间和采集动作，暂不转换。
-
-共享摆放不适合所有动作时，第 7.2 C 节提供每回合独立搜索 XY 摆放的筛选流程。
-排除失败段后，针对整理后的目录使用相同摆放参数重新筛选，再转换。
-
-RM75B 绝对 TCP 流程要求逐帧位置误差 ≤5 mm、旋转误差 ≤5°。夹爪包围盒与非邻接机械臂连杆的安全间距为 1 mm，检查覆盖每帧及相邻帧的关节运动。包围盒覆盖夹指全行程，可能保守拒绝。检查范围包括夹爪与非邻接机械臂连杆，桌面、环境障碍物、机械臂连杆间碰撞和接触动力学需另行评估。
-
-#### 汇总 QA 结果
-
-存在上述共享摆放后运行：
+复用录制质检报告，生成汇总分析。
 
 ```bash
-handumi dataset qa outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --skip-direction --skip-validate
+handumi dataset qa outputs/umi-demo \
+  --skip-direction --skip-validate
 ```
 
 查看 `outputs/umi-demo/meta/handumi_analysis.md`：
 
-- `rejected`：不满足当前质量或机器人回放要求，转换前排除或修复后重检。
+- `rejected`：不满足录制质量要求，转换前排除或修复后重检。
 - `review` / `flagged`：需要人工判断，例如时长偏长；动作正常时可以保留。
-- 全部可用：执行 **7.2 A**；存在需要排除的段：执行 **7.2 B**。
+- 全部可用：按 7.2 节转换。有失败段时先整理。
 
 `--skip-validate` 复用 6.1 的录制质量报告，数据变化后应移除此参数重新检查。
 `--skip-direction` 适用于没有固定工作台摄像头的数据；有工作台画面且至少三段时可移除。
@@ -387,7 +300,7 @@ handumi dataset export-tcp outputs/umi-demo \
 
 `--robot rm75b` 同时写入 `deployment_robot`、`deployment_ee_link` 和完整的
 `robot_tcp_calibration` 来源与 `verified` 状态，仅补充元数据，示教轨迹保持原有坐标与数值。
-工具标定默认读取 `configs/calibration/robot_tcp/local/rm75b.yaml`，可通过
+工具标定默认读取 `configs/calibration/T_end_tcp.yaml` 中 `Link7` 到 TCP 的矩阵，可通过
 `--robot-tcp-calibration PATH` 显式指定；该参数需与 `--robot` 一起使用。
 未指定机器人时，部署偏移和 URDF 摘要为 `null`；旧录制缺少 UMI 标定快照时，
 相机外参为 `null`。显式指定的标定缺失或已有快照损坏时导出会报错。
@@ -430,131 +343,48 @@ GPU 单进程及四进程。每种方案默认预热一次、测量三次；
 报告中的内存为进程树定时采样的常驻内存峰值；缺少 `psutil` 时不显示内存。
 可使用 `--modes cpu4 gpu4` 仅测量指定方案；测量旧版时必须指定 `--baseline-ref`。
 
-输出路径必须不存在。核对回合和帧数量、坐标与单位，`handumi_tcp.json` 中的 `episodes` 提供新旧回合编号对应，`rejected` 给出跳过的回合与原因。检查通过的回合全部导出，不使用关节筛选结果。
+输出路径必须不存在。核对回合和帧数量、坐标与单位，`handumi_tcp.json` 中的 `episodes` 提供新旧回合编号对应，`rejected` 给出跳过的回合与原因。
 
 ### 7.2 关节转换
 
-以下命令统一使用 `absolute-tcp`。A、B 通过 `fixed` 加载 6.2 保存的共享摆放；
-需要每个 episode 独立选择 base 时，使用 C。
-**A、B 中的 `--deployment-calibration` 搭配 `--base-placement fixed`，不能搭配 `dataset-xy-yaw`。**
-参数行为见[回放参数解析](../../../src/handumi/scripts/replay/replay_in_sim.py)。
-
-**A. 全部 episode 可用：按固定摆放确认筛选，再转换。**
+使用本机桌面和工具标定直接转换。每段从录制首帧的 TCP 位置和朝向开始求解，转换时逐帧检查 TCP 误差。
 
 ```bash
-handumi dataset screen outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement fixed \
-  --deployment-calibration outputs/umi-demo/.handumi/base_placement/rm75b.yaml
-
-handumi convert outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement fixed \
-  --deployment-calibration outputs/umi-demo/.handumi/base_placement/rm75b.yaml \
-  --output outputs/umi-joints-passed
+handumi convert outputs/umi-demo --robot rm75b --output outputs/umi-joints-passed
 ```
 
-先确认 `screen` 没有 rejected，再执行 `convert`。这一步将筛选报告与转换使用的
-`fixed` 配置对齐；若出现 rejected，重新运行 6.2 汇总报告，再按 B 处理。
+用 `--episodes 0,2,5` 指定源回合。录制质量不合格时转换会停止，可按 QA 汇总结果整理后重试。IK 失败的回合会打印原因并跳过。
 
-**B. 部分 episode 不可用：先整理，再重检和转换。**
-
-例如 200 段中 36 段被拒绝，其余段均决定保留：
+#### 在仿真中检查 IK 超差
 
 ```bash
-handumi dataset curate outputs/umi-demo \
-  --output outputs/umi-demo-curated --exclude-rejected
+handumi convert outputs/umi-demo --robot rm75b --episodes 0 \
+  --debug --output outputs/umi-joints-debug
+handumi replay-joints outputs/umi-joints-debug --robot rm75b \
+  --episode 0 --approach-seconds 0
 ```
 
-该命令保留 164 段，原始目录保持完整。若还决定排除人工待审段，添加
-`--exclude 54,56`，将编号替换为报告中的原始 episode 编号。
-新目录会重新编号，原目录的筛选报告不能直接当作新目录的报告使用。
+`--debug` 在首帧或后续帧 TCP 精度超差时保留有限关节角。碰撞、关节约束、录制质量和标定仍按原有规则检查。输出使用新的本地目录，默认名称以 `-joints-debug` 结尾，供仿真排查。
 
-为新目录生成报告，并显式沿用原摆放，避免自动切换模式或重新估计布局：
+绿色轨迹和长轴对应目标 TCP，红色轨迹和短轴对应右臂实际 TCP。两组三轴都在桌面系中更新，地面三轴显示桌面原点。点击 **跳到首个超差帧** 可暂停在失败处，侧栏显示源帧号、位置偏差（mm）和朝向偏差（°）。逐帧诊断随数据保存于 `meta/ik_debug/`，也包含在 `replay-joints --headless` 导出的 NPZ 中。调试数据集的 `--verify` 校验存储关节的完整性。
 
-```bash
-handumi dataset screen outputs/umi-demo-curated --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement fixed \
-  --deployment-calibration outputs/umi-demo/.handumi/base_placement/rm75b.yaml
-
-handumi convert outputs/umi-demo-curated --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement fixed \
-  --deployment-calibration outputs/umi-demo/.handumi/base_placement/rm75b.yaml \
-  --output outputs/umi-joints-passed
-```
-
-**先确认 `screen` 没有 rejected，再执行 `convert`。** 若仍有失败，按新报告处理后重检。
-不要用 `--allow-flagged-episodes` 绕过尚未解决的碰撞或精度问题。
-
-**C. 每个 episode 独立选择 base：逐段搜索 XY 摆放后转换。**
-
-适用于各段动作需要不同仿真摆放的情况。`episode-xy` 为每个 episode 独立
-搜索 base 在桌面坐标系中的 XY 位置，并验证整段轨迹；同一段内 base 保持
-固定，高度和朝向沿用参考摆放。该模式不搜索 yaw，也不支持 base 随帧移动。
-结果用于仿真，不能直接作为实体机器人共享安装位置。
-
-此流程不依赖 6.2 的共享摆放文件。先运行 `handumi validate outputs/umi-demo`
-检查录制质量，再按以下命令筛选和转换；即使已经执行 A、B 或 6.2，也应重新
-生成 `episode-xy` 筛选报告，避免沿用共享摆放下的拒绝结果。
-
-```bash
-handumi dataset screen outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement episode-xy
-
-# 确认筛选报告没有 rejected 后执行。
-handumi convert outputs/umi-demo --robot rm75b \
-  --deployment-profile sim --retarget-mode absolute-tcp \
-  --base-placement episode-xy \
-  --output outputs/umi-joints-episode-xy
-```
-
-两条命令均显式使用 `--deployment-profile sim`，无需传入
-`--deployment-calibration`。`episode-xy` 不允许修改实体（`physical`）桌面
-标定；也不要添加仅用于共享摆放搜索的 `--refresh-base-placement`。
-
-若需要排除失败段，先用本次 `episode-xy` 筛选结果更新 `meta/handumi_analysis.json`，
-再让 `curate` 按更新后的分析报告排除 rejected 段：
-
-```bash
-handumi dataset analyze outputs/umi-demo \
-  --quality-report outputs/umi-demo/meta/handumi_screening_rm75b.json
-
-handumi dataset curate outputs/umi-demo \
-  --output outputs/umi-demo-episode-xy-curated --exclude-rejected
-```
-
-将 C 中 `screen` 和 `convert` 的输入路径都改为 `outputs/umi-demo-episode-xy-curated`，
-保留 `--base-placement episode-xy`。先重新筛选，确认无 rejected 后再转换。
+双 ArUco 示教 TCP 的 `+Y` 沿夹指伸出方向，RM75B 模型的夹指沿法兰 `+Z` 伸出。检查 `configs/calibration/T_end_tcp.yaml` 的旋转，使 TCP 的 `+X`、`+Y`、`+Z` 依次映射到当前模型 `Link7` 的 `-X`、`+Z`、`+Y`。IK 误差按配置中的 TCP 计算，首帧误差小也可能伴随夹爪实体方向不符。修改工具外参后重新转换，回放会读取新数据中的关节角和标定快照。
 
 ## 8. 仿真
 
-C 的转换结果记录各段实际使用的摆放，关节回放会读取对应记录：
-
-```bash
-handumi replay-joints outputs/umi-joints-episode-xy --robot rm75b \
-  --approach-seconds 0
-```
-
-A 或 B 的转换完成后，回放关节数据，从每段首帧直接开始（C 使用上一节的输出路径）：
+回放转换后的关节数据，从每段首帧直接开始。
 
 ```bash
 handumi replay-joints outputs/umi-joints-passed --robot rm75b \
   --approach-seconds 0
 ```
 
-`replay-joints` 读取转换后的关节角；`outputs/umi-demo-curated` 仍是原始位姿数据，
-不能直接交给它回放。`replay --prepare-mode all` 只准备轨迹缓存，不更新关节数据集；
-源数据变化后需要重新转换。转换完成后的 episode 数量见输出目录的 `meta/info.json`。
+`replay-joints` 读取转换后的关节角。将新数据或整理后的原始位姿数据按第 7.2 节转换后再回放。
+转换完成后的 episode 数量见输出目录的 `meta/info.json`。
 
 ### 检查标准与常见问题
 
 - 首帧直接开始仍须通过首帧姿态检查。`--approach-seconds 0` 只取消 HOME 接近动画，无法解决首帧自身的碰撞或不可达问题。
-- 缺少筛选报告时，对实际要转换的目录运行 `dataset screen`；筛选与转换保持同一套参数。不要直接复制旧目录的报告。
-- 需要重估共享摆放时，在 6.2 的回放命令中添加 `--refresh-base-placement`；`--refresh-cache` 只重算轨迹。
-- 回放准备默认最多 8 个进程，可用 `--prepare-workers N` 调整；转换用 `--jobs N` 调整，配置匹配时复用轨迹缓存。
 
 ## 9. 模型训练
 

@@ -25,10 +25,15 @@ from handumi.calibration.control_tcp import (
     ControllerTcpCalibration,
     calibration_to_dict,
 )
+from handumi.calibration.deployment import (
+    local_calibration_path,
+    resolve_deployment_calibration,
+)
 from handumi.calibration.umi import estimator, geometry_digest, pose7, verify
 from handumi.calibration.umi_table import session_core
-from handumi.calibration.vive_frame import desk_frame_metadata
+from handumi.calibration.vive_frame import DeskFrame, desk_frame_metadata
 from handumi.cameras.opencv import CameraFrameUnavailable, OpenCVCameraDevice
+from handumi.config import DEFAULT_RIG_CONFIG, load_optional_rig_section
 from handumi.dataset.raw import (
     HANDUMI_STATE_SEMANTICS,
     HANDUMI_TRACKING_SCHEMA,
@@ -40,7 +45,7 @@ from handumi.dataset.raw import (
     scalar_feature,
 )
 from handumi.grippers.base import GripperObservation, VisualGripperProvider
-from handumi.robots.utils import pose7_to_mat
+from handumi.robots.utils import pose7_to_mat, pose_inv
 from handumi.scripts._record_encoding import (
     _install_strict_streaming_encoder,
     _prepare_streaming_episode,
@@ -62,6 +67,7 @@ from handumi.scripts._umi_session import (
     resolve_umi_table_source,
     umi_runtime_options,
 )
+from handumi.tracking.base import ControllerPairSample
 from handumi.tracking.battery import (
     DEFAULT_LOW_BATTERY_PERCENT,
     TrackerBatteryMonitor,
@@ -132,6 +138,23 @@ def keyboard():
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, previous)
 
 
+def make_umi_tracker(
+    snapshot: dict, *, tracker: ViveTrackingProvider | None = None, session: dict | None = None,
+    survive_frame: Path | None = None, survive_configfile: Path | None = None,
+) -> ViveTrackingProvider:
+    """创建 Vive 提供器并应用原有桌面和 TCP 标定，调用者负责启停。"""
+    if tracker is None:
+        identity = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
+        calibration = ControllerTcpCalibration(identity, pose7(snapshot["tracker_tcp"]))
+        tracker = ViveTrackingProvider(
+            None, calibration, configfile=survive_configfile, frame_file=survive_frame,
+            lock_scene=session is not None or survive_frame is not None,
+        )
+    if session is not None:
+        tracker.set_workspace_from_device_pose(pose7(session["table_from_device"]))
+    return tracker
+
+
 class NativeUmi:
     """独占管理一台相机和 Tracker，向所有消费者提供同一组选定样本。"""
 
@@ -145,17 +168,10 @@ class NativeUmi:
         snapshot = verify(snapshot, require_time=False)
         self.snapshot = snapshot
         self.offset_ns = round((snapshot.get("time") or {}).get("offset_s", 0) * 1e9)
-        identity = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
-        calibration = ControllerTcpCalibration(identity, pose7(snapshot["tracker_tcp"]))
-        self.tracker = tracker or ViveTrackingProvider(
-            None,
-            calibration,
-            configfile=survive_configfile,
-            frame_file=survive_frame,
-            lock_scene=(session is not None or survive_frame is not None),
+        self.tracker = make_umi_tracker(
+            snapshot, tracker=tracker, session=session, survive_frame=survive_frame,
+            survive_configfile=survive_configfile,
         )
-        if session is not None:
-            self.tracker.set_workspace_from_device_pose(pose7(session["table_from_device"]))
         width, height = snapshot["resolution"]
         self.camera = camera or OpenCVCameraDevice(
             snapshot["camera_device"],
@@ -296,6 +312,18 @@ def features(snapshot):
 
 def assemble_frame(image, tracking, gripper, target, now, task):
     """装配共享图像、原始锚点、校正时间及开度；未知净宽保持有限占位。"""
+    frame = _assemble_frame_fields(
+        image.capture_time_ns, image.sequence, tracking, gripper, target, now, task,
+    )
+    frame["observation.images.right_wrist"] = image.image
+    return frame
+
+
+def _assemble_frame_fields(
+    capture_time_ns: int, sequence: int, tracking: ControllerPairSample,
+    gripper: GripperObservation, target: int, now: int, task: str,
+) -> dict:
+    """用相机序号及单调时钟时间（纳秒）装配不含像素的 UMI 观测。"""
     state = np.r_[
         tracking.left_controller_pose, tracking.right_controller_pose, 0, 0
     ].astype(np.float32)
@@ -308,16 +336,15 @@ def assemble_frame(image, tracking, gripper, target, now, task):
         "observation.state": state,
         "action": state.copy(),
         "task": task,
-        "observation.images.right_wrist": image.image,
         **tracking.tracking_frame(),
         "observation.tracking.right_tcp_pose": tracking.right_tcp_pose.copy(),
         **gripper.frame(),
         **GripperObservation(0, False, 0, 0).frame("left"),
         "observation.sync.target_time_ns": scalar(target),
         "observation.sync.record_time_ns": scalar(now),
-        "observation.camera.right_wrist.capture_time_ns": scalar(image.capture_time_ns),
+        "observation.camera.right_wrist.capture_time_ns": scalar(capture_time_ns),
         "observation.camera.right_wrist.sample_time_ns": scalar(gripper.sample_time_ns),
-        "observation.camera.right_wrist.sequence": scalar(image.sequence),
+        "observation.camera.right_wrist.sequence": scalar(sequence),
         "observation.camera.right_wrist.healthy": scalar(True),
     }
 
@@ -560,8 +587,29 @@ def log_live_preview(
             viewer.log("tracking/camera", viewer.Clear(recursive=True))
 
 
-def init_tracking_preview(viewer, session):
-    """显示固定参考系三轴；桌面与未标定 libsurvive 世界系均为右手 Z-up。"""
+def _load_table_from_robot_base(rig_config: Path) -> np.ndarray | None:
+    """读取已验收的本机部署标定，返回桌面系下的 base 位姿（米、xyzw）。"""
+    try:
+        recording = load_optional_rig_section(rig_config, "recording") if rig_config.exists() else {}
+        robot = str(recording.get("robot") or "rm75b")
+        if local_calibration_path(robot, rig_config=rig_config) is None:
+            return None
+        calibration = resolve_deployment_calibration(robot, profile="local", rig_config=rig_config)
+        if not calibration.verified:
+            raise ValueError(f"{calibration.path} 尚未通过验收并发布")
+        return pose_inv(calibration.pose7)
+    except (SystemExit, OSError, yaml.YAMLError, ValueError, TypeError, OverflowError) as exc:
+        print(f"无法显示机械臂 base 标定（{exc}）。", file=sys.stderr, flush=True)
+        return None
+
+
+def init_tracking_preview(
+    viewer: _RerunCaptureViewer,
+    session: dict | DeskFrame | None,
+    *,
+    table_from_robot_base: np.ndarray | None = None,
+) -> None:
+    """记录固定参考系三轴及可选的桌面系下 base 位姿（米、xyzw）。"""
     viewer.log("tracking", viewer.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     viewer.log("tracking/reference", viewer.Transform3D(translation=[0, 0, 0]), static=True)
     viewer.log("tracking/reference/axes", _coordinate_axes(viewer, 0.12), static=True)
@@ -573,6 +621,24 @@ def init_tracking_preview(viewer, session):
         ),
         static=True,
     )
+    if table_from_robot_base is not None:
+        viewer.log(
+            "tracking/robot_base",
+            viewer.Transform3D(
+                translation=table_from_robot_base[:3],
+                rotation=viewer.Quaternion(xyzw=table_from_robot_base[3:]),
+            ),
+            static=True,
+        )
+        viewer.log("tracking/robot_base/axes", _coordinate_axes(viewer, 0.12), static=True)
+        viewer.log(
+            "tracking/robot_base/origin",
+            viewer.Points3D(
+                [[0, 0, 0]], radii=0.005, colors=[255, 150, 205],
+                labels=["Robot Base"], show_labels=True,
+            ),
+            static=True,
+        )
     # 低调角点稳定初始自动取景范围，不表示真实桌面边界。
     bounds = [
         [x * 0.75, y * 0.75, z * 0.4]
@@ -675,8 +741,12 @@ class _RerunCaptureViewer:
             terminate_viewer_process(proc)
 
 
-def _start_camera_viewer(args, session):
-    """启动相机、追踪、夹爪与健康状态共享的受管 Rerun 窗口。"""
+def _start_camera_viewer(
+    args: argparse.Namespace,
+    session: dict | DeskFrame | None,
+    table_from_robot_base: np.ndarray | None = None,
+) -> _RerunCaptureViewer | None:
+    """启动受管 Rerun 窗口，并可显示桌面系下的 base 位姿（米、xyzw）。"""
     if args.no_preview:
         return None
     proc = None
@@ -693,7 +763,7 @@ def _start_camera_viewer(args, session):
             make_active=True,
             make_default=True,
         )
-        init_tracking_preview(viewer, session)
+        init_tracking_preview(viewer, session, table_from_robot_base=table_from_robot_base)
         init_gripper_preview(viewer)
         return viewer
     except (OSError, RuntimeError, ImportError, TimeoutError, ValueError) as exc:
@@ -929,7 +999,12 @@ def main(argv=None, *, mode="record"):
             from handumi.scripts._umi_spatial_preview import SpatialCameraPreview
 
             spatial_preview = SpatialCameraPreview(snapshot)
-        viewer = _start_camera_viewer(args, table_reference)
+        table_from_robot_base = (
+            _load_table_from_robot_base(args.rig_config or DEFAULT_RIG_CONFIG)
+            if mode == "record" and desk_frame is not None and not args.no_preview
+            else None
+        )
+        viewer = _start_camera_viewer(args, table_reference, table_from_robot_base)
         # 相机外参在会话内固定，首次初始化后供每次预览复用。
         tracker_from_camera = (
             np.asarray(snapshot["tracker_camera"], dtype=float)

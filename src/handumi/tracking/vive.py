@@ -265,41 +265,47 @@ class ViveTrackingProvider:
                 if sample.right_tracked and sample.sequence > after_sequence
             ]
 
+    def events_since(self, after_time_ns: int) -> list[ControllerPairSample]:
+        """读取单调时间在游标之后的所有观测，包括失效事件。"""
+        samples = []
+        with self._lock:
+            for sample in reversed(self._history):
+                if sample.pc_monotonic_ns <= after_time_ns:
+                    break
+                samples.append(sample)
+        samples.reverse()
+        return samples
+
+    def interpolate_between(
+        self, a: ControllerPairSample, b: ControllerPairSample, target_time_ns: int,
+    ) -> ControllerPairSample:
+        """以有效括点插值，应用与在线采集相同的桌面及 TCP 变换。"""
+        gap = b.pc_monotonic_ns - a.pc_monotonic_ns
+        if (
+            not a.right_tracked or not b.right_tracked or not 0 < gap <= _INTERP_MAX_GAP_NS
+            or not a.pc_monotonic_ns <= target_time_ns <= b.pc_monotonic_ns
+        ):
+            return self._in_workspace(ControllerPairSample.empty("vive"))
+        fraction = (target_time_ns - a.pc_monotonic_ns) / gap
+        pa, pb = a.right_device_controller_pose, b.right_device_controller_pose
+        rotation = Slerp([0, 1], Rotation.from_quat([pa[3:], pb[3:]]))(
+            [fraction]
+        ).as_quat()[0]
+        anchor = np.r_[
+            pa[:3] * (1 - fraction) + pb[:3] * fraction, rotation
+        ].astype(np.float32)
+        return self._in_workspace(replace(
+            a, right_controller_pose=anchor, right_device_controller_pose=anchor.copy(),
+            aligned_time_ns=target_time_ns, pc_monotonic_ns=target_time_ns,
+        ))
+
     def sample_at(self, target_time_ns: int) -> ControllerPairSample:
         """仅在两端有效且间隔不超过 50 ms 时插值，禁止外推。"""
         with self._lock:
             history = list(self._history)
         for a, b in zip(history, history[1:]):
             if a.pc_monotonic_ns <= target_time_ns <= b.pc_monotonic_ns:
-                gap = b.pc_monotonic_ns - a.pc_monotonic_ns
-                if (
-                    not a.right_tracked
-                    or not b.right_tracked
-                    or not 0 < gap <= _INTERP_MAX_GAP_NS
-                ):
-                    break
-                fraction = (target_time_ns - a.pc_monotonic_ns) / gap
-                pa, pb = a.right_device_controller_pose, b.right_device_controller_pose
-                rotation = Slerp([0, 1], Rotation.from_quat([pa[3:], pb[3:]]))(
-                    [fraction]
-                ).as_quat()[0]
-                anchor = np.r_[
-                    pa[:3] * (1 - fraction) + pb[:3] * fraction, rotation
-                ].astype(np.float32)
-                left, right = apply_tcp_calibration_pose7(
-                    a.left_controller_pose, anchor, self.calibration
-                )
-                return self._in_workspace(
-                    replace(
-                        a,
-                        right_controller_pose=anchor,
-                        right_device_controller_pose=anchor.copy(),
-                        left_tcp_pose=left,
-                        right_tcp_pose=right,
-                        aligned_time_ns=target_time_ns,
-                        pc_monotonic_ns=target_time_ns,
-                    )
-                )
+                return self.interpolate_between(a, b, target_time_ns)
         return self._in_workspace(ControllerPairSample.empty("vive"))
 
     def stop(self) -> None:
