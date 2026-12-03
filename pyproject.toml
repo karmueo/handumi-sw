@@ -112,7 +112,13 @@ packages = ["src/handumi"]
 "configs/calibration/robot_tcp/README.md" = "handumi/configs/calibration/robot_tcp/README.md"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["configs/calibration/umi/local/**", "configs/calibration/robot_tcp/local/**", "**/.handumi/**"]
+exclude = [
+    "configs/calibration/umi/local/**",
+    "configs/calibration/robot_tcp/local/**",
+    "configs/calibration/table/local/**",
+    "configs/calibration/T_end_tcp.yaml",
+    "**/.handumi/**",
+]
 include = [
     "src/handumi",
     "assets",
@@ -121,6 +127,11 @@ include = [
     "README.md",
     "LICENSE",
 ]
+
+[tool.hatch.build.targets.sdist.force-include]
+"configs/calibration/table/local/.gitignore" = "configs/calibration/table/local/.gitignore"
+"configs/calibration/table/local/README.md" = "configs/calibration/table/local/README.md"
+"configs/calibration/table/local/example.yaml" = "configs/calibration/table/local/example.yaml"
 
 [tool.uv]
 no-build-isolation-package = ["xrobotoolkit-sdk"]
