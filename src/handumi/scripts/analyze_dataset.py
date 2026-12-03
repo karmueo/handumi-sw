@@ -29,9 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         dest="quality_reports",
         help=(
-            "Findings report to merge; repeatable. Defaults to every "
-            "meta/handumi_quality.json and meta/handumi_screening_*.json the "
-            "dataset carries, so no dimension is silently left out."
+            "Findings report to merge; repeatable. Defaults to the dataset's "
+            "meta/handumi_quality.json and meta/handumi_direction.json."
         ),
     )
     parser.add_argument("--report", type=Path, default=None)

@@ -74,12 +74,7 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
 
 
 def _build_validate_state(**kwargs: Any) -> dict[str, Any]:
-    """Per-process state: the thresholds, and how to reach the dataset.
-
-    No model to load and nothing to compile -- validation reads Parquet and
-    grades numpy -- so a worker starts cheaply, which is why this scales better
-    than the retargeting screen does.
-    """
+    """保存各录制验证进程使用的数据集位置与质量阈值。"""
     return dict(kwargs)
 
 

@@ -16,7 +16,6 @@ from handumi.inpainting import (
     detect_marker,
     read_video,
     resolve_episode_clip,
-    retarget_offset_px,
     solve_camera_from_table,
 )
 from handumi.inpainting.ledger import now_iso
@@ -60,6 +59,7 @@ def _active_side(state: np.ndarray) -> tuple[str, slice]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """用示教标记的图像与桌面坐标求解外参，并写入相机标定报告。"""
     args = build_parser().parse_args(argv)
 
     info = json.loads((args.dataset / "meta" / "info.json").read_text(encoding="utf-8"))
@@ -113,21 +113,6 @@ def main(argv: list[str] | None = None) -> None:
         "video_key": WORKSPACE_VIDEO_KEY,
         "camera_from_table": solved.to_dict(),
     }
-
-    solves = args.dataset / "meta" / f"handumi_screening_{info.get('robot_type', '')}_solves.npz"
-    for candidate in sorted((args.dataset / "meta").glob("handumi_screening_*_solves.npz")):
-        solves = candidate
-        break
-    if solves.exists():
-        cached = np.load(solves)
-        key = f"{args.episode}/{side}_pos_error_m"
-        if key in cached:
-            payload["retarget_offset_px"] = retarget_offset_px(
-                cached[key][:spec.frames], solved, positions, matrix
-            )
-            offset = payload["retarget_offset_px"]
-            print(f"  retarget offset on screen: mean {offset['mean_px']} px, "
-                  f"max {offset['max_px']} px")
 
     if solved.mean_error_px > args.max_error_px:
         raise SystemExit(
