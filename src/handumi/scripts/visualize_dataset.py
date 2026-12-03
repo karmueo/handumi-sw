@@ -1,4 +1,4 @@
-"""在 Rerun 中回放已录制的 LeRobot 数据集回合，并提供独立的夹爪开合度面板。"""
+"""在 Rerun 中同步回放 LeRobot 数据集的画面、跟踪位姿和信号。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ import tqdm
 
 from handumi.dataset.selection import resolve_dataset_selection
 from handumi.visualization import LEFT_COLOR, RIGHT_COLOR
+from handumi.visualize.dataset_poses import TrackingView, resolve_tracking_view
 from handumi.visualize.rerun_viewer import (
     register_viewer_process,
     resolve_rerun_executable,
@@ -231,8 +232,9 @@ def build_blueprint_from_dataset(
     gripper_specs: list[GripperSeriesSpec] | None = None,
     *,
     autoplay: bool = False,
+    tracking: TrackingView | None = None,
 ) -> Any:
-    """构建包含相机画面、独立夹爪开合度面板、状态/动作曲线及时间面板的 Rerun 布局。"""
+    """构建相机、跟踪位姿、夹爪、状态和动作共享时间轴的 Rerun 布局。"""
     import rerun as rr
     import rerun.blueprint as rrb
     from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS
@@ -242,6 +244,11 @@ def build_blueprint_from_dataset(
     views: list[Any] = [
         rrb.Spatial2DView(origin=key, name=key) for key in dataset.meta.camera_keys
     ]
+    if tracking is None:
+        tracking = resolve_tracking_view(dataset.features, _load_handumi_meta(dataset) or {})
+    if tracking is not None:
+        stats = getattr(dataset.meta, "stats", None) or {}
+        views.append(tracking.create_view(stats.get(OBS_STATE) or {}))
 
     if specs:
         all_normalized = all(spec.normalized for spec in specs)
@@ -338,8 +345,9 @@ def _open_rrd_episode_stream(
     gripper_specs: Sequence[GripperSeriesSpec],
     *,
     activate_blueprint: bool,
+    tracking: TrackingView | None = None,
 ) -> Any:
-    """为单个回合创建写入 `.rrd` 文件的独立 RecordingStream 并注册夹爪样式。"""
+    """打开单回合 `.rrd` 写入流，记录静态夹爪样式和跟踪参考系。"""
     import rerun as rr
 
     stream = rr.RecordingStream(app_id, recording_id=f"episode_{ep_idx}")
@@ -361,6 +369,8 @@ def _open_rrd_episode_stream(
             ),
             static=True,
         )
+    if tracking is not None:
+        tracking.log_reference(stream)
     return stream
 
 
@@ -380,12 +390,14 @@ def _log_step_signals(
     *,
     sample: Any,
     gripper_specs: Sequence[GripperSeriesSpec],
+    tracking: TrackingView | None,
     batch_idx: int | None = None,
 ) -> None:
-    """向当前时间点写入夹爪开合度及可选动作/状态/奖惩信号。"""
+    """向当前帧写入跟踪位姿、夹爪开合度及可选动作、状态和奖惩信号。"""
     from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS
 
     def _read_field(key: str) -> Any | None:
+        """从普通样本或批次中读取当前帧的一列。"""
         if key not in sample:
             return None
         value = sample[key]
@@ -404,8 +416,11 @@ def _log_step_signals(
         stream.log(ACTION, rr.Scalars(_as_numpy_1d(action_val)))
 
     state_val = _read_field(OBS_STATE)
-    if state_val is not None:
-        stream.log("state", rr.Scalars(_as_numpy_1d(state_val)))
+    state = _as_numpy_1d(state_val) if state_val is not None else None
+    if state is not None:
+        stream.log("state", rr.Scalars(state))
+    if tracking is not None:
+        tracking.log_sample(stream, state, _read_field)
 
     for key in (DONE, REWARD, SUCCESS):
         scalar_val = _read_field(key)
@@ -787,6 +802,7 @@ def _write_episode_rrds_fast(
     safe_repo_id: str,
     blueprint: Any,
     gripper_specs: Sequence[GripperSeriesSpec],
+    tracking: TrackingView | None = None,
     video_mode: str = "asset_video",
 ) -> list[Path]:
     """跳过 DataLoader 图像张量管线，读取 `hf_dataset` 与本地 MP4 生成按回合 `.rrd` 文件。
@@ -835,6 +851,7 @@ def _write_episode_rrds_fast(
                 blueprint,
                 gripper_specs,
                 activate_blueprint=(order_idx == 0),
+                tracking=tracking,
             )
             try:
                 if video_mode == "asset_video":
@@ -868,6 +885,7 @@ def _write_episode_rrds_fast(
                             rr,
                             sample=rec,
                             gripper_specs=gripper_specs,
+                            tracking=tracking,
                         )
                         progress.update(1)
                 else:
@@ -893,6 +911,7 @@ def _write_episode_rrds_fast(
                             rr,
                             sample=rec,
                             gripper_specs=gripper_specs,
+                            tracking=tracking,
                         )
             finally:
                 _close_rrd_episode_stream(stream)
@@ -916,6 +935,7 @@ def _write_episode_rrds_dataloader(
     safe_repo_id: str,
     blueprint: Any,
     gripper_specs: Sequence[GripperSeriesSpec],
+    tracking: TrackingView | None,
     batch_size: int,
     num_workers: int,
     display_compressed_images: bool,
@@ -974,6 +994,7 @@ def _write_episode_rrds_dataloader(
                         blueprint,
                         gripper_specs,
                         activate_blueprint=not activated_blueprint,
+                        tracking=tracking,
                     )
                     activated_blueprint = True
                     if not gc_collected:
@@ -1020,6 +1041,7 @@ def _write_episode_rrds_dataloader(
                     rr,
                     sample=batch,
                     gripper_specs=gripper_specs,
+                    tracking=tracking,
                     batch_idx=idx,
                 )
 
@@ -1141,12 +1163,14 @@ def visualize_dataset(
 
     repo_id = dataset.repo_id
     gripper_specs = resolve_gripper_specs(dataset)
+    tracking = resolve_tracking_view(dataset.features, _load_handumi_meta(dataset) or {})
     default_episode_index = int(resolved_episodes[0]) if resolved_episodes else 0
 
     blueprint = build_blueprint_from_dataset(
         dataset,
         gripper_specs=gripper_specs,
         autoplay=resolved_autoplay,
+        tracking=tracking,
     )
     safe_repo_id = repo_id.replace("/", "_")
     app_id = f"handumi_viz_{safe_repo_id}"
@@ -1187,6 +1211,7 @@ def visualize_dataset(
                     safe_repo_id=safe_repo_id,
                     blueprint=blueprint,
                     gripper_specs=gripper_specs,
+                    tracking=tracking,
                     video_mode=fast_video_mode,
                 )
             except Exception as exc:  # noqa: BLE001 - 快速切片或编码失败时安全回退逐帧路径
@@ -1206,6 +1231,7 @@ def visualize_dataset(
                 safe_repo_id=safe_repo_id,
                 blueprint=blueprint,
                 gripper_specs=gripper_specs,
+                tracking=tracking,
                 batch_size=batch_size,
                 num_workers=num_workers,
                 display_compressed_images=display_compressed_images,
@@ -1258,7 +1284,7 @@ def build_parser() -> argparse.ArgumentParser:
     """构建 `handumi dataset viz` 命令行参数解析器。"""
     parser = argparse.ArgumentParser(
         description=(
-            "在 Rerun 中回放指定区间或全部回合的录制画面、独立夹爪开合度及位姿/动作曲线。"
+            "在 Rerun 中回放指定区间或全部回合的录制画面、三维跟踪位姿、夹爪开合度及状态/动作曲线。"
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )

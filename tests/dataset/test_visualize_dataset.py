@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +11,11 @@ import pytest
 import rerun as rr
 import torch
 
+from handumi.dataset.raw import (
+    HANDUMI_STATE_SEMANTICS,
+    pose7_feature,
+    raw_tracking_features,
+)
 from handumi.scripts import cli, visualize_dataset
 
 
@@ -227,6 +232,159 @@ def test_visualize_dataset_logs_camera_state_action_and_dedicated_gripper(
     assert "/gripper/left" not in logged_paths
     stream.flush.assert_called_once()
     stream.disconnect.assert_called_once()
+
+
+def _pose_events(stream: Mock, path: str) -> list[tuple[int, float, object]]:
+    """收集位姿实体及写入时的回合帧索引和时间戳（秒）。"""
+    frame, timestamp = -1, -1.0
+    events = []
+    for method, args, kwargs in stream.mock_calls:
+        if method == "set_time" and args[0] == "frame_index":
+            frame = kwargs["sequence"]
+        elif method == "set_time" and args[0] == "timestamp":
+            timestamp = kwargs["timestamp"]
+        elif method == "log" and args[0] == path:
+            events.append((frame, timestamp, args[1]))
+    return events
+
+
+@pytest.mark.parametrize("video_mode", ["asset_video", "jpeg", "dataloader"])
+def test_visualize_dataset_synchronizes_tracking_poses_and_clears_invalid_frames(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    video_mode: str,
+) -> None:
+    """三种回放路径均在视频帧时间点写入桌面系下的 Tracker 和 TCP。"""
+    dataset = _make_vive_dataset()
+    meta = dataset.meta.info["handumi"]
+    meta.update(
+        state_semantics=HANDUMI_STATE_SEMANTICS,
+        tracking_workspace="table",
+        tcp_pose={"feature": "observation.tracking.right_tcp_pose", "frame": "table"},
+        controller_tcp_calibration={
+            "applied_to_state": False,
+            "controller_to_gripper_tcp": {
+                "right": {"position": [2, 0, 0], "quaternion": [0, 0, 0, 1]},
+            },
+        },
+    )
+    tcp_key = meta["tcp_pose"]["feature"]
+    dataset.features.update(raw_tracking_features())
+    dataset.features[tcp_key] = pose7_feature()
+    frames = []
+    for frame_idx in range(5):
+        state = torch.tensor([0, 0, 0, 0, 0, 0, 1, 0.25, 0, frame_idx, 0, 0, 0, 1, 0, 0])
+        frames.append(
+            {
+                **dataset[0],
+                "index": torch.tensor(frame_idx),
+                "frame_index": torch.tensor(frame_idx),
+                "timestamp": torch.tensor(frame_idx / 30),
+                "observation.state": state,
+                "observation.tracking.right_tracked": torch.tensor([int(frame_idx != 1)]),
+                "observation.valid": torch.tensor([0, 0, 1, int(frame_idx != 2), 0, 1, 1, 1]),
+                tcp_key: torch.tensor([0.5, 0, frame_idx, 0, 0, 0, int(frame_idx != 3)]),
+            }
+        )
+    dataset._frames = frames
+    dataset.meta.stats["observation.state"] = {
+        "min": frames[0]["observation.state"].tolist(),
+        "max": frames[-1]["observation.state"].tolist(),
+    }
+    if video_mode != "dataloader":
+        from datasets import Dataset
+
+        camera_key = dataset.meta.camera_keys[0]
+        relative_video = Path("videos/episode.mp4")
+        _write_synthetic_h264_mp4(tmp_path / relative_video, num_frames=len(frames))
+        dataset.hf_dataset = Dataset.from_list(
+            [
+                {key: value.tolist() for key, value in frame.items() if key != camera_key}
+                for frame in frames
+            ]
+        )
+        dataset.root = tmp_path
+        dataset.meta.video_keys = [camera_key]
+        dataset.meta.episodes = [
+            {"episode_index": 0, f"videos/{camera_key}/from_timestamp": 0.0},
+        ]
+        dataset.meta.get_video_file_path = lambda _episode, _key: relative_video
+        monkeypatch.setattr(
+            visualize_dataset,
+            "_ffmpeg_supports_rerun_asset_video",
+            lambda: video_mode == "asset_video",
+        )
+        monkeypatch.setattr(visualize_dataset, "_detect_system_ffmpeg_version", lambda: (4, 4))
+        monkeypatch.setattr(
+            visualize_dataset,
+            "_write_episode_rrds_dataloader",
+            Mock(side_effect=AssertionError("意外回退")),
+        )
+
+    _, streams = _install_mock_recording_streams(monkeypatch)
+    visualize_dataset.visualize_dataset(dataset, [0], num_workers=0, save=True, output_dir=tmp_path)
+    (stream,) = streams
+    blueprint = stream.save.call_args.kwargs["default_blueprint"]
+    tracking_view = next(view for view in blueprint.root_container.contents if view.name == "Tracking poses")
+    assert tracking_view.origin == "/tracking"
+    eye = tracking_view.properties["EyeControls3D"]
+    assert eye.look_target.as_arrow_array().to_pylist() == [[0.125, 0, 2]]
+    reference = next(call for call in stream.log.call_args_list if call.args[0] == "/tracking/reference")
+    assert reference.kwargs["static"]
+    assert isinstance(reference.args[2], rr.TransformAxes3D)
+    assert reference.args[3].labels.as_arrow_array().to_pylist() == ["Table"]
+    assert not any("/left/" in call.args[0] for call in stream.log.call_args_list)
+
+    for name, expected_x, cleared in [("tracker", 0.25, {1, 2}), ("tcp", 0.5, {1, 2, 3})]:
+        events = _pose_events(stream, f"/tracking/right/{name}")
+        assert [frame for frame, _, _ in events] == list(range(len(frames)))
+        for frame, timestamp, entity in events:
+            assert timestamp == pytest.approx(frame / 30)
+            if frame in cleared:
+                assert isinstance(entity, rr.Clear)
+            else:
+                assert entity.translation.as_arrow_array().to_pylist()[0] == [expected_x, 0, frame]
+
+
+def test_visualize_dataset_derives_legacy_tcp_in_tracker_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """双侧旧录制只用有效的内嵌标定补全 TCP，并按 Tracker 朝向旋转平移。"""
+    dataset = _make_vive_dataset()
+    meta = dataset.meta.info["handumi"]
+    del meta["active_sides"]
+    meta.update(
+        tracking_workspace="hmd_recentered",
+        controller_tcp_calibration={
+            "applied_to_state": False,
+            "controller_to_gripper_tcp": {
+                "left": {"position": [0.1, 0, 0], "quaternion": [1, 0, 0, 0]},
+                "right": {"position": [0.1, 0, 0], "quaternion": [0, 0, 0, 0]},
+            },
+        },
+    )
+    for frame in dataset._frames:
+        frame["observation.state"] = torch.tensor(
+            [1, 2, 3, 0, 0, 1, 1, -1, 0, 1, 0, 0, 0, 1, 0, 0], dtype=torch.float32
+        )
+    _, streams = _install_mock_recording_streams(monkeypatch)
+
+    visualize_dataset.visualize_dataset(dataset, [0], num_workers=0, save=True, output_dir=tmp_path)
+    (stream,) = streams
+    left_tcp = _pose_events(stream, "/tracking/left/tcp")[0][2]
+    assert left_tcp.translation.as_arrow_array().to_pylist()[0] == pytest.approx([1, 2.1, 3])
+    assert left_tcp.quaternion.as_arrow_array().to_pylist()[0] == pytest.approx([2**-0.5, 2**-0.5, 0, 0])
+    assert len(_pose_events(stream, "/tracking/right/tracker")) == 2
+    assert not _pose_events(stream, "/tracking/right/tcp")
+
+
+def test_build_blueprint_omits_pose_view_for_named_joint_state() -> None:
+    """关节列即使维度与采集布局相同，也保持原有面板。"""
+    dataset = _make_vive_dataset()
+    dataset.features["observation.state"]["names"] = [f"joint_{i}" for i in range(16)]
+    blueprint = visualize_dataset.build_blueprint_from_dataset(dataset)
+    assert all(view.name != "Tracking poses" for view in blueprint.root_container.contents)
 
 
 def test_resolve_episode_indices_defaults_and_closed_interval():
@@ -875,7 +1033,7 @@ def test_write_episode_rrds_fast_failure_preserves_untouched_existing_rrds(
     existing_ep1 = out_dir / "crystal_umi_episode_1.rrd"
     existing_ep1.write_bytes(b"keep-me")
 
-    def _fake_open_stream(app_id, ep_idx, rrd_path, blueprint, gripper_specs, *, activate_blueprint):
+    def _fake_open_stream(app_id, ep_idx, rrd_path, blueprint, gripper_specs, *, activate_blueprint, tracking):
         rrd_path.write_bytes(b"partial")
         return Mock()
 

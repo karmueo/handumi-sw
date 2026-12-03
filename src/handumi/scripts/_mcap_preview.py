@@ -166,7 +166,9 @@ def terminate_process(proc: subprocess.Popen[bytes] | None) -> None:
     terminate_viewer_process(proc)
 
 
-def start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
+def start_mcap_viewer(
+    no_preview: bool, *, table_frame: bool = False, table_from_robot_base: np.ndarray | None = None,
+) -> RerunMcapViewer | None:
     """按需启动独立 Rerun 预览窗口；失败时自动清理子进程并降级为无预览模式。"""
     if no_preview:
         return None
@@ -214,7 +216,13 @@ def start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
         )
         stream.send_blueprint(blueprint, make_active=True, make_default=True)
         viewer = RerunMcapViewer(stream, rr, process=proc)
-        viewer.init_scene()
+        if table_frame:
+            from handumi.scripts.umi_capture import _RerunCaptureViewer, init_tracking_preview
+
+            init_tracking_preview(_RerunCaptureViewer(stream, rr), {},
+                                  table_from_robot_base=table_from_robot_base)
+        else:
+            viewer.init_scene()
         return viewer
     except (OSError, RuntimeError, ImportError, TimeoutError, ValueError) as exc:
         terminate_process(proc)
