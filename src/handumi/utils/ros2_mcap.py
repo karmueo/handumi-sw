@@ -15,6 +15,8 @@ from mcap.writer import CompressionType, Writer
 _CDR_ENCAPSULATION_LE = b"\x00\x01\x00\x00"  # XCDR1 小端封装头（无选项）。
 _MAX_ROS2_TIME_NS = (1 << 63) - 1  # rosbag2 空包使用的默认起始时间戳哨兵值。
 
+V4L2_METADATA_NAME = "handumi.v4l2"  # 按图像话题记录驱动实际返回的取戳点。
+
 _SEPARATOR = "=" * 80
 
 POSE_STAMPED_SCHEMA_NAME = "geometry_msgs/msg/PoseStamped"
@@ -359,6 +361,16 @@ class Ros2McapBagWriter:
             self._start_time_ns = log_time_ns
         if self._end_time_ns is None or log_time_ns > self._end_time_ns:
             self._end_time_ns = log_time_ns
+
+    def write_timestamp_source(self, source: str) -> None:
+        """将图像话题与驱动确认的取戳点写入 MCAP，在首条图像消息前调用一次。"""
+        if self._closed or self._writer is None:
+            raise RuntimeError("Ros2McapBagWriter 已关闭")
+        if source not in ("eof", "soe"):
+            raise ValueError(f"相机未提供有效的 V4L2 驱动取戳点：{source!r}")
+        self._writer.add_metadata(
+            V4L2_METADATA_NAME, {"image_topic": self.image_topic, "timestamp_source": source}
+        )
 
     def write_compressed_image(
         self,

@@ -29,7 +29,7 @@ def table_setup():
             "marker_size_mm": 16, "dictionary_name": "DICT_4X4_50",
             "left_finger_tag_id": 0, "right_finger_tag_id": 1,
         },
-        "time": {"accepted": True, "offset_s": 0.02},
+        "time": {"offset_s": 0.02, "timestamp_source": "eof"},
     }
     device_board = np.eye(4)
     device_board[:3, :3] = Rotation.from_euler("xyz", [170, 7, 22], degrees=True).as_matrix()

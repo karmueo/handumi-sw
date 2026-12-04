@@ -22,7 +22,7 @@ import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
 from handumi.calibration.vive_frame import load_desk_frame
-from handumi.cameras.opencv import OpenCVCameraDevice
+from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
 from handumi.scripts._mcap_preview import (
     RerunMcapViewer,
     encode_jpeg,
@@ -238,6 +238,9 @@ def resolve_capture_settings(
         else None
     )
 
+    if fourcc.upper() != "MJPG":
+        raise ValueError(f"handumi mcap 仅支持 V4L2 MJPG 格式以统一驱动时间戳，当前为 {fourcc!r}")
+
     return CaptureSettings(
         output_dir=output_dir,
         overwrite=bool(args.overwrite),
@@ -297,6 +300,7 @@ def _format_status_markdown(
     image_count: int,
     pose_count: int,
     elapsed_s: float,
+    camera_timestamp_source: str | None = None,
 ) -> str:
     """生成 Rerun 状态面板展示的 Markdown 文本。"""
     stage_label = "正在录制 MCAP" if stage == "recording" else "待机预览（尚未写入）"
@@ -305,11 +309,13 @@ def _format_status_markdown(
         if stage == "recording"
         else "按 `Space` / `Enter` 开始录制；按 `q` / `Ctrl+C` 退出"
     )
+    stamp_label = f"v4l2 ({camera_timestamp_source or '等待首帧'})"
     return "\n".join(
         [
             f"### {stage_label}",
             "",
             f"- **相机状态**: {'正常' if camera_ok else '等待首帧'} (`{settings.image_topic}`)",
+            f"- **时间来源**: {stamp_label}",
             f"- **Tracker 状态**: {'追踪中' if tracker_ok else '未追踪/等待'} (`{settings.pose_topic}`, frame=`{settings.pose_frame_id}`)",
             f"- **参考坐标系**: {f'桌面 ({settings.survive_frame})' if settings.survive_frame else 'libsurvive 世界坐标系'}",
             f"- **已录时长**: {elapsed_s:.1f} s",
@@ -334,14 +340,13 @@ def _create_default_tracker(settings: CaptureSettings) -> ViveTrackingProvider:
     )
 
 
-def _create_default_camera(settings: CaptureSettings) -> OpenCVCameraDevice:
-    """创建 OpenCV 相机采集器。"""
-    return OpenCVCameraDevice(
-        index_or_path=settings.camera_device,
-        fps=settings.fps,
+def _create_default_camera(settings: CaptureSettings) -> V4L2MjpegCameraDevice:
+    """创建 V4L2 原生 MJPEG 驱动取戳相机采集器。"""
+    return V4L2MjpegCameraDevice(
+        device=settings.camera_device,
         width=settings.width,
         height=settings.height,
-        fourcc=settings.fourcc,
+        fps=settings.fps,
     )
 
 
@@ -483,6 +488,8 @@ def run_mcap_capture(
                     latest_pose_sample = new_poses[-1]
 
                 if recording and writer is not None:
+                    if new_images and image_count == 0:
+                        writer.write_timestamp_source(active_camera.timestamp_source)
                     events: list[tuple[int, int, Any]] = []
                     for sample in new_images:
                         events.append((sample.capture_time_ns + epoch_offset_ns, 0, sample))
@@ -492,7 +499,12 @@ def run_mcap_capture(
 
                     for stamp_ns, kind, payload in events:
                         if kind == 0:
-                            jpeg_bytes = encode_jpeg(payload.image, settings.jpeg_quality)
+                            raw_jpeg = getattr(payload, "jpeg", None)
+                            jpeg_bytes = (
+                                raw_jpeg
+                                if raw_jpeg is not None
+                                else encode_jpeg(payload.image, settings.jpeg_quality)
+                            )
                             writer.write_compressed_image(
                                 stamp_ns,
                                 settings.image_frame_id,
@@ -529,6 +541,7 @@ def run_mcap_capture(
                     )
                     tracker_ok = bool(tracker_snapshot.right_tracked)
                     camera_ok = latest_image_sample is not None
+                    camera_timestamp_source = getattr(active_camera, "timestamp_source", None)
 
                     if active_viewer is not None:
                         preview_stamp_ns = (
@@ -543,8 +556,12 @@ def run_mcap_capture(
                             and latest_image_sample.sequence != last_preview_image_seq
                         ):
                             last_preview_image_seq = latest_image_sample.sequence
-                            preview_image = latest_image_sample.image
-                            preview_jpeg = latest_jpeg_bytes
+                            preview_image = getattr(latest_image_sample, "image", None)
+                            preview_jpeg = (
+                                latest_jpeg_bytes
+                                if latest_jpeg_bytes is not None
+                                else getattr(latest_image_sample, "jpeg", None)
+                            )
                         active_viewer.log_frame(
                             stamp_ns=preview_stamp_ns,
                             image=preview_image,
@@ -558,6 +575,7 @@ def run_mcap_capture(
                                 image_count=image_count,
                                 pose_count=pose_count,
                                 elapsed_s=elapsed_s,
+                                camera_timestamp_source=camera_timestamp_source,
                             ),
                         )
 
@@ -588,6 +606,13 @@ def run_mcap_capture(
                 closing = writer
                 writer = None
                 summary = closing.close()
+                camera_timestamp_source = getattr(active_camera, "timestamp_source", None)
+                if camera_timestamp_source is not None:
+                    print(
+                        f"相机驱动取戳来源：v4l2 ({camera_timestamp_source})。"
+                        f"外部标定导入时请附加 `--timestamp-source {camera_timestamp_source}`。",
+                        flush=True,
+                    )
     finally:
         if previous_sigint is not None:
             signal.signal(signal.SIGINT, previous_sigint)
@@ -653,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--width", type=int, default=None, help="覆盖相机宽度（像素）")
     parser.add_argument("--height", type=int, default=None, help="覆盖相机高度（像素）")
     parser.add_argument("--fps", type=int, default=None, help="覆盖相机帧率（Hz）")
-    parser.add_argument("--fourcc", type=str, default=None, help="覆盖像素格式（如 MJPG）")
+    parser.add_argument("--fourcc", type=str, default=None, help="覆盖像素格式（仅支持 MJPG）")
     parser.add_argument(
         "--jpeg-quality",
         type=int,
@@ -745,7 +770,7 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         summary = run_mcap_capture(settings)
-    except (FileExistsError, ValueError, RuntimeError) as exc:
+    except (FileExistsError, OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
 
     if summary is None:

@@ -231,7 +231,8 @@ handumi mcap \
 | `--rig-config`                                | 指定 rig 配置文件路径                                 | 输入文件              | 默认：`configs/rig.yaml`                                                                           |
 | `--camera`                                    | 选用`rig.yaml` 中的相机条目名                         | 输入值                | 默认：`recording.cameras[0]`                                                                       |
 | `--camera-device`                             | 覆盖相机设备编号或节点路径                            | 输入值                | 默认：读取`rig.yaml`（如 `0`、`/dev/video0`）                                                      |
-| `--width` / `--height` / `--fps` / `--fourcc` | 覆盖相机宽、高、帧率与像素格式                        | 输入值                | 默认：读取`rig.yaml`（回退 `1920`、`1080`、`30`、`MJPG`）                                          |
+| `--fourcc`                                    | 覆盖相机像素格式（仅支持 V4L2 `MJPG`）                | 输入值                | 默认：读取 `rig.yaml`（回退 `MJPG`）                                                               |
+| `--width` / `--height` / `--fps`              | 覆盖相机宽、高与帧率                                  | 输入值                | 默认：读取`rig.yaml`（回退 `1920`、`1080`、`30`）                                                  |
 | `--jpeg-quality`                              | 设置图像 JPEG 压缩质量                                | 输入值                | 默认：`95`；支持：`1`–`100` 整数                                                                  |
 | `--tracker-serial`                            | 指定 Vive Tracker 序列号                              | 输入值                | 默认：自动绑定唯一接入设备                                                                         |
 | `--survive-configfile`                        | 指定 libsurvive 基站配置文件路径                      | 输入文件              | 默认：读取`rig.yaml` 或 `configs/calibration/lighthouse_config.json`                               |
@@ -350,24 +351,7 @@ handumi calibrate import \
 | `--calibration`      | 指定待填充的 UMI 标定配置文件路径                     | 输入兼输出 | 默认：读取`rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
 | `--rig-config`       | 指定 rig 配置文件路径                                 | 输入文件   | 默认：`configs/rig.yaml`                                                                      |
 
-完成填写或日后变更分辨率、帧率、外参等任意硬件参数后，执行校验命令；校验逻辑见 [calibrate_umi.py](src/handumi/scripts/calibrate_umi.py)：
-
-```bash
-# 仅校验 calibration.yaml 几何、相机与夹爪配置完整性（时间偏移导入前使用）
-handumi calibrate umi verify \
-  --geometry-only
-```
-
-校验通过后，终端会显示相机设备、分辨率和帧率。可按第 3.2 节运行 `handumi visualize --device vive` 检查画面与双标签开度（0–1 归一化显示）。
-
-
-| 支持的参数／配置项      | 参数作用                                  | 输入/输出  | 默认值/支持的值                                                                                   |
-| ----------------------- | ----------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------- |
-| `--calibration`         | 指定待校验的 UMI 标定文件路径             | 输入文件   | 默认：读取`rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml`     |
-| `--session-calibration` | 关联的桌面会话文件路径                    | 输入文件   | 默认：读取`rig.yaml` 的 `umi.session_calibration` 或 `configs/calibration/umi/local/session.yaml` |
-| `--rig-config`          | 指定 rig 配置文件路径                     | 输入文件   | 默认：`configs/rig.yaml`                                                                          |
-| `--survive-configfile`  | 指定 libsurvive 基站配置文件路径          | 输入文件   | 默认：读取`rig.yaml` 的 `umi.survive_configfile` 或 `configs/calibration/lighthouse_config.json`  |
-| `--geometry-only`       | 仅校验几何与硬件项，不要求存在`time` 字段 | 行为控制项 | 默认关闭（检查完整标定）；时间偏移导入前必传                                                      |
+完成填写或日后变更分辨率、帧率、外参等任意硬件参数后，可按第 3.2 节运行 `handumi visualize --device vive` 检查画面与双标签开度（0–1 归一化显示）。
 
 ### 2.3 桌面坐标系标定
 
@@ -522,24 +506,16 @@ handumi mcap \
 handumi calibrate umi import-tracker-camera
 ```
 
-导入命令写入 `tracker_camera` 及 `time`（含 `accepted: true`、`acceptance: external` 和 `offset_s`）并完成完整性校验。若 `tracker_camera` 有变化，按第 2.5 节更新依赖该外参的 `tracker_tcp`。
+导入命令写入 `tracker_camera` 及 `time`（含 `acceptance: external`、`capture_backend: v4l2`、`timestamp_source`、`offset_s`）并完成完整性校验。全链路已统一采用 V4L2 驱动单调时间戳，因此导入时**必须**在 `tracker_camera.yaml` 中或通过 `--timestamp-source <eof|soe>` 声明采集时的驱动取戳点（`handumi mcap` 会将驱动实际返回的取戳点随图像话题写入 MCAP，并在录制结束时显示该值）。若 `tracker_camera` 有变化，按第 2.5 节更新依赖该外参的 `tracker_tcp`。
 
 
-| 支持的参数／配置项 | 参数作用                                                                               | 输入/输出  | 默认值/支持的值                                                                               |
-| ------------------ | -------------------------------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------- |
-| `--input`          | 指定外部外参与时间标定 YAML 文件路径                                                   | 输入文件   | 默认：`configs/calibration/umi/local/tracker_camera.yaml`                                     |
-| `--no-invert`      | 若外部`tracker_camera.yaml` 已是 $T_{\text{tracker}}^{\text{cam}}$，跳过默认的矩阵求逆 | 行为控制项 | 默认关闭（自动将$T_{\text{cam}}^{\text{tracker}}$ 求逆为 $T_{\text{tracker}}^{\text{cam}}$）  |
-| `--calibration`    | 指定待写入的 UMI 标定配置文件路径                                                      | 输入兼输出 | 默认：读取`rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
-| `--rig-config`     | 指定 rig 配置文件路径                                                                  | 输入文件   | 默认：`configs/rig.yaml`                                                                      |
-
-导入完成后，可执行完整校验，检查外参与时间偏移字段：
-
-```bash
-# 校验包含外参与时间偏移在内的完整 UMI 标定配置
-handumi calibrate umi verify
-```
-
-`verify` 的参数见第 2.2 节。
+| 支持的参数／配置项   | 参数作用                                                                               | 输入/输出  | 默认值/支持的值                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------- |
+| `--input`            | 指定外部外参与时间标定 YAML 文件路径                                                   | 输入文件   | 默认：`configs/calibration/umi/local/tracker_camera.yaml`                                     |
+| `--no-invert`        | 若外部`tracker_camera.yaml` 已是 $T_{\text{tracker}}^{\text{cam}}$，跳过默认的矩阵求逆 | 行为控制项 | 默认关闭（自动将$T_{\text{cam}}^{\text{tracker}}$ 求逆为 $T_{\text{tracker}}^{\text{cam}}$）  |
+| `--timestamp-source` | 声明外部时间偏移对应的 V4L2 驱动取戳点（`eof` 或 `soe`）                               | 行为控制项 | 未在外部 YAML 声明时必填                                                                      |
+| `--calibration`      | 指定待写入的 UMI 标定配置文件路径                                                      | 输入兼输出 | 默认：读取`rig.yaml` 的 `umi.calibration` 或 `configs/calibration/umi/local/calibration.yaml` |
+| `--rig-config`       | 指定 rig 配置文件路径                                                                  | 输入文件   | 默认：`configs/rig.yaml`                                                                      |
 
 ### 2.5 vivetracker到TCP标定
 
@@ -587,7 +563,7 @@ handumi calibrate umi vive-tcp \
 | `--apply-calibration` | 将求解得到的 `tracker_tcp` 同步写回 `calibration.yaml` | 行为控制项 | 默认关闭（仅写 `--output`） |
 
 - **输出内容与质量核对**：输出 YAML（`schema: umi_vive_tcp_v1`）包含最终 `tracker_tcp` 以及中间变换 `camera_tcp`、`camera_u_tag`、`u_tag_tcp`、`tracker_camera` 与质量指标 `metrics`（总帧数、有效帧数、内点帧数、平移/旋转 RMS、双标签中心间距均值与标准差、两标签法向夹角中位数、鱼眼重投影中位数/P95）。实时预览采用左右双栏布局：左栏在 2D 相机画面上同步叠加 `u_tag` 与标定 `TCP` 三轴（红=`+X`、绿=`+Y`、蓝=`+Z`）及青色 `u_tag → TCP` 连线；右栏在 3D 视图中以 Tracker 为原点显示 `Tracker`、`Camera`、`u_tag` 与最终标定 `TCP` 坐标系，便于现场核对位置与朝向。
-- **应用与核验**　若使用 `--tracker-camera` 提供了不同的相机外参，`--apply-calibration` 会同时写入新外参并清空旧时间偏移。完成时间偏移导入后，运行 `handumi calibrate umi verify` 校验配置，再按第 3.2 节检查 Tracker、Camera 与 TCP 的相对位姿。
+- **应用与核验**　若使用 `--tracker-camera` 提供了不同的相机外参，`--apply-calibration` 会同时写入新外参并清空旧时间偏移。完成时间偏移导入后，按第 3.2 节检查 Tracker、Camera 与 TCP 的相对位姿。
 
 ### 2.6 手眼标定
 
@@ -643,7 +619,7 @@ cam0:
 
 ### 2.7 机械臂基坐标系到桌面坐标系的标定
 
-本节测量 `T_table_base`，将 RM75B 控制器基坐标系中的点转换到录制示教时的桌面坐标系，保留底座的实际高度和倾斜。准备第 2.3.2 节生成的 `desk.frame`、第 2.4 节的手持相机与 Tracker 标定、第 2.6 节的腕相机内外参。第 3.3 节录制时使用同一份 `desk.frame`。从 HandUMI 仓库根目录操作。手持端和腕部可先后采集，期间保持底座、桌面基准和标签固定。[摆位示意与计算公式](docs/source/physical_robots/rm75b_table_base_calibration.md)
+本节测量 `T_table_base`，将 RM75B 控制器基坐标系中的点转换到录制示教时的桌面坐标系，保留底座的实际高度和倾斜。准备第 2.3.2 节生成的 `desk.frame`、第 2.4 节的手持相机与 Tracker 标定、第 2.6 节的腕相机内外参。第 3.4 节录制时使用同一份 `desk.frame`。从 HandUMI 仓库根目录操作。手持端和腕部可先后采集，期间保持底座、桌面基准和标签固定。[摆位示意与计算公式](docs/source/physical_robots/rm75b_table_base_calibration.md)
 
 #### 2.7.1 布置标签并创建会话目录
 
@@ -666,6 +642,8 @@ handumi mcap \
   --survive-frame configs/calibration/umi/local/desk.frame \
   -o "$session/umi"
 ```
+
+机器人桌面求解会逐个核对含手持图像的 MCAP 分片。录包取戳点须与 UMI 标定中的 `time.timestamp_source` 一致；缺少取戳点的旧录包须重新录制。
 
 在终端按空格或回车开始录制。移动手持相机，在正上方、左、右、前、后及不同高度的斜上方分别停稳，尽量让多枚标签的四角同时清晰入镜。地图锚点建议覆盖约六个视角，其余登记的标签也应从多个位置拍清。同一次停稳可为画面中的多枚标签各提供一个视角。全部采完后再按空格或回车保存。离线求解时，程序按已标定的时间偏移插值 Tracker 位姿并自动选帧。录制参数见第 2.1.1 节。
 
@@ -792,9 +770,30 @@ handumi visualize \
 
 诊断、预览和录制均会在 Tracker 未充电且电量低于阈值（默认 `15%`）时在终端高亮告警并响铃。持续预览或录制期间，每 30 秒或电量下降时会再次告警。
 
-### 3.3 数据集录制与续录
+### 3.3 （可选）时间漂移独立标定
 
-正式录制要求 V4L2 时间标定和桌面标定（`desk.frame` 或已通过 `verify-table` 的 `session.yaml`）。两份桌面文件同时存在时，用 `--survive-frame` 或 `--session-calibration` 指定其一。请先试录静止、平移旋转和夹爪开合片段，确认 TCP 贴近桌面时高度接近 `0`，再批量采集。
+整条 Vive UMI 链路（`mcap`、`calibrate umi`、`visualize/doctor --device vive`、`record --device vive`、`convert-umi`）在 64 位 Linux 下统一使用 V4L2 驱动 `CLOCK_MONOTONIC` 时间戳（MJPG），`calibration.yaml` 中的 `time` 须包含驱动取戳点 `timestamp_source`（`eof` 或 `soe`）。若已通过外部导入声明或先前时间标定写入了有效 V4L2 `time` 且硬件链路未变化，可跳过本节；若尚未标定或更换了相机／USB 链路，可按 [Vive UMI 时间标定](docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移) 采集 AprilGrid 观测并直接更新 `time`：
+
+```bash
+handumi calibrate umi time --duration 30
+```
+
+`handumi calibrate umi time` 参数定义见 [calibrate_umi.py](src/handumi/scripts/calibrate_umi.py)：
+
+| 支持的参数／配置项     | 参数作用                                                                  | 输入/输出     | 默认值/支持的值                                                            |
+| ---------------------- | ------------------------------------------------------------------------- | ------------- | -------------------------------------------------------------------------- |
+| `--v4l2`               | 兼容参数（`time` 始终使用 V4L2 驱动时间戳并记录 `timestamp_source`）      | 行为控制项    | 默认行为，可选传入                                                         |
+| `--duration`           | 实时采集时长（秒），至少 `4` 秒                                           | 输入值        | 默认：`30.0`                                                               |
+| `--calibration`        | 指定读取与回写的 UMI 标定配置文件                                         | 输入/输出文件 | 默认：读取 `rig.yaml` 或 `configs/calibration/umi/local/calibration.yaml`  |
+| `--rig-config`         | 指定 rig 配置文件路径                                                     | 输入文件      | 默认：`configs/rig.yaml`                                                   |
+| `--survive-configfile` | 指定 libsurvive 基站配置文件路径                                          | 输入文件      | 默认：读取 `rig.yaml` 或 `None`                                            |
+| `--input`              | 从已保存的离线观测 JSON 求解，不实时打开相机与 Tracker                    | 输入文件      | 可选；省略时实时采集                                                       |
+| `--capture-output`     | 将本次采集到的原始观测另存为 JSON（便于离线复用或排查）                   | 输出文件      | 可选；省略时不保存                                                         |
+| `--no-preview`         | 采集时关闭实时预览窗口                                                    | 行为控制项    | 默认开启预览                                                               |
+
+### 3.4 数据集录制与续录
+
+正式录制要求 `calibration.yaml` 中已配置有效时间偏移 `time`（见第 2.4.2 节或第 3.3 节）和桌面标定（`desk.frame` 或已通过 `verify-table` 的 `session.yaml`）。两份桌面文件同时存在时，用 `--survive-frame` 或 `--session-calibration` 指定其一。请先试录静止、平移旋转和夹爪开合片段，确认 TCP 贴近桌面时高度接近 `0`，再批量采集。
 
 录制前，插入鱼眼相机，列出相机的稳定路径及其指向的设备节点。
 
@@ -810,13 +809,6 @@ ffplay -f v4l2 -input_format mjpeg /dev/video0
 ```
 
 将确认的相机对应的 `/dev/v4l/by-path/...-video-index0` 完整路径填入 `configs/calibration/umi/local/calibration.yaml` 的 `camera_device` 字段。如果 `configs/rig.yaml` 中的 `umi.calibration` 指向其他标定文件，就修改那份文件的 `camera_device`。`handumi record --device vive` 从这份 UMI 标定文件读取相机设备。
-
-按 [Vive UMI 时间标定](docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移) 的步骤采集 AprilGrid 观测。原始录制使用 V4L2 驱动的采集时刻，离线转换用录制快照中的 `time_v4l2.offset_s` 对齐图像和 Vive 位姿。
-
-```bash
-handumi calibrate umi time --v4l2 --duration 30
-handumi calibrate umi verify --v4l2
-```
 
 ```bash
 handumi record --device vive --output-dir outputs/umi-demo-raw --task 'Pick and place'

@@ -29,10 +29,17 @@ from handumi.calibration.deployment import (
     local_calibration_path,
     resolve_deployment_calibration,
 )
-from handumi.calibration.umi import estimator, geometry_digest, pose7, verify
+from handumi.calibration.umi import (
+    estimator,
+    geometry_digest,
+    pose7,
+    v4l2_timing,
+    verify,
+)
 from handumi.calibration.umi_table import session_core
 from handumi.calibration.vive_frame import DeskFrame, desk_frame_metadata
-from handumi.cameras.opencv import CameraFrameUnavailable, OpenCVCameraDevice
+from handumi.cameras.base import CameraFrameUnavailable, CameraSample
+from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
 from handumi.config import DEFAULT_RIG_CONFIG, load_optional_rig_section
 from handumi.dataset.raw import (
     HANDUMI_STATE_SEMANTICS,
@@ -167,19 +174,28 @@ class NativeUmi:
             raise ValueError("不能同时传入 AprilGrid session 和原生 desk.frame，请二选一避免双重变换")
         snapshot = verify(snapshot, require_time=False)
         self.snapshot = snapshot
-        self.offset_ns = round((snapshot.get("time") or {}).get("offset_s", 0) * 1e9)
+        if snapshot.get("time") is not None:
+            self.offset_ns, self._expected_timestamp_source = v4l2_timing(snapshot)
+        else:
+            self.offset_ns = 0
+            self._expected_timestamp_source = None
         self.tracker = make_umi_tracker(
             snapshot, tracker=tracker, session=session, survive_frame=survive_frame,
             survive_configfile=survive_configfile,
         )
         width, height = snapshot["resolution"]
-        self.camera = camera or OpenCVCameraDevice(
-            snapshot["camera_device"],
-            snapshot["fps"],
-            width,
-            height,
-            snapshot["fourcc"],
-        )
+        if camera is not None:
+            self.camera = camera
+        else:
+            fps = int(snapshot["fps"])
+            if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
+                raise ValueError("Vive UMI 相机采集要求 MJPG 和整数帧率")
+            self.camera = V4L2MjpegCameraDevice(
+                snapshot["camera_device"],
+                width,
+                height,
+                fps,
+            )
         self.gripper = VisualGripperProvider(
             estimator(snapshot), hold_timeout_ns=gripper_hold_ns
         )
@@ -204,18 +220,34 @@ class NativeUmi:
         finally:
             self.tracker.stop()
 
-    def sample(self, now_ns=None, *, after_sequence=None):
+    def sample_camera_at(
+        self, target_ns: int, *, after_sequence: int | None = None,
+    ) -> tuple[CameraSample, int]:
+        """按 Tracker 单调时刻（纳秒）选帧，核对驱动取戳点后返回原帧与校正时刻（纳秒）。"""
+        camera_target_ns = target_ns - self.offset_ns
+        if after_sequence is None:
+            image = self.camera.sample_at(camera_target_ns)
+        else:
+            image = self.camera.sample_at(camera_target_ns, after_sequence=after_sequence)
+        expected_source = getattr(self, "_expected_timestamp_source", None)
+        actual_source = getattr(self.camera, "timestamp_source", None)
+        if expected_source is not None and actual_source != expected_source:
+            raise ValueError(
+                f"V4L2 时间戳来源 {actual_source} 与标定 {expected_source} 不符，"
+                "请重新运行 handumi calibrate umi time"
+            )
+        return image, image.capture_time_ns + self.offset_ns
+
+    def sample(
+        self, now_ns: int | None = None, *, after_sequence: int | None = None,
+    ) -> tuple[CameraSample, ControllerPairSample, GripperObservation, int, bool]:
         """选取延迟 150 ms 的图像，在其校正时刻插值定位并检查有效性。"""
         if getattr(self.tracker, "error", None) is not None:
             raise RuntimeError("Vive 采集线程失败") from self.tracker.error
         now_ns = time.monotonic_ns() if now_ns is None else now_ns
         started = time.monotonic_ns()
         target = now_ns - 150_000_000
-        if after_sequence is None:
-            image = self.camera.sample_at(target - self.offset_ns)
-        else:
-            image = self.camera.sample_at(target - self.offset_ns, after_sequence=after_sequence)
-        corrected = image.capture_time_ns + self.offset_ns
+        image, corrected = self.sample_camera_at(target, after_sequence=after_sequence)
         tracking = self.tracker.sample_at(corrected)
         gripper = self.gripper.observe(image, offset_ns=self.offset_ns)
         checked_now = now_ns + time.monotonic_ns() - started

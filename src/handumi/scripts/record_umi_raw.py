@@ -196,7 +196,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         args.calibration, args.session_calibration = calibration_paths(args)
         configfile, low_battery = umi_runtime_options(args)
-        snapshot = verify(yaml.safe_load(args.calibration.read_text()), require_time=False)
+        snapshot = verify(yaml.safe_load(args.calibration.read_text()), require_time=True)
         offset_ns, timestamp_source = v4l2_timing(snapshot)
         if snapshot["fps"] != FPS or snapshot["fourcc"] != "MJPG":
             raise ValueError("Vive 原始录制要求标定配置为 30 FPS MJPG")
@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> None:
             if camera.timestamp_source != timestamp_source:
                 raise ValueError(
                     f"V4L2 时间戳来源 {camera.timestamp_source} 与标定 {timestamp_source} 不符，"
-                    "请重新运行 handumi calibrate umi time --v4l2"
+                    "请重新运行 handumi calibrate umi time"
                 )
             tracker = make_umi_tracker(
                 snapshot, session=session, survive_frame=desk_frame.path if desk_frame else None,

@@ -95,7 +95,7 @@ def _episode_path(root: Path, episode: dict, key: str) -> Path:
 
 
 def _align_episode(root: Path, episode: dict, meta: dict) -> tuple:
-    """校验相机与 Vive 数据表，按驱动时间及其专用偏移对齐桌面位姿。"""
+    """校验相机与 Vive 数据表，按标定的 V4L2 时间偏移对齐桌面位姿。"""
     snapshot = meta["umi_calibration"]
     offset, _ = v4l2_timing(snapshot)
     camera = pq.read_table(_episode_path(root, episode, "camera")).to_pylist()
@@ -318,7 +318,7 @@ def convert(source: Path, output: Path, *, max_gap_ms: int = 500, encoder: str =
     source, output = source.resolve(), output.resolve()
     if output.exists() or output.is_relative_to(source) or source.is_relative_to(output):
         raise ValueError("请指定独立且尚不存在的转换输出目录")
-    info = load_info(source)
+    info = load_info(source, migrate_legacy_time=True)
     report_path = output.with_name(output.name + ".report.json")
     report = {"source": str(source), "output": str(output), "gripper_max_gap_ms": max_gap_ms,
               "episodes": [], "converted": 0}

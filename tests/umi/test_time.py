@@ -82,7 +82,7 @@ def test_signed_offset_recovery(offset):
     data = fixture_data(offset)
     result = solve_time(*data)
     assert result["offset_s"] == pytest.approx(offset, abs=0.0002)
-    assert result["accepted"]
+    assert "accepted" not in result
     assert data[-1]["tracker_camera"] == np.eye(4).tolist()
 
 

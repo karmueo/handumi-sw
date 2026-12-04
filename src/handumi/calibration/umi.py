@@ -167,17 +167,15 @@ def geometry_payload(snapshot):
     if snapshot.get("schema") != "umi_calibration_v1":
         raise ValueError("不支持的 UMI 标定版本")
     normalized = deepcopy(snapshot)
-    # 旧试用偏移没有记录帧开始或帧结束，无法用于原始录制的时间对齐。
-    v4l2_time = normalized.get("time_v4l2")
-    if not isinstance(v4l2_time, dict) or "timestamp_source" not in v4l2_time:
-        normalized.pop("time_v4l2", None)
+    # 静默忽略历史配置中残留的 time_v4l2 字段，统一由 time 管理时间漂移标定。
+    normalized.pop("time_v4l2", None)
     normalized.setdefault("fps", 30)
     normalized.setdefault("fourcc", "MJPG")
     normalized.setdefault("time", None)
     return {
         key: value
         for key, value in normalized.items()
-        if key not in ("time", "time_v4l2", "geometry_digest")
+        if key not in ("time", "geometry_digest")
     }, normalized
 
 
@@ -218,21 +216,49 @@ def estimator(snapshot):
     )
 
 
+def _normalize_timing_source(timing: dict) -> None:
+    """清理 time 中的空标记并校验 V4L2 取戳来源取值范围。"""
+    if "capture_backend" in timing and timing["capture_backend"] is None:
+        timing.pop("capture_backend", None)
+    if "timestamp_source" in timing:
+        if timing["timestamp_source"] is None:
+            timing.pop("timestamp_source", None)
+        elif timing["timestamp_source"] not in V4L2_TIMESTAMP_SOURCES:
+            raise ValueError("time.timestamp_source 必须为 eof 或 soe")
+
+
 def v4l2_timing(snapshot: dict) -> tuple[int, str]:
-    """返回经验证的 V4L2 偏移（纳秒）及驱动取戳来源，禁止使用来源不明的偏移。"""
-    timing = snapshot.get("time_v4l2")
-    if (
-        not isinstance(timing, dict)
-        or timing.get("accepted") is not True
-        or timing.get("timestamp_source") not in V4L2_TIMESTAMP_SOURCES
-    ):
-        raise ValueError("缺少带时间戳来源的 V4L2 时间标定，请运行 handumi calibrate umi time --v4l2")
-    offset_s = _require_finite_number(timing.get("offset_s"), "V4L2 时间标定的 offset_s")
-    return round(offset_s * 1e9), timing["timestamp_source"]
+    """返回已校验来源的 V4L2 偏移（纳秒）及驱动取戳点，禁止 OpenCV 或来源不明的偏移。"""
+    timing = snapshot.get("time")
+    if not isinstance(timing, dict):
+        raise ValueError("缺少时间标定")
+    offset_s = _require_finite_number(timing.get("offset_s", float("nan")), "time.offset_s")
+
+    backend = timing.get("capture_backend")
+    if backend == "opencv":
+        raise ValueError(
+            "Vive UMI 时间标定已统一为 V4L2 驱动时间戳，不能使用 OpenCV 用户态偏移，"
+            "请运行 handumi calibrate umi time 重新标定"
+        )
+    if backend is not None and backend != "v4l2":
+        raise ValueError("time.capture_backend 必须为 v4l2")
+
+    source = timing.get("timestamp_source")
+    if source not in V4L2_TIMESTAMP_SOURCES:
+        if timing.get("acceptance") == "external":
+            raise ValueError(
+                "外部导入的 time 必须声明 V4L2 取戳来源（eof 或 soe），"
+                "请重新运行 handumi calibrate umi import-tracker-camera --timestamp-source <eof|soe> "
+                "或运行 handumi calibrate umi time"
+            )
+        raise ValueError(
+            "缺少带 V4L2 驱动取戳来源的时间标定，请运行 handumi calibrate umi time"
+        )
+    return round(float(offset_s) * 1e9), source
 
 
 def verify(snapshot: dict, *, require_time: bool = True, check_estimator: bool = True) -> dict:
-    """核对独立标定配置，按需要求传统 OpenCV 采集的时间偏移。"""
+    """核对独立标定配置，require_time=True 时要求有效的 V4L2 时间偏移与取戳点。"""
     _, normalized = geometry_payload(snapshot)
     _validate_camera_fields(normalized)
     if "tracker_camera" not in normalized or "tracker_tcp" not in normalized:
@@ -243,21 +269,15 @@ def verify(snapshot: dict, *, require_time: bool = True, check_estimator: bool =
     if check_estimator:
         estimator(normalized)
 
-    # 静默剔除历史配置或 time 中残留的 geometry_digest，兼容旧文件且不再落盘。
+    # 静默剔除历史配置或 time 中残留的 geometry_digest 与 accepted，兼容旧文件且不再落盘。
     normalized.pop("geometry_digest", None)
     timing = normalized.get("time")
     if isinstance(timing, dict):
         timing.pop("geometry_digest", None)
+        timing.pop("accepted", None)
+        _normalize_timing_source(timing)
 
     if require_time:
-        if not isinstance(timing, dict) or timing.get("accepted") is not True:
-            raise ValueError("缺少通过验收的时间标定")
-        offset_s = timing.get("offset_s", float("nan"))
-        if (
-            isinstance(offset_s, bool)
-            or not isinstance(offset_s, (int, float))
-            or not np.isfinite(offset_s)
-        ):
-            raise ValueError("时间偏移无效")
+        v4l2_timing(normalized)
 
     return normalized

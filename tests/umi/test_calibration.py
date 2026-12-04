@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import yaml
 
-from handumi.calibration.umi import verify
+from handumi.calibration.umi import v4l2_timing, verify
 from handumi.scripts import calibrate_import, calibrate_umi, cli
 
 
@@ -49,8 +49,8 @@ def test_manual_config_verifies_and_allows_manual_edits():
         verify(checked)
 
     checked["time"] = {
-        "accepted": True,
         "offset_s": -0.02,
+        "timestamp_source": "eof",
     }
     verified = verify(checked)
     assert verified["time"]["offset_s"] == -0.02
@@ -71,20 +71,55 @@ def test_manual_config_verifies_and_allows_manual_edits():
     path_verified = verify(reverified)
     assert path_verified["camera_device"] == by_path
 
-    # 兼容历史配置文件中残留的顶层 geometry_digest 与 time.geometry_digest，且返回时自动剔除。
+    # 兼容历史配置文件中残留的 geometry_digest、accepted 与 time_v4l2，且返回时自动剔除。
     legacy = {
         **reverified,
         "geometry_digest": "legacy_stale_digest",
+        "time_v4l2": {"accepted": True, "offset_s": -0.01, "timestamp_source": "eof"},
         "time": {
             "accepted": True,
             "offset_s": -0.02,
+            "timestamp_source": "soe",
             "geometry_digest": "legacy_stale_digest",
         },
     }
     compat = verify(legacy)
     assert "geometry_digest" not in compat
+    assert "time_v4l2" not in compat
     assert "geometry_digest" not in compat["time"]
+    assert "accepted" not in compat["time"]
     assert compat["time"]["offset_s"] == -0.02
+    assert compat["time"]["timestamp_source"] == "soe"
+    assert "capture_backend" not in compat["time"]
+
+    assert v4l2_timing(compat) == (-20_000_000, "soe")
+
+    bad_source = {**reverified, "time": {"offset_s": -0.02, "timestamp_source": "invalid"}}
+    with pytest.raises(ValueError, match="timestamp_source"):
+        verify(bad_source)
+
+    for bad_time, match in [
+        ({"offset_s": -0.02, "capture_backend": "ros", "timestamp_source": "eof"}, "capture_backend"),
+        ({"offset_s": -0.02, "capture_backend": "opencv", "timestamp_source": "eof"}, "OpenCV"),
+        ({"offset_s": -0.02, "capture_backend": "v4l2"}, "取戳来源"),
+        ({"offset_s": -0.02, "capture_backend": "opencv"}, "OpenCV"),
+        ({"acceptance": "external", "offset_s": -0.02}, "--timestamp-source"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            verify({**reverified, "time": bad_time})
+
+    # require_time=False 允许加载旧 OpenCV/无来源文件以便重新标定覆盖。
+    legacy_opencv = verify(
+        {**reverified, "time": {"offset_s": -0.02, "capture_backend": "opencv"}},
+        require_time=False,
+    )
+    assert legacy_opencv["time"]["capture_backend"] == "opencv"
+
+    external_v4l2 = verify({
+        **reverified,
+        "time": {"acceptance": "external", "capture_backend": "v4l2", "offset_s": -0.02, "timestamp_source": "eof"},
+    })
+    assert v4l2_timing(external_v4l2) == (-20_000_000, "eof")
 
 
 @pytest.mark.parametrize(
@@ -127,37 +162,23 @@ def test_verify_rejects_invalid_manual_fields(mutator, message):
 
 
 def test_example_template_is_valid_geometry_config():
-    """仓库内提供的配置模板本身合法，可直接用于 --geometry-only 预检。"""
+    """仓库内提供的配置模板本身合法，可通过无时间标定预检且不含 time_v4l2。"""
     template = Path("configs/calibration/umi/example.yaml")
-    snapshot = verify(yaml.safe_load(template.read_text()), require_time=False)
+    raw = yaml.safe_load(template.read_text())
+    assert "time_v4l2" not in raw
+    snapshot = verify(raw, require_time=False)
     assert snapshot["schema"] == "umi_calibration_v1"
     assert snapshot["time"] is None
 
 
-def test_cli_verify_geometry_only_and_full_verify(tmp_path, capsys):
-    """CLI 支持 verify --geometry-only 预检，缺少时间标定时完整 verify 报错。"""
+def test_cli_verify_subcommand_removed(tmp_path):
+    """已移除 handumi calibrate umi verify 与 --geometry-only 参数。"""
     calibration = tmp_path / "calibration.yaml"
-    missing = tmp_path / "missing.yaml"
-    with pytest.raises(FileNotFoundError, match="example.yaml"):
-        calibrate_umi.main(["verify", "--geometry-only", "--calibration", str(missing)])
-
-    cfg = _minimal_config()
-    calibration.write_text(yaml.safe_dump(cfg, sort_keys=False))
-
-    calibrate_umi.main(["verify", "--geometry-only", "--calibration", str(calibration)])
-    output = capsys.readouterr().out
-    assert "ID=0" in output
-    assert "几何与硬件配置检查通过" in output
-
-    with pytest.raises(ValueError, match="时间标定"):
-        calibrate_umi.main(["verify", "--calibration", str(calibration)])
-
-    # 写入有效时间结果后完整 verify 通过。
-    cfg["time"] = {"accepted": True, "offset_s": 0.015}
-    calibration.write_text(yaml.safe_dump(cfg, sort_keys=False))
-
-    calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定检查通过" in capsys.readouterr().out
+    calibration.write_text(yaml.safe_dump(_minimal_config(), sort_keys=False))
+    for argv in (["verify"], ["verify", "--geometry-only", "--calibration", str(calibration)]):
+        with pytest.raises(SystemExit) as error:
+            calibrate_umi.main(argv)
+        assert error.value.code == 2
 
 
 def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsys):
@@ -190,6 +211,8 @@ def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsy
             str(external_file),
             "--calibration",
             str(calibration),
+            "--timestamp-source",
+            "eof",
         ]
     )
     out = capsys.readouterr().out
@@ -200,19 +223,19 @@ def test_cli_import_tracker_camera_updates_and_binds_calibration(tmp_path, capsy
     saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
     assert np.allclose(saved["tracker_camera"], np.linalg.inv(external_matrix))
     assert "geometry_digest" not in saved
-    assert saved["time"]["accepted"] is True
+    assert "time_v4l2" not in saved
+    assert "accepted" not in saved["time"]
     assert saved["time"]["acceptance"] == "external"
     assert saved["time"]["offset_s"] == pytest.approx(external_offset_s)
     assert "geometry_digest" not in saved["time"]
 
-    calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定检查通过" in capsys.readouterr().out
+    verified = verify(saved)
+    assert verified["time"]["offset_s"] == pytest.approx(external_offset_s)
 
-    # 手动修改几何或设备项后无需重新导入即可通过 verify。
+    # 手动修改几何或设备项后仍可通过完整校验。
     saved["fps"] = 60
-    calibration.write_text(yaml.safe_dump(saved, sort_keys=False), encoding="utf-8")
-    calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定检查通过" in capsys.readouterr().out
+    reverified = verify(saved)
+    assert reverified["fps"] == 60
 
 
 def test_cli_import_tracker_camera_no_invert_and_invalid_flag(tmp_path, capsys):
@@ -244,6 +267,8 @@ def test_cli_import_tracker_camera_no_invert_and_invalid_flag(tmp_path, capsys):
             "--calibration",
             str(calibration),
             "--no-invert",
+            "--timestamp-source",
+            "eof",
         ]
     )
     out = capsys.readouterr().out
@@ -252,7 +277,109 @@ def test_cli_import_tracker_camera_no_invert_and_invalid_flag(tmp_path, capsys):
     assert np.allclose(saved["tracker_camera"], external_matrix)
 
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["verify", "--no-invert", "--calibration", str(calibration)])
+        calibrate_umi.main(["time", "--no-invert", "--calibration", str(calibration)])
+
+
+def test_cli_import_tracker_camera_accepts_and_validates_timestamp_convention(tmp_path):
+    """import-tracker-camera 支持通过 CLI 或 YAML 声明取戳约定并拒绝矛盾配置。"""
+    calibration = tmp_path / "calibration.yaml"
+    external_file = tmp_path / "tracker_camera.yaml"
+    calibration.write_text(yaml.safe_dump(_minimal_config(), sort_keys=False), encoding="utf-8")
+
+    # 1) CLI 显式指定 --timestamp-source 自动补全 capture_backend=v4l2。
+    external_file.write_text(
+        yaml.safe_dump({"tracker_camera": np.eye(4).tolist(), "time": -0.015}, sort_keys=False),
+        encoding="utf-8",
+    )
+    calibrate_umi.main(
+        [
+            "import-tracker-camera",
+            "--input",
+            str(external_file),
+            "--calibration",
+            str(calibration),
+            "--timestamp-source",
+            "soe",
+        ]
+    )
+    saved = yaml.safe_load(calibration.read_text(encoding="utf-8"))
+    assert saved["time"] == {
+        "acceptance": "external",
+        "offset_s": -0.015,
+        "capture_backend": "v4l2",
+        "timestamp_source": "soe",
+    }
+    assert v4l2_timing(verify(saved)) == (-15_000_000, "soe")
+
+    # 2) 从外部 YAML 读取 capture_backend 与 timestamp_source。
+    external_file.write_text(
+        yaml.safe_dump(
+            {
+                "tracker_camera": np.eye(4).tolist(),
+                "time": -0.012,
+                "capture_backend": "v4l2",
+                "timestamp_source": "eof",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    calibrate_umi.main(
+        [
+            "import-tracker-camera",
+            "--input",
+            str(external_file),
+            "--calibration",
+            str(calibration),
+        ]
+    )
+    saved_yaml = yaml.safe_load(calibration.read_text(encoding="utf-8"))
+    assert saved_yaml["time"]["capture_backend"] == "v4l2"
+    assert saved_yaml["time"]["timestamp_source"] == "eof"
+
+    # 3) 拒绝未声明 timestamp_source、非 v4l2 backend 或参数错用子命令。
+    external_file.write_text(
+        yaml.safe_dump({"tracker_camera": np.eye(4).tolist(), "time": -0.01}, sort_keys=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="timestamp_source"):
+        calibrate_umi.main(
+            [
+                "import-tracker-camera",
+                "--input",
+                str(external_file),
+                "--calibration",
+                str(calibration),
+            ]
+        )
+
+    external_file.write_text(
+        yaml.safe_dump(
+            {
+                "tracker_camera": np.eye(4).tolist(),
+                "time": -0.01,
+                "capture_backend": "opencv",
+                "timestamp_source": "eof",
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="V4L2"):
+        calibrate_umi.main(
+            [
+                "import-tracker-camera",
+                "--input",
+                str(external_file),
+                "--calibration",
+                str(calibration),
+            ]
+        )
+
+    with pytest.raises(SystemExit):
+        calibrate_umi.main(
+            ["time", "--timestamp-source", "eof", "--calibration", str(calibration)]
+        )
 
 
 @pytest.mark.parametrize(
@@ -300,6 +427,8 @@ def test_cli_import_tracker_camera_rejects_invalid_external_file(
                 str(external_file),
                 "--calibration",
                 str(calibration),
+                "--timestamp-source",
+                "eof",
             ]
         )
     assert calibration.read_text(encoding="utf-8") == original_text
@@ -330,8 +459,9 @@ def test_cli_calibrate_import_updates_intrinsics_distortion_and_resolution(tmp_p
 
     cfg = _minimal_config()
     cfg["time"] = {
-        "accepted": True,
         "acceptance": "external",
+        "capture_backend": "v4l2",
+        "timestamp_source": "eof",
         "offset_s": -0.02,
     }
     calibration.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -364,14 +494,11 @@ def test_cli_calibrate_import_updates_intrinsics_distortion_and_resolution(tmp_p
     assert saved["intrinsics"] == pytest.approx([601.35, 601.20, 908.37, 533.27])
     assert saved["distortion"] == pytest.approx([0.2266, 0.5028, -0.4819, 0.1765])
     assert saved["resolution"] == [1920, 1080]
-    assert saved["time"]["accepted"] is True
+    assert "accepted" not in saved["time"]
     assert saved["time"]["offset_s"] == pytest.approx(-0.02)
     assert "geometry_digest" not in saved
 
-    calibrate_umi.main(["verify", "--geometry-only", "--calibration", str(calibration)])
-    assert "几何与硬件配置检查通过" in capsys.readouterr().out
-    calibrate_umi.main(["verify", "--calibration", str(calibration)])
-    assert "几何与时间标定检查通过" in capsys.readouterr().out
+    assert verify(saved)["time"]["offset_s"] == pytest.approx(-0.02)
 
 
 def test_cli_calibrate_import_supports_camera_key_flat_json_and_optional_resolution(

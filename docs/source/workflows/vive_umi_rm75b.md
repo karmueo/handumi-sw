@@ -31,15 +31,9 @@ cp configs/calibration/umi/example.yaml configs/calibration/umi/local/calibratio
    - `resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`：分辨率、帧率、格式及鱼眼内参 `[fx, fy, cx, cy]` 和 `equidistant` 畸变 `[k1, k2, k3, k4]`。
    - `tracker_camera`、`tracker_tcp`：米制 4×4 齐次变换矩阵（列向量约定，$T_{\text{tracker}}^{\text{cam}}$ 与 $T_{\text{tracker}}^{\text{tcp}}$）。
    - `gripper`：双 ArUco 字典、左右指 ID、标记边长及闭合/张开三维距离（mm），可选 `crop_reference` 检测框。
-   - `time` 和 `time_v4l2` 由下一节时间标定写入，分别用于 OpenCV 采集和 V4L2 原始录制。
+   - `time` 由外部标定导入或下一节时间标定写入，统一用于桌面标定、原始录制和离线转换。
 
-3. 校验配置完整性与参数合法性：
-
-```bash
-handumi calibrate umi verify --geometry-only
-```
-
-更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，可直接编辑 `calibration.yaml` 对应字段（如变更了相机与 Tracker 之间的安装或同步参数，再按需重新执行时间标定）。
+3. 更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，可直接编辑 `calibration.yaml` 对应字段（如变更了相机与 Tracker 之间的安装或同步参数，再按需重新执行时间标定）。
 
 可先运行 `handumi visualize --device vive` 检查图像、双标签开度和定位。窗口使用 Rerun；键盘命令在启动程序的终端中输入。真实净宽尚未测量，界面显示 0～1 开度。
 
@@ -49,15 +43,16 @@ handumi calibrate umi verify --geometry-only
 
 时间标定会自动打开 Rerun 窗口，显示采集画面和本帧检测到的标定板标签、角点及 ID。角点定位在标签黑色方块的外边界，无法确认外边界的标签不会用于标定。绿色的 `OBSERVATION ACCEPTED` 表示该帧已作为标定观测采纳；黄色的 `NO OBSERVATION` 表示本帧未采纳，通常需要确保至少 6 个标签可见且姿态求解成功。画面还显示识别的标签数、已采纳帧数和剩余时间。预览使用参与检测的帧，约为相机帧率的一半；帧被采纳并不代表最终标定已通过质量检查。
 
+`handumi calibrate umi time` 统一使用 64 位 Linux V4L2 驱动单调时间戳（MJPG），写入 `time.capture_backend: v4l2` 与驱动取戳点 `time.timestamp_source`（`eof` 表示帧结束，`soe` 表示曝光开始）：
+
 ```bash
 handumi calibrate umi time --duration 30 \
   --capture-output configs/calibration/umi/local/time-observations.json
-handumi calibrate umi verify
 ```
 
 无图形界面时，可在采集命令后添加 `--no-preview`。时间标定与预览共享同一相机和 Tracker，无需另起 `handumi visualize`。预览图像不会写入下方的观测 JSON。
 
-采集文件保存角点和定位时间线，便于离线重算：
+采集文件保存角点、驱动取戳点与定位时间线，便于离线重算：
 
 ```bash
 handumi calibrate umi time \
@@ -66,15 +61,7 @@ handumi calibrate umi time \
 
 求解固定安装外参，仅优化固定板位姿和时间偏移。质量门包括至少 30 帧、时间块验证集、重投影中位数 ≤1 px/P95 ≤2 px、闭环 ≤5 mm/1°。静止或退化运动、跟踪缺失、偏移触边、几何不符都会拒绝；Tracker 的实际位移或旋转需要明显超过静止时的定位噪声。失败时不会覆盖原标定；修改设备、分辨率、帧率或几何配置后必须重新标定。
 
-以上命令生成桌面标定和 MCAP 采集使用的 `time`。准备原始录制时，用同一块 AprilGrid 和相同的运动覆盖采集 V4L2 时间观测。
-
-```bash
-handumi calibrate umi time --v4l2 --duration 30 \
-  --capture-output configs/calibration/umi/local/v4l2-time-observations.json
-handumi calibrate umi verify --v4l2
-```
-
-该命令把偏移和相机驱动取戳点写入 `time_v4l2`。`eof` 表示帧结束，`soe` 表示曝光开始。用 `time --input` 复算时，观测文件内的 `timestamp_source` 决定结果写入哪个字段。
+离线 `--input` 复算同样要求观测文件包含 `timestamp_source`（`eof` 或 `soe`），不再支持 OpenCV 或未声明取戳点的历史观测文件。
 
 ## 4. 桌面坐标系标定
 
@@ -178,8 +165,7 @@ Tracker→Camera 外参及 `time` 偏移，无须夹爪上的双标签同时可�
 
 ## 5. 原始录制与离线转换
 
-录制使用 30 FPS MJPG 相机模式、已完成的桌面标定，以及通过验收的
-`time_v4l2`。开录前会比对实际驱动的取戳点和标定记录。
+录制使用 30 FPS MJPG 相机模式、已完成的桌面标定，以及 `calibration.yaml` 中具备 V4L2 驱动取戳来源的 `time`（`timestamp_source` 为 `eof` 或 `soe`）。开录前会拒绝 OpenCV 或未声明取戳来源的 `time`，并比对实际驱动的取戳点。
 
 ```bash
 handumi record --device vive --output-dir outputs/umi-demo-raw \
@@ -207,7 +193,7 @@ handumi dataset convert-umi outputs/umi-demo-raw \
   --output outputs/umi-demo --gripper-max-gap-ms 500
 ```
 
-转换用相机采集时间加上录制时保存的 `time_v4l2.offset_s` 对齐 Vive 位姿，并计算 ArUco 夹爪开度。缺少驱动取戳来源的旧原始目录会在续录或转换前报错。
+转换用相机采集时间加上录制时保存的 `time.offset_s` 对齐 Vive 位姿，并计算 ArUco 夹爪开度。缺少有效时间标定的旧原始目录会在续录或转换前报错。
 漏检有有效的前后实测帧时，
 按采集时间线性插值。两个实测端点的间隔最多为 `--gripper-max-gap-ms`，默认
 500 ms，设为 0 可关闭插值。源片段异常、段首尾漏检、超限缺口和无法同步的片段

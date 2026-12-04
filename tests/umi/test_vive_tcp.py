@@ -456,8 +456,9 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
     """实时相机采集模式结合 --apply-calibration 更新 tracker_tcp 并保留原有有效时间标定。"""
     snapshot = _make_snapshot(width=640, height=480, distortion=[0.0, 0.0, 0.0, 0.0])
     snapshot["time"] = {
-        "accepted": True,
         "acceptance": "external",
+        "capture_backend": "v4l2",
+        "timestamp_source": "eof",
         "offset_s": -0.0398,
     }
     calibration_path = tmp_path / "calibration.yaml"
@@ -593,11 +594,9 @@ def test_vive_tcp_rejects_resolution_mismatch_and_invalid_cli_flags(tmp_path):
         estimator.estimate_frame(wrong_image)
 
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["verify", "--apply-calibration"])
+        calibrate_umi.main(["time", "--apply-calibration"])
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["verify", "--aruco-config", "configs/calibration/gripper_aruco.yaml"])
-    with pytest.raises(SystemExit):
-        calibrate_umi.main(["verify", "--board-height-m", "0.01"])
+        calibrate_umi.main(["time", "--aruco-config", "configs/calibration/gripper_aruco.yaml"])
     with pytest.raises(SystemExit):
         calibrate_umi.main(["time", "--board-height-m", "0.01"])
     with pytest.raises(SystemExit):

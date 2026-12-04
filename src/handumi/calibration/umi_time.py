@@ -311,7 +311,6 @@ def solve_time(
             f"时间/几何验证失败：像素 {median:.3f}/{p95:.3f}，闭环 {position_rmse:.4f} m/{rotation_rmse:.3f} deg"
         )
     return {
-        "accepted": True,
         "offset_s": float(result.x[6]),
         "median_px": float(median),
         "p95_px": float(p95),

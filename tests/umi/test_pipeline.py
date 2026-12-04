@@ -39,8 +39,8 @@ def snapshot():
             "right_finger_tag_id": 1,
         },
         "time": {
-            "accepted": True,
             "offset_s": 0,
+            "timestamp_source": "eof",
         },
     }
     return value

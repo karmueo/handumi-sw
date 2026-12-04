@@ -14,7 +14,7 @@ import yaml
 
 from handumi.calibration.umi_table import TableQualityError, check_metrics
 from handumi.cameras.base import CameraSample
-from handumi.scripts import _umi_table_diagnostics, calibrate_umi
+from handumi.scripts import _umi_table_diagnostics, calibrate_umi, umi_capture
 from handumi.scripts._umi_table_diagnostics import TableDiagnostics
 
 
@@ -140,9 +140,9 @@ def test_capture_records_rejection_and_detection_cost(table_setup, tmp_path, mon
         right_tracked=problem != "tracker",
         right_device_controller_pose=np.array(data["tracker_poses"][0]),
     )
-    devices = SimpleNamespace(
-        offset_ns=0,
-        camera=SimpleNamespace(sample_at=Mock(return_value=frame)),
+    devices = umi_capture.NativeUmi(
+        {**profile, "time": {**profile["time"], "offset_s": 0}},
+        camera=SimpleNamespace(timestamp_source="eof", sample_at=Mock(return_value=frame)),
         tracker=SimpleNamespace(_lock=threading.Lock(), _history=[], error=None, sample_at=Mock(return_value=tracking)),
     )
     monkeypatch.setattr(calibrate_umi, "NativeUmi", lambda _: nullcontext(devices))

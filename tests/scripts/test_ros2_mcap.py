@@ -355,6 +355,8 @@ class _FakeTracker:
 class _FakeCamera:
     """提供可控序列的模拟相机。"""
 
+    timestamp_source = "eof"
+
     def __init__(self, pre_frames: list[CameraSample], rec_frames: list[CameraSample]):
         self._frames = list(pre_frames)
         self._rec_frames = list(rec_frames)
@@ -804,3 +806,247 @@ def test_start_mcap_viewer_degrades_gracefully_on_launch_or_connect_error(
     assert _mcap_preview.start_mcap_viewer(False) is None
     assert fake_proc.terminated is True
     assert "继续无预览采集" in capsys.readouterr().err
+
+
+def test_v4l2_camera_device_streams_1based_samples_and_propagates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V4L2MjpegCameraDevice 映射 1-based 序号，支持按时间解码采样并在异常时抛错。"""
+    import threading
+
+    import cv2
+
+    from handumi.cameras import v4l2
+    from handumi.cameras.base import CameraFrameUnavailable
+    from handumi.cameras.v4l2 import MjpegFrame, V4L2MjpegCameraDevice
+
+    ok1, enc1 = cv2.imencode(".jpg", np.full((8, 8, 3), 60, dtype=np.uint8))
+    ok2, enc2 = cv2.imencode(".jpg", np.full((8, 8, 3), 180, dtype=np.uint8))
+    assert ok1 and ok2
+    jpg1, jpg2 = enc1.tobytes(), enc2.tobytes()
+
+    frames = [
+        MjpegFrame(jpg1, 100_000_000, 0, 105_000_000),
+        MjpegFrame(jpg2, 133_000_000, 1, 138_000_000),
+    ]
+    delivered = threading.Event()
+    closed = []
+
+    class _FakeLowLevelV4L2:
+        def __init__(self, device, width, height, fps) -> None:
+            self.timestamp_source = None
+            self._idx = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            closed.append(True)
+
+        def read(self, timeout_s: float = 0.05):
+            if self._idx < len(frames):
+                self.timestamp_source = "eof"
+                frame = frames[self._idx]
+                self._idx += 1
+                if self._idx == len(frames):
+                    delivered.set()
+                return frame
+            time.sleep(0.005)
+            return None
+
+    monkeypatch.setattr(v4l2, "V4L2MjpegCamera", _FakeLowLevelV4L2)
+    device = V4L2MjpegCameraDevice("/dev/video0", 8, 8, 30)
+    assert device.status == "closed"
+    assert (device.output_width, device.output_height) == (8, 8)
+    device.connect()
+    try:
+        assert delivered.wait(timeout=2.0)
+        assert device.status == "streaming"
+        samples = device.samples_since(0)
+        assert [s.sequence for s in samples] == [1, 2]
+        assert [s.driver_sequence for s in samples] == [0, 1]
+        assert samples[0].jpeg == jpg1
+        assert device.samples_since(1) == [samples[1]]
+        assert device.timestamp_source == "eof"
+
+        nearest = device.sample_at(102_000_000)
+        assert nearest.sequence == 1
+        assert nearest.capture_time_ns == 100_000_000
+        assert round(float(nearest.image[0, 0, 0]) / 60.0) == 1
+        assert device.sample_at(102_000_000) is nearest  # 命中同序号解码缓存。
+
+        newer = device.sample_at(102_000_000, after_sequence=1)
+        assert newer.sequence == 2
+        assert device.async_read().shape == (8, 8, 3)
+    finally:
+        device.disconnect()
+    assert device.status == "closed"
+    assert closed == [True]
+
+    # 首帧超时抛出 CameraFrameUnavailable。
+    class _EmptyLowLevelV4L2(_FakeLowLevelV4L2):
+        def read(self, timeout_s: float = 0.05):
+            time.sleep(0.01)
+            return None
+
+    monkeypatch.setattr(v4l2, "V4L2MjpegCamera", _EmptyLowLevelV4L2)
+    empty = V4L2MjpegCameraDevice("/dev/video0", 8, 8, 30)
+    empty.connect()
+    try:
+        assert empty.status == "waiting"
+        with pytest.raises(CameraFrameUnavailable):
+            empty.sample_at(timeout_s=0.05)
+    finally:
+        empty.disconnect()
+
+    class _BrokenLowLevelV4L2(_FakeLowLevelV4L2):
+        def read(self, timeout_s: float = 0.05):
+            raise OSError("usb unplugged")
+
+    monkeypatch.setattr(v4l2, "V4L2MjpegCamera", _BrokenLowLevelV4L2)
+    broken = V4L2MjpegCameraDevice("/dev/video0", 640, 480, 30)
+    broken.connect()
+    try:
+        deadline = time.monotonic() + 2.0
+        while broken.error is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert broken.status == "error"
+        with pytest.raises(RuntimeError, match="usb unplugged"):
+            broken.samples_since(0)
+        with pytest.raises(RuntimeError, match="usb unplugged"):
+            broken.sample_at()
+    finally:
+        broken.disconnect()
+
+
+def test_mcap_uses_only_v4l2_mjpg_and_rejects_non_mjpg_or_camera_backend_flag(
+    tmp_path: Path,
+) -> None:
+    """handumi mcap 唯一使用 V4L2MjpegCameraDevice，拒绝非 MJPG 且已移除 --camera-backend。"""
+    from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
+    from handumi.scripts import record_mcap
+
+    parser = build_parser()
+    missing_rig = tmp_path / "missing_rig.yaml"
+
+    settings = resolve_capture_settings(
+        parser.parse_args(["--rig-config", str(missing_rig), "--camera-device", "0"]),
+        rig_explicit=False,
+    )
+    assert isinstance(record_mcap._create_default_camera(settings), V4L2MjpegCameraDevice)
+
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(
+            ["--rig-config", str(missing_rig), "--camera-device", "0", "--camera-backend", "opencv"]
+        )
+    assert exc_info.value.code == 2
+
+    with pytest.raises(ValueError, match="MJPG"):
+        resolve_capture_settings(
+            parser.parse_args(
+                ["--rig-config", str(missing_rig), "--camera-device", "0", "--fourcc", "YUYV"]
+            ),
+            rig_explicit=False,
+        )
+
+
+def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """V4L2 样本直接透传原始 JPEG 与驱动时间戳，并在收尾打印 timestamp_source 提示。"""
+    from handumi.cameras.v4l2 import V4L2CameraSample
+    from handumi.scripts import record_mcap
+
+    out_dir = tmp_path / "v4l2_bag"
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "-o", str(out_dir),
+            "--rig-config", str(tmp_path / "missing_rig.yaml"),
+            "--camera-device", "0",
+            "--auto-start",
+            "--duration", "0.08",
+        ]
+    )
+    settings = resolve_capture_settings(args, rig_explicit=False)
+
+    now_ns = time.monotonic_ns()
+    raw_jpeg = b"\xff\xd8\xff\xe0v4l2_raw_jpeg\xff\xd9"
+    tracker = _FakeTracker([], [_make_pose_sample(1, now_ns + 1_000_000, 0.2)])
+
+    class _FakeV4L2Camera:
+        def __init__(self) -> None:
+            self.timestamp_source = None
+            self._frames: list[V4L2CameraSample] = []
+
+        def connect(self) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            pass
+
+        def inject(self) -> None:
+            self.timestamp_source = "soe"
+            self._frames.append(
+                V4L2CameraSample(
+                    jpeg=raw_jpeg,
+                    capture_time_ns=now_ns + 2_000_000,
+                    sequence=1,
+                    received_time_ns=now_ns + 5_000_000,
+                    driver_sequence=0,
+                )
+            )
+
+        def samples_since(self, after_sequence: int = 0) -> list[V4L2CameraSample]:
+            return [f for f in self._frames if f.sequence > after_sequence]
+
+    class _SpyViewer:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def log_frame(self, **kwargs) -> None:
+            self.calls.append(kwargs)
+
+        def disconnect(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        record_mcap,
+        "encode_jpeg",
+        lambda *a, **k: pytest.fail("V4L2 原生 MJPEG 不应再次 JPEG 编码"),
+    )
+    fake_camera = _FakeV4L2Camera()
+    spy_viewer = _SpyViewer()
+    orig_writer = Ros2McapBagWriter
+
+    def factory_with_inject(*f_args, **f_kwargs):
+        tracker.switch_to_recording()
+        fake_camera.inject()
+        return orig_writer(*f_args, **f_kwargs)
+
+    summary = run_mcap_capture(
+        settings,
+        tracker=tracker,
+        camera=fake_camera,
+        viewer=spy_viewer,
+        read_key_override=lambda: "",
+        writer_factory=factory_with_inject,
+    )
+    assert summary is not None
+    assert summary.image_count == 1
+    assert any(c.get("jpeg_bytes") == raw_jpeg for c in spy_viewer.calls)
+    assert "--timestamp-source soe" in capsys.readouterr().out
+
+    with summary.mcap_path.open("rb") as stream:
+        reader = make_reader(stream)
+        assert [record.metadata for record in reader.iter_metadata()
+                if record.name == "handumi.v4l2"] == [
+            {"image_topic": settings.image_topic, "timestamp_source": "soe"}
+        ]
+        image_msgs = [
+            msg.data for _, channel, msg in reader.iter_messages() if channel.topic == "/camera/image_raw/compressed"
+        ]
+    assert len(image_msgs) == 1
+    _, _, _, fmt, data = _decode_compressed_image_cdr(image_msgs[0])
+    assert fmt == "jpeg"
+    assert data == raw_jpeg

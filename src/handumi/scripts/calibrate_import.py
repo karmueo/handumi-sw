@@ -201,7 +201,7 @@ def import_camera_calibration(args) -> Path:
         )
     print(f"内参 [fx, fy, cx, cy]：{checked['intrinsics']}")
     print(f"鱼眼畸变 [k1, k2, k3, k4]：{checked['distortion']}")
-    print("几何与硬件配置校验通过；可运行 handumi calibrate umi verify 复核。")
+    print("几何与硬件配置校验通过。")
     return calibration_path
 
 

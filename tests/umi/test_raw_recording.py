@@ -47,14 +47,17 @@ def test_interpolation_uses_capture_time_and_inclusive_gap_limit():
         interpolate_openings(times[:2], [0.1, None], 500)
 
 
-@pytest.mark.parametrize("encoder,failure,jetson", [
-    ("cpu", None, True), ("auto", None, False), ("gpu", None, False),
-    ("cpu", "encode", False), ("cpu", "frame_count", False),
-    ("auto", None, True), ("auto", "probe", True), ("gpu", "probe", True),
-    ("auto", "jetson_process", True), ("auto", "jetson_short", True),
-    ("auto", "rejected", True),
+@pytest.mark.parametrize("encoder,failure,jetson,legacy_source", [
+    ("cpu", None, True, None), ("auto", None, False, None), ("gpu", None, False, None),
+    ("cpu", "encode", False, None), ("cpu", "frame_count", False, None),
+    ("auto", None, True, None), ("auto", "probe", True, None), ("gpu", "probe", True, None),
+    ("auto", "jetson_process", True, None), ("auto", "jetson_short", True, None),
+    ("auto", "rejected", True, None),
+    ("cpu", None, False, "eof"), ("cpu", None, False, "soe"),
 ])
-def test_disk_bundle_and_offline_conversion(tmp_path, table_setup, monkeypatch, encoder, failure, jetson):
+def test_disk_bundle_and_offline_conversion(
+    tmp_path, table_setup, monkeypatch, encoder, failure, jetson, legacy_source,
+):
     """原始包保留 AVI、源帧号和追踪，转换只纳入完整片段。"""
     from dataclasses import replace
     from types import SimpleNamespace
@@ -71,10 +74,18 @@ def test_disk_bundle_and_offline_conversion(tmp_path, table_setup, monkeypatch, 
     from handumi.tracking.base import ControllerPairSample
 
     snapshot, _, session, _ = table_setup
-    snapshot["time_v4l2"] = {"accepted": True, "offset_s": -0.007, "timestamp_source": "eof"}
+    expected_time = {"offset_s": -0.007, "timestamp_source": legacy_source or "eof"}
+    if legacy_source:
+        # 旧录制可同时保存 OpenCV 偏移，但相机帧始终使用 time_v4l2。
+        snapshot["time"] = None if legacy_source == "eof" else {"accepted": True, "offset_s": 0.25}
+        snapshot["time_v4l2"] = {**expected_time, "accepted": True}
+        expected_time["capture_backend"] = "v4l2"
+    else:
+        snapshot["time"] = expected_time
     raw = tmp_path / "raw"
     write_json(raw / "meta/info.json", {"format": RAW_SCHEMA, "fps": 30, "repo_id": "local/test",
                                        "conversion_metadata": metadata(snapshot, session)})
+    original_info = (raw / "meta/info.json").read_bytes()
     base = replace(ControllerPairSample.empty("vive"), right_tracked=True, clock_synced=True,
                    connected=True, streaming=True, right_pose_valid=True, right_device_tracked=True)
     tracks = [replace(base, pc_monotonic_ns=stamp, sequence=i + 1)
@@ -199,13 +210,14 @@ def test_disk_bundle_and_offline_conversion(tmp_path, table_setup, monkeypatch, 
     assert table["observation.gripper.right.normalized"].to_pylist() == pytest.approx([0.2, 0.5, 0.8])
     assert table["observation.gripper.right.interpolated"].to_pylist() == [0, 1, 0]
     assert table["observation.camera.right_wrist.sequence"].to_pylist() == [21, 22, 23]
-    offset_ns = round(snapshot["time_v4l2"]["offset_s"] * 1e9)
+    offset_ns = round(expected_time["offset_s"] * 1e9)
     assert table["observation.tracking.aligned_time_ns"].to_pylist() == [
         1_000_000_000 + 33_333_333 * i + offset_ns for i in range(3)
     ]
     derived_info = json.loads((output / "meta/info.json").read_text())
-    assert derived_info["handumi"]["umi_calibration"]["time"] == snapshot["time"]
-    assert derived_info["handumi"]["umi_calibration"]["time_v4l2"] == snapshot["time_v4l2"]
+    assert (raw / "meta/info.json").read_bytes() == original_info
+    assert derived_info["handumi"]["umi_calibration"]["time"] == expected_time
+    assert "time_v4l2" not in derived_info["handumi"]["umi_calibration"]
 
 
 def test_offline_encoder_matches_png_sampled_stats_and_video(tmp_path):
@@ -326,7 +338,7 @@ def test_driver_frame_discontinuities():
 
 
 def test_vive_record_cli_preflight_preserves_existing_lerobot(tmp_path, table_setup, monkeypatch):
-    """有 V4L2 标定即可预演，并保护已有 LeRobot 目录。"""
+    """有时间标定即可预演，并保护已有 LeRobot 目录。"""
     from unittest.mock import Mock
 
     import yaml
@@ -335,8 +347,7 @@ def test_vive_record_cli_preflight_preserves_existing_lerobot(tmp_path, table_se
 
     calibration = tmp_path / "umi.yaml"
     snapshot, _, session, _ = table_setup
-    snapshot["time"] = None
-    snapshot["time_v4l2"] = {"accepted": True, "offset_s": 0.02, "timestamp_source": "eof"}
+    snapshot["time"] = {"offset_s": 0.02, "timestamp_source": "eof"}
     calibration.write_text(yaml.safe_dump(snapshot))
     monkeypatch.setattr(record_umi_raw, "resolve_umi_table_source", lambda *a, **k: (session, None))
     camera = Mock(side_effect=AssertionError("预演打开了相机"))
@@ -353,7 +364,7 @@ def test_vive_record_cli_preflight_preserves_existing_lerobot(tmp_path, table_se
         cli.main(command)
     assert error.value.code == 2
     assert old.read_text() == '{"codebase_version":"v3.0"}'
-    snapshot["time_v4l2"]["accepted"] = False
+    snapshot["time"] = None
     calibration.write_text(yaml.safe_dump(snapshot))
     with pytest.raises(SystemExit) as error:
         cli.main([*command[:-2], str(tmp_path / "invalid"), "--dry-run"])
@@ -375,7 +386,7 @@ def test_vive_record_rejects_invalid_gripper_before_opening_camera(
     from handumi.scripts import cli, record_umi_raw
 
     snapshot, *_ = table_setup
-    snapshot["time_v4l2"] = {"accepted": True, "offset_s": 0, "timestamp_source": "eof"}
+    snapshot["time"] = {"offset_s": 0, "timestamp_source": "eof"}
     snapshot["gripper"].update(gripper_config)
     calibration = tmp_path / "calibration.yaml"
     calibration.write_text(yaml.safe_dump(snapshot))
@@ -483,8 +494,8 @@ def test_full_record_queue_keeps_written_prefix(tmp_path, monkeypatch):
     assert row["length"] == 31
 
 
-def test_resume_rejects_untagged_v4l2_calibration(tmp_path, table_setup):
-    """旧原始目录缺少驱动时间戳来源时禁止续录，并保留清单。"""
+def test_resume_rejects_missing_or_invalid_time_calibration(tmp_path, table_setup):
+    """旧原始目录缺少有效时间标定时禁止续录，并保留清单。"""
     from copy import deepcopy
 
     from handumi.dataset.umi_raw import FPS, RAW_SCHEMA, write_json
@@ -492,14 +503,32 @@ def test_resume_rejects_untagged_v4l2_calibration(tmp_path, table_setup):
     from handumi.scripts.umi_capture import metadata
 
     snapshot, _, session, _ = table_setup
-    snapshot["time_v4l2"] = {"accepted": True, "offset_s": -0.123, "timestamp_source": "soe"}
+    snapshot["time"] = {"offset_s": -0.123, "timestamp_source": "soe"}
     info = {"format": RAW_SCHEMA, "fps": FPS, "conversion_metadata": metadata(snapshot, session)}
     old_info = deepcopy(info)
     old_snapshot = old_info["conversion_metadata"]["umi_calibration"]
-    old_snapshot["time_v4l2"].pop("timestamp_source")
+    old_snapshot["time"] = None
     path = tmp_path / "meta/info.json"
     write_json(path, old_info)
 
-    with pytest.raises(ValueError, match="V4L2 时间标定"):
+    with pytest.raises(ValueError, match="时间标定"):
         _check_destination(tmp_path, True, info)
     assert json.loads(path.read_text()) == old_info
+
+    bad_source_info = deepcopy(info)
+    bad_source_info["conversion_metadata"]["umi_calibration"]["time"]["timestamp_source"] = "invalid"
+    write_json(path, bad_source_info)
+    with pytest.raises(ValueError, match="timestamp_source"):
+        _check_destination(tmp_path, True, info)
+    assert json.loads(path.read_text()) == bad_source_info
+
+    for bad_time, match in [
+        ({"capture_backend": "opencv", "offset_s": -0.123}, "OpenCV"),
+        ({"acceptance": "external", "offset_s": -0.123}, "--timestamp-source"),
+    ]:
+        non_v4l2_info = deepcopy(info)
+        non_v4l2_info["conversion_metadata"]["umi_calibration"]["time"] = bad_time
+        write_json(path, non_v4l2_info)
+        with pytest.raises(ValueError, match=match):
+            _check_destination(tmp_path, True, info)
+        assert json.loads(path.read_text()) == non_v4l2_info

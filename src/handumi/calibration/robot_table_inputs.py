@@ -22,7 +22,7 @@ from handumi.calibration.robot_table_camera import (
     _yaml,
     make_detector,
 )
-from handumi.calibration.umi import transform
+from handumi.calibration.umi import transform, v4l2_timing
 from handumi.calibration.vive_frame import load_desk_frame
 from handumi.scripts._umi_table_sampling import (
     STATIONARY_POSITION_M,
@@ -32,6 +32,7 @@ from handumi.scripts._umi_table_sampling import (
 from handumi.utils.ros2_mcap import (
     COMPRESSED_IMAGE_SCHEMA_NAME,
     POSE_STAMPED_SCHEMA_NAME,
+    V4L2_METADATA_NAME,
     decode_compressed_image,
 )
 
@@ -211,7 +212,25 @@ def umi_topics(config: dict) -> dict[str, str]:
     }
 
 
-def _umi_views(config, camera, mount, offset_ns, detector, accepted, report):
+def _check_recorded_source(path: Path, topic: str, expected: str) -> None:
+    """核对当前图像分片内嵌的取戳点，拒绝无来源或与标定冲突的录包。"""
+    with path.open("rb") as stream:
+        try:
+            sources = [
+                record.metadata.get("timestamp_source")
+                for record in make_reader(stream).iter_metadata()
+                if record.name == V4L2_METADATA_NAME and record.metadata.get("image_topic") == topic
+            ]
+        except (McapError, struct.error) as exc:
+            raise ValueError(f"无法读取录包 {path} 的取戳点：{exc}") from exc
+    if not sources:
+        raise ValueError(f"{path} 的 {topic} 缺少驱动取戳点，请使用新版 handumi mcap 重新录制")
+    for source in sources:
+        if source != expected:
+            raise ValueError(f"{path} 的 {topic} 驱动取戳点 {source!r} 与标定 {expected!r} 不一致")
+
+
+def _umi_views(config, camera, mount, offset_ns, timestamp_source, detector, accepted, report):
     """仅解码对准停稳窗口的图像，每组按登记标签数和局部清晰度选一帧。"""
     files = mcap_files(config["umi_mcap"])
     topics = umi_topics(config)
@@ -221,9 +240,13 @@ def _umi_views(config, camera, mount, offset_ns, detector, accepted, report):
     counts = Counter()
     rejected = []
     report.update(counts=counts, rejected=rejected)
+    checked_shard = None
     optical_frame = None
     topic = topics["image_topic"]
     for index, (source, data) in enumerate(_messages(files, topic, COMPRESSED_IMAGE_SCHEMA_NAME)):
+        if source != checked_shard:
+            _check_recorded_source(source, topic, timestamp_source)
+            checked_shard = source
         stamp, frame, _ = _header(data)
         if optical_frame is not None and frame != optical_frame:
             raise ValueError(f"手持图像流在录包中更换了光学坐标系：{optical_frame} → {frame}")
@@ -500,17 +523,17 @@ def load_inputs(
         if phase == "solve":
             desk = load_desk_frame(config["desk_frame"])
             snapshot = _yaml(config["umi_calibration"])
-            timing = snapshot.get("time") or {}
-            if not isinstance(timing, dict):
-                raise TypeError("手持 UMI 的 time 须为包含 offset_s 的映射")
-            offset = timing.get("offset_s")
-            if (timing.get("accepted") is not True or type(offset) not in (int, float)
-                    or not np.isfinite(offset)):
-                raise ValueError("手持 UMI 缺少已验收的有效时间偏移 time.offset_s")
+            offset_ns, timestamp_source = v4l2_timing(snapshot)
+            offset = float(snapshot["time"]["offset_s"])
             uc = _camera(snapshot, snapshot.get("distortion_model", "equidistant"))
-            diagnostics.update(time_offset_s=offset, desk_frame_sha256=desk.sha256, umi={})
-            umi = _umi_views(config, uc, transform(snapshot["tracker_camera"]), round(offset * 1e9),
-                             detector, accepted, diagnostics["umi"])
+            diagnostics.update(
+                time_offset_s=offset,
+                time_timestamp_source=timestamp_source,
+                desk_frame_sha256=desk.sha256,
+                umi={},
+            )
+            umi = _umi_views(config, uc, transform(snapshot["tracker_camera"]), offset_ns,
+                             timestamp_source, detector, accepted, diagnostics["umi"])
         if wrist_mcap:
             wrist = _wrist_mcap_views(Path(wrist_mcap), config, phase, wc, wrist_mount,
                                       detector, accepted, diagnostics)

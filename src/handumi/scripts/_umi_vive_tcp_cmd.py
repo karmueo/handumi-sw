@@ -22,7 +22,7 @@ from handumi.calibration.umi_vive_tcp import (
     save_vive_tcp_yaml,
     solve_vive_tcp,
 )
-from handumi.cameras.opencv import OpenCVCameraDevice
+from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
 from handumi.scripts._umi_session import (
     DEFAULT_GRIPPER_ARUCO,
     DEFAULT_TRACKER_TCP,
@@ -223,13 +223,18 @@ def collect_vive_tcp_camera(
         raise ValueError("max_frames 必须为正整数")
 
     width, height = snapshot["resolution"]
-    device = camera or OpenCVCameraDevice(
-        snapshot["camera_device"],
-        snapshot["fps"],
-        width,
-        height,
-        snapshot["fourcc"],
-    )
+    if camera is not None:
+        device = camera
+    else:
+        fps = int(snapshot["fps"])
+        if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
+            raise ValueError("vive-tcp 实时 V4L2 采集要求 MJPG 和整数帧率")
+        device = V4L2MjpegCameraDevice(
+            snapshot["camera_device"],
+            width,
+            height,
+            fps,
+        )
     active_tracker_camera = (
         transform(tracker_camera)
         if tracker_camera is not None
@@ -548,10 +553,12 @@ def vive_tcp_command(args, *, camera=None) -> Path:
             updated["tracker_camera"] = tracker_camera.tolist()
 
         time_preserved = False
+        old_offset = old_time.get("offset_s") if isinstance(old_time, dict) else None
         if (
             not tracker_camera_changed
-            and isinstance(old_time, dict)
-            and old_time.get("accepted") is True
+            and isinstance(old_offset, (int, float))
+            and not isinstance(old_offset, bool)
+            and np.isfinite(old_offset)
         ):
             updated["time"] = deepcopy(old_time)
             checked = verify(updated, require_time=True)

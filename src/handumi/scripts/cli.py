@@ -18,7 +18,7 @@ class Command:
 
 
 COMMANDS = {
-    ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "校验与执行原生 UMI 标定"),
+    ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "执行原生 UMI 标定"),
     ("calibrate", "robot-table"): Command(
         "handumi.scripts.calibrate_robot_table", "标定并验收 RM75B 基座到示教桌面的变换"
     ),

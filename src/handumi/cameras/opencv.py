@@ -12,13 +12,9 @@ from sys import platform
 
 import numpy as np
 
-from handumi.cameras.base import CameraDevice, CameraSample
+from handumi.cameras.base import CameraDevice, CameraFrameUnavailable, CameraSample
 
 log = logging.getLogger(__name__)
-
-
-class CameraFrameUnavailable(TimeoutError):
-    """相机尚未产生任何可供采集的真实帧。"""
 
 
 @dataclass

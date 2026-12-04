@@ -25,33 +25,25 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
      - 实测打印 ArUco 标记黑色外框边长（`marker_size_mm`），确认字典与左右指 ID（`dictionary_name`、`left_finger_tag_id`、`right_finger_tag_id`）；
      - 将夹爪分别完全闭合与完全张开，测量（或由视觉 PnP 统计）两枚标记中心的三维距离（mm）作为 `min_marker_dist_mm` 与 `max_marker_dist_mm`。
 
-3. **校验几何与硬件配置（时间标定前）**：
+3. **导入外部外参与时间偏移**：
+
+   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含外部手眼标定矩阵 $T_{\text{cam}}^{\text{tracker}}$ 与秒级 `time` 偏移），直接导入；命令默认会对 `tracker_camera` 自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，可附加 `--no-invert`）。外部时间偏移**必须**通过 `--timestamp-source <eof|soe>`（或在文件内提供 `timestamp_source`）声明采集时的 V4L2 驱动取戳点：
 
    ```bash
-   handumi calibrate umi verify --geometry-only
+   handumi calibrate umi import-tracker-camera --timestamp-source soe
    ```
 
-   该命令会校验所有字段类型、鱼眼内参、SO(3) 刚体外参矩阵与 ArUco 估计器构造。
+   导入通过后会自动更新 `tracker_camera` 并写入 `time`（`acceptance: external`、`capture_backend: v4l2` 与 `timestamp_source`）。
 
-4. **导入外部外参与时间偏移并验收**：
+4. **（可选）标定原生 V4L2 时间偏移**
 
-   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含外部手眼标定矩阵 $T_{\text{cam}}^{\text{tracker}}$ 与秒级 `time` 偏移），直接导入并校验；命令默认会对 `tracker_camera` 自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，可附加 `--no-invert`）：
+   若尚未配置 `time`，或需要基于 V4L2 驱动时间戳重新标定时间漂移，可执行：
 
    ```bash
-   handumi calibrate umi import-tracker-camera
-   handumi calibrate umi verify
+   handumi calibrate umi time
    ```
 
-   导入通过后会自动更新 `tracker_camera` 并写入桌面标定（`table` / `verify-table`）与 MCAP 使用的 `time`（`acceptance: external`）。
-
-5. **标定原始录制的 V4L2 时间偏移**
-
-   ```bash
-   handumi calibrate umi time --v4l2
-   handumi calibrate umi verify --v4l2
-   ```
-
-   按 [Vive UMI 时间标定](../../../docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移) 采集 AprilGrid 观测。录制和离线转换使用 `time_v4l2`。
+   按 [Vive UMI 时间标定](../../../docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移) 采集 AprilGrid 观测，结果直接更新 `calibration.yaml` 中的 `time`（含 `offset_s`、`capture_backend: v4l2` 与 `timestamp_source`）。
 
 ---
 
@@ -63,7 +55,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | `camera_device` | `int \| string` | 非负整数（如 `0`）或非空设备路径（推荐 `/dev/v4l/by-path/...` 或 `/dev/v4l/by-id/...`） | 是 | USB 相机视频设备 ID 或稳定路径。 |
 | `resolution` | `list[int]` | `[width, height]`，正整数（像素） | 是 | 相机采集图像宽高；须与内参标定及可选 `crop_reference` 一致。 |
 | `fps` | `number` | 正数（Hz），默认 `30` | 否 | 相机采集帧率。 |
-| `fourcc` | `string` | 4 字符编码，默认 `"MJPG"` | 否 | OpenCV V4L2 图像采集格式编码。 |
+| `fourcc` | `string` | 固定 4 字符 `"MJPG"`，默认 `"MJPG"` | 否 | Vive UMI 统一使用 V4L2 MJPEG 驱动取戳采集。 |
 | `intrinsics` | `list[float]` | `[fx, fy, cx, cy]`（像素），`fx, fy > 0` | 是 | 鱼眼相机内参焦距与主点坐标。 |
 | `distortion` | `list[float]` | `[k1, k2, k3, k4]` | 是 | OpenCV `fisheye` / Kalibr `equidistant` 4 参数畸变系数。 |
 | `tracker_camera` | `float[4][4]` | 米制 SE(3) 齐次矩阵 | 是 | 从相机坐标系到 Tracker 坐标系的变换 $T_{\text{tracker}}^{\text{cam}}$。 |
@@ -75,8 +67,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | `gripper.left_finger_tag_id` | `int` | 与右指不同 | 是 | 左指 ArUco 标记 ID。 |
 | `gripper.right_finger_tag_id` | `int` | 与左指不同 | 是 | 右指 ArUco 标记 ID。 |
 | `gripper.crop_reference` | `dict` | `{left_x, top_y, right_x, bottom_y}` | 否 | 可选像素检测框；设置时运行期自动向四周外扩 50 像素并裁剪到图像边界。 |
-| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由 `handumi calibrate umi import-tracker-camera`（或 `time`）写入；含 `accepted` 与 `offset_s`（秒）。 |
-| `time_v4l2` | `dict \| null` | 采集时间偏移（秒）及驱动取戳点 | 自动 | 由 `time --v4l2` 写入。包含 `accepted`、`offset_s` 和 `timestamp_source`（`eof` 或 `soe`）。 |
+| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由外部标定导入（`import-tracker-camera`）或 `handumi calibrate umi time` 写入；含 `offset_s`（秒）、`capture_backend`（`v4l2`）与 `timestamp_source`（`eof` 或 `soe`），外部导入可选 `acceptance: external`。 |
 
 ---
 
@@ -107,4 +98,4 @@ $$
 `calibration.yaml` 不再使用或校验 `geometry_digest` 字段，可直接手动编辑其中的硬件、相机、外参与夹爪参数：
 
 - 采集设备、采集模式或相机与 Tracker 的安装关系改变时，重新运行相应的时间标定。
-- 修改夹爪参数后，用 `handumi calibrate umi verify --geometry-only` 校验字段和 ArUco 估计器。
+- 修改夹爪参数后，可在 `handumi visualize --device vive` 中确认双标签检测与估计效果。

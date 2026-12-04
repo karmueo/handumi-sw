@@ -1,7 +1,6 @@
 # HandUMI 独立几何、相机与夹爪标定配置模板
 # 请复制为 configs/calibration/umi/local/calibration.yaml，并将全部参数替换为实际硬件测量/标定结果；
 # local/ 目录不会纳入 Git 版本管理。
-# 填写完成后执行：handumi calibrate umi verify --geometry-only
 
 schema: umi_calibration_v1
 
@@ -48,7 +47,5 @@ gripper:
   #   right_x: 540
   #   bottom_y: 440
 
-# OpenCV 采集的时间偏移，由 handumi calibrate umi time 填充。
+# 时间漂移偏移配置，由外部标定导入（须含 timestamp_source）或 handumi calibrate umi time 填充。
 time: null
-# 原始录制的驱动取戳点及偏移，由 handumi calibrate umi time --v4l2 填充。
-time_v4l2: null

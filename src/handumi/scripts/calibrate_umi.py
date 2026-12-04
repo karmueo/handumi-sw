@@ -1,4 +1,4 @@
-"""提供 UMI 独立标定校验、时间与桌面标定，并保存桌面采集诊断。"""
+"""提供 UMI 时间、外参与桌面标定，并保存桌面采集诊断。"""
 
 from __future__ import annotations
 
@@ -13,12 +13,13 @@ import numpy as np
 import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
-from handumi.calibration.umi import V4L2_TIMESTAMP_SOURCES, transform, v4l2_timing, verify
+from handumi.calibration.umi import V4L2_TIMESTAMP_SOURCES, transform, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
 from handumi.calibration.umi_time import detect_board_details, solve_time
 from handumi.calibration.umi_vive_tcp import DEFAULT_IMAGE_TOPIC, DEFAULT_MIN_FRAMES
 from handumi.calibration.vive_frame import frame_from_points, load_desk_frame, save_desk_frame
-from handumi.cameras.v4l2 import MjpegFrame, V4L2MjpegCamera
+from handumi.cameras.base import CameraFrameUnavailable
+from handumi.cameras.v4l2 import V4L2MjpegCamera
 from handumi.scripts._umi_session import (
     DEFAULT_TRACKER_CAMERA,
     atomic_write_yaml,
@@ -146,9 +147,11 @@ def collect(
     *,
     preview: bool = True,
     survive_configfile: Path | None = None,
-    v4l2: bool = False,
 ) -> dict:
-    """采集指定秒数的标定观测和 Tracker 时间线，V4L2 模式记录驱动取戳点。"""
+    """采集指定秒数的 V4L2 标定观测和 Tracker 时间线，并记录驱动取戳点。"""
+    fps = int(snapshot["fps"])
+    if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
+        raise ValueError("V4L2 时间标定要求 MJPG 和整数帧率")
     fx, fy, cx, cy = snapshot["intrinsics"]
     matrix = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], float)
     distortion = np.array(snapshot["distortion"], float)
@@ -165,35 +168,23 @@ def collect(
             else {}
         )
         with ExitStack() as stack:
-            if v4l2:
-                fps = int(snapshot["fps"])
-                if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
-                    raise ValueError("V4L2 时间标定要求 MJPG 和整数帧率")
-                camera = stack.enter_context(
-                    V4L2MjpegCamera(snapshot["camera_device"], *snapshot["resolution"], fps)
-                )
-                tracker = make_umi_tracker(snapshot, **native_kwargs)
-                tracker.start()
-                stack.callback(tracker.stop)
-                read_frame = camera.read
-            else:
-                devices = stack.enter_context(NativeUmi(snapshot, **native_kwargs))
-                tracker = devices.tracker
-                read_frame = devices.camera.sample_at
+            camera = stack.enter_context(
+                V4L2MjpegCamera(snapshot["camera_device"], *snapshot["resolution"], fps)
+            )
+            tracker = make_umi_tracker(snapshot, **native_kwargs)
+            tracker.start()
+            stack.callback(tracker.stop)
             end = time.monotonic() + duration
             print("固定 AprilGrid，保持可见并进行变速、多轴平移和旋转。")
             while time.monotonic() < end:
-                frame = read_frame()
+                frame = camera.read()
                 if frame is not None and frame.sequence != previous:
                     previous = frame.sequence
                     if frame.sequence % 2 == 0:
-                        if isinstance(frame, MjpegFrame):
-                            bgr = cv2.imdecode(np.frombuffer(frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                            if bgr is None:
-                                raise ValueError(f"无法解码 V4L2 相机帧 {frame.sequence}")
-                            image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                        else:
-                            image = frame.image
+                        bgr = cv2.imdecode(np.frombuffer(frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if bgr is None:
+                            raise ValueError(f"无法解码 V4L2 相机帧 {frame.sequence}")
+                        image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                         found, markers = detect_board_details(
                             image, matrix, distortion
                         )
@@ -220,23 +211,21 @@ def collect(
                             sample.right_controller_pose.tolist(),
                             sample.right_tracked,
                         )
-                if not v4l2:
-                    time.sleep(0.005)
-            if v4l2:
-                timestamp_source = camera.timestamp_source
-                if timestamp_source is None:
-                    raise ValueError("V4L2 相机未返回带采集时间戳的帧")
+            timestamp_source = camera.timestamp_source
+            if timestamp_source is None:
+                raise ValueError("V4L2 相机未返回带采集时间戳的帧")
     finally:
         if viewer is not None:
             viewer.disconnect()
     stamps = sorted(tracks)
     return {
+        "capture_backend": "v4l2",
+        "timestamp_source": timestamp_source,
         "camera_times": times,
         "observations": observations,
         "tracker_times": [stamp / 1e9 for stamp in stamps],
         "tracker_poses": [tracks[stamp][0] for stamp in stamps],
         "tracker_valid": [tracks[stamp][1] for stamp in stamps],
-        **({"timestamp_source": timestamp_source} if timestamp_source is not None else {}),
     }
 
 
@@ -351,17 +340,26 @@ def collect_table(
                 )
             else:
                 print("缓慢移动相机覆盖至少四个视角，间距至少 5 cm 或角度至少 10°。")
+            wait_deadline: float | None = None
             while end is None or time.monotonic() < end:
                 history = journal.drain(devices.tracker)
                 if devices.tracker.error is not None:
                     raise RuntimeError("Vive 采集失败") from devices.tracker.error
                 target = time.monotonic_ns() - 150_000_000
-                frame = devices.camera.sample_at(target - devices.offset_ns)
+                try:
+                    frame, corrected = devices.sample_camera_at(target)
+                except CameraFrameUnavailable as exc:
+                    now_s = time.monotonic()
+                    if wait_deadline is None:
+                        wait_deadline = now_s + 5.0
+                    if now_s > wait_deadline:
+                        raise RuntimeError("5 秒内相机未提供画面，请检查 USB 连接") from exc
+                    time.sleep(0.01)
+                    continue
                 if frame.sequence == previous:
                     time.sleep(0.005)
                     continue
                 previous = frame.sequence
-                corrected = frame.capture_time_ns + devices.offset_ns
                 tracking = devices.tracker.sample_at(corrected)
                 detection_started = time.monotonic_ns()  # 检测前帧龄不含角点计算耗时。
                 detection = {}  # 检测器原始标签数和被拒候选数，仅写入诊断。
@@ -722,6 +720,20 @@ def import_tracker_camera_command(args) -> Path:
         raise ValueError(f"外部标定文件 {source_path} 中的 time 必须为有限数值（单位：秒）")
     offset_s = float(raw_time)
 
+    cli_source = getattr(args, "timestamp_source", None)
+    yaml_source = external.get("timestamp_source")
+    yaml_backend = external.get("capture_backend")
+    if yaml_backend is not None and yaml_backend != "v4l2":
+        raise ValueError("外部导入仅支持 V4L2 驱动时间戳（capture_backend 只能为 v4l2）")
+    timestamp_source = cli_source if cli_source is not None else yaml_source
+    if timestamp_source is None:
+        raise ValueError(
+            "外部导入必须声明 V4L2 驱动取戳来源（eof 或 soe）："
+            "请在命令中附加 --timestamp-source <eof|soe>，或在外部 YAML 中提供 timestamp_source 字段"
+        )
+    if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
+        raise ValueError("timestamp_source 必须为 eof 或 soe")
+
     if not args.calibration.exists():
         raise FileNotFoundError(
             f"未找到 UMI 标定配置文件 {args.calibration}；"
@@ -734,8 +746,9 @@ def import_tracker_camera_command(args) -> Path:
     raw_snapshot["tracker_camera"] = tracker_camera.tolist()
     snapshot = verify(raw_snapshot, require_time=False)
     snapshot["time"] = {
-        "accepted": True,
         "acceptance": "external",
+        "capture_backend": "v4l2",
+        "timestamp_source": timestamp_source,
         "offset_s": offset_s,
     }
     snapshot = verify(snapshot, require_time=True)
@@ -747,7 +760,10 @@ def import_tracker_camera_command(args) -> Path:
         print("外参方向：已按 --no-invert 保留原始 T_tracker_cam（未求逆）。")
     else:
         print("外参方向：已将外部 T_cam_tracker 自动求逆转换为项目约定的 T_tracker_cam。")
-    print(f"时间偏移：{offset_s:.9f} s（{offset_s * 1000:.3f} ms）；采用方式：external")
+    print(
+        f"时间偏移：{offset_s:.9f} s（{offset_s * 1000:.3f} ms）；"
+        f"采用方式：external；采集后端：v4l2 ({timestamp_source})"
+    )
     print("完整 UMI 标定配置校验通过。若 tracker_tcp 由 tracker_camera 推算，请确认其已同步更新。")
     return args.calibration
 
@@ -768,7 +784,6 @@ def main(argv=None):
     parser.add_argument(
         "command",
         choices=[
-            "verify",
             "time",
             "import-tracker-camera",
             "vive-tcp",
@@ -885,20 +900,22 @@ def main(argv=None):
         help="兼容参数：table 默认启用停稳采集；verify-table 可显式启用",
     )
     parser.add_argument(
-        "--geometry-only", action="store_true",
-        help="仅用于 verify：仅校验几何、相机、Tracker 与夹爪配置（时间标定前使用）",
+        "--timestamp-source",
+        choices=V4L2_TIMESTAMP_SOURCES,
+        default=None,
+        help="仅用于 import-tracker-camera：声明外部时间偏移对应的 V4L2 驱动取戳点（eof 或 soe）",
     )
     parser.add_argument(
         "--v4l2", action="store_true",
-        help="time 或 verify 使用原始录制的 V4L2 驱动时间戳标定",
+        help="兼容参数：time 始终使用 V4L2 驱动时间戳采集并更新 time",
     )
     args = parser.parse_args(argv)
     if args.stationary and args.command not in {"table", "verify-table"}:
         parser.error("--stationary 仅用于 table 和 verify-table")
-    if args.geometry_only and args.command != "verify":
-        parser.error("--geometry-only 仅用于 verify")
-    if args.v4l2 and args.command not in {"time", "verify"}:
-        parser.error("--v4l2 仅用于 time 和 verify")
+    if args.v4l2 and args.command != "time":
+        parser.error("--v4l2 仅用于 time")
+    if args.timestamp_source is not None and args.command != "import-tracker-camera":
+        parser.error("--timestamp-source 仅用于 import-tracker-camera")
     if args.output is not None and args.command not in {"vive-table", "vive-tcp"}:
         parser.error("--output 仅用于 vive-table 和 vive-tcp")
     if args.survive_frame is not None and args.command != "verify-vive-table":
@@ -966,38 +983,16 @@ def main(argv=None):
             "请参考 configs/calibration/umi/example.yaml 创建后再继续"
         )
     raw_snapshot = yaml.safe_load(args.calibration.read_text())
-    require_time = (
-        args.command in {"table", "verify-table"}
-        or (args.command == "verify" and not args.geometry_only and not args.v4l2)
-    )
+    require_time = args.command in {"table", "verify-table"}
     snapshot = verify(raw_snapshot, require_time=require_time)
     if args.command in {"table", "verify-table"}:
         if args.input:
             parser.error("桌面求解和独立验证必须重新采集，不能使用 --input")
         table_command(args, snapshot)
         return
-    if args.command == "verify":
-        if args.geometry_only:
-            print(
-                f"Tracker：自动绑定单台 Vive Tracker；"
-                f"相机：{_format_camera_device(snapshot['camera_device'])}；"
-                f"分辨率：{snapshot['resolution']}；帧率：{snapshot['fps']}"
-            )
-            print("几何与硬件配置检查通过；如需标定时间偏移，请确认实物安装后运行 handumi calibrate umi time。")
-        elif args.v4l2:
-            try:
-                offset_ns, timestamp_source = v4l2_timing(snapshot)
-            except (TypeError, ValueError) as error:
-                parser.error(str(error))
-            print(f"V4L2 时间标定检查通过，来源 {timestamp_source}，偏移 {offset_ns / 1e6:.3f} ms。")
-        else:
-            print("几何与时间标定检查通过；实物安装仍需按操作文档核验。")
-        return
     if args.duration < 4:
         parser.error("采集至少需要 4 秒")
     collect_kwargs = {"preview": not args.no_preview}
-    if args.v4l2:
-        collect_kwargs["v4l2"] = True
     if args.survive_configfile is not None:
         collect_kwargs["survive_configfile"] = args.survive_configfile
     data = (
@@ -1005,12 +1000,14 @@ def main(argv=None):
         if args.input
         else collect(snapshot, args.duration, **collect_kwargs)
     )
-    time_field = "time"
+    data_backend = data.get("capture_backend")
     timestamp_source = data.get("timestamp_source")
-    if args.v4l2 or "timestamp_source" in data:
-        if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
-            parser.error("V4L2 时间标定观测须记录驱动时间戳来源 eof 或 soe")
-        time_field = "time_v4l2"
+    if data_backend == "opencv":
+        parser.error("时间标定已统一为 V4L2 驱动时间戳，不支持 OpenCV 观测文件")
+    if data_backend is not None and data_backend != "v4l2":
+        parser.error(f"未知的观测采集后端：{data_backend!r}")
+    if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
+        parser.error("V4L2 时间标定观测须记录驱动时间戳来源 eof 或 soe")
     if args.capture_output:
         args.capture_output.parent.mkdir(parents=True, exist_ok=True)
         args.capture_output.write_text(json.dumps(data))
@@ -1018,16 +1015,19 @@ def main(argv=None):
         tuple(np.asarray(part, float) for part in obs)
         for obs in data["observations"]
     ]
-    timing = solve_time(
-        data["camera_times"],
-        observations,
-        data["tracker_times"],
-        data["tracker_poses"],
-        data["tracker_valid"],
-        snapshot,
+    timing = dict(
+        solve_time(
+            data["camera_times"],
+            observations,
+            data["tracker_times"],
+            data["tracker_poses"],
+            data["tracker_valid"],
+            snapshot,
+        )
     )
-    if time_field == "time_v4l2":
-        timing["timestamp_source"] = timestamp_source
-    snapshot[time_field] = timing
-    print(json.dumps(timing, indent=2))
+    timing["capture_backend"] = "v4l2"
+    timing["timestamp_source"] = timestamp_source
+    snapshot["time"] = timing
+    snapshot = verify(snapshot, require_time=True)
+    print(json.dumps(snapshot["time"], indent=2))
     atomic_write_yaml(args.calibration, snapshot)

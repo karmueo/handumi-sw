@@ -209,14 +209,49 @@ def test_session_path_priority_and_explicit_missing(table_setup, tmp_path):
         load_session(args.session_calibration, profile, required=False, explicit=True)
 
 
+@pytest.mark.parametrize(("command", "actual", "expected"), [
+    ("table", "soe", "eof"), ("verify-table", "eof", "soe"), ("table", None, "eof"),
+])
+def test_table_commands_reject_timestamp_source_before_pairing(
+    table_setup, tmp_path, monkeypatch, command, actual, expected,
+):
+    """首帧才揭示取戳点时，两个命令均须在位姿插值前拒绝错误标定。"""
+    profile, _, session, _ = table_setup
+    profile["time"]["timestamp_source"] = expected
+    calibration = tmp_path / "calibration.yaml"
+    calibration.write_text(yaml.safe_dump(profile))
+    session_path = tmp_path / "session.yaml"
+    save_session(session_path, session)
+    camera = Mock(timestamp_source=None)
+    tracker = Mock(error=None, _history=[], _lock=threading.Lock())
+    tracker.sample_at.side_effect = AssertionError("错误取戳点已用于位姿配对")
+
+    def first_frame(target):
+        """模拟驱动在实际取帧时才给出取戳点。"""
+        camera.timestamp_source = actual
+        return CameraSample(np.zeros((48, 64, 3), np.uint8), target, 1)
+
+    camera.sample_at.side_effect = first_frame
+    monkeypatch.setattr(umi_capture, "V4L2MjpegCameraDevice", Mock(return_value=camera))
+    monkeypatch.setattr(umi_capture, "make_umi_tracker", Mock(return_value=tracker))
+    flags = [command, "--calibration", str(calibration), "--session-calibration", str(session_path),
+             "--no-preview"]
+    if command == "table":
+        flags.extend(["--board-height-m", "0.012"])
+    with pytest.raises(ValueError, match=f"{actual}.*标定 {expected}"):
+        calibrate_umi.main(flags)
+    tracker.sample_at.assert_not_called()
+    camera.disconnect.assert_called_once()
+
+
 def test_table_capture_uses_time_offset_without_gripper(table_setup, monkeypatch):
     """桌面采集按相机时间加偏移配对原始位姿，完全不访问夹爪检测。"""
     profile, data, _, _ = table_setup
     frame = CameraSample(np.zeros((48, 64, 3), np.uint8), 830_000_000, 1)
     tracking = SimpleNamespace(right_tracked=True, right_device_controller_pose=np.array(data["tracker_poses"][0]))
-    devices = SimpleNamespace(
-        offset_ns=20_000_000,
-        camera=SimpleNamespace(sample_at=Mock(return_value=frame)),
+    devices = umi_capture.NativeUmi(
+        profile,
+        camera=SimpleNamespace(timestamp_source="eof", sample_at=Mock(return_value=frame)),
         tracker=SimpleNamespace(_lock=threading.Lock(), _history=[], error=None, sample_at=Mock(return_value=tracking)),
     )
     monkeypatch.setattr(calibrate_umi, "NativeUmi", lambda _: nullcontext(devices))
@@ -250,9 +285,9 @@ def test_stationary_preview_displays_completion(table_setup, monkeypatch):
     profile, data, _, _ = table_setup
     frame = CameraSample(np.zeros((48, 64, 3), np.uint8), 830_000_000, 1)
     tracking = SimpleNamespace(right_tracked=True, right_device_controller_pose=np.array(data["tracker_poses"][0]))
-    devices = SimpleNamespace(
-        offset_ns=20_000_000,
-        camera=SimpleNamespace(sample_at=Mock(return_value=frame)),
+    devices = umi_capture.NativeUmi(
+        profile,
+        camera=SimpleNamespace(timestamp_source="eof", sample_at=Mock(return_value=frame)),
         tracker=SimpleNamespace(_lock=threading.Lock(), _history=[], error=None, sample_at=Mock(return_value=tracking)),
     )
     monkeypatch.setattr(calibrate_umi, "NativeUmi", lambda _: nullcontext(devices))
@@ -275,7 +310,7 @@ def test_stationary_preview_displays_completion(table_setup, monkeypatch):
     proc.terminate.assert_called_once()
 
 
-def target_capture_devices(data, frames_per_view=15):
+def target_capture_devices(profile, data, frames_per_view=15):
     """构造每收满一个视角就平移 6 cm 的合成设备，并统计取帧次数。"""
     image = np.zeros((48, 64, 3), np.uint8)
     state = {"frames": 0, "clock_ns": 0}
@@ -299,9 +334,9 @@ def target_capture_devices(data, frames_per_view=15):
             right_tracked=True, right_device_controller_pose=pose,
         )
 
-    devices = SimpleNamespace(
-        offset_ns=0,
-        camera=SimpleNamespace(sample_at=sample_at),
+    devices = umi_capture.NativeUmi(
+        {**profile, "time": {**profile["time"], "offset_s": 0}},
+        camera=SimpleNamespace(timestamp_source="eof", sample_at=sample_at),
         tracker=SimpleNamespace(
             _lock=threading.Lock(), _history=[], error=None, sample_at=sample_pose,
         ),
@@ -312,7 +347,7 @@ def target_capture_devices(data, frames_per_view=15):
 def test_collect_table_target_stops_after_fifteen_views(table_setup, monkeypatch):
     """完成第 14 个视角后继续采集，第 15 个视角最后一帧后立即结束。"""
     profile, data, _, _ = table_setup
-    state, devices, monotonic_ns = target_capture_devices(data)
+    state, devices, monotonic_ns = target_capture_devices(profile, data)
     monkeypatch.setattr(calibrate_umi, "NativeUmi", lambda _: nullcontext(devices))
     monkeypatch.setattr(calibrate_umi.time, "monotonic", lambda: 0.0)
     monkeypatch.setattr(calibrate_umi.time, "monotonic_ns", monotonic_ns)
@@ -341,7 +376,7 @@ def test_target_preview_and_diagnostics_save_last_frame(table_setup, tmp_path, m
     import rerun as rr
 
     profile, data, _, _ = table_setup
-    state, devices, monotonic_ns = target_capture_devices(data)
+    state, devices, monotonic_ns = target_capture_devices(profile, data)
     args = SimpleNamespace(
         command="table", board_height_m=0.0082, duration=30, no_preview=False,
         session_calibration=tmp_path / "session.yaml",
@@ -513,7 +548,7 @@ def test_target_capture_interrupt_releases_devices_and_saves_partial_diagnostics
     import rerun as rr
 
     profile, data, _, _ = table_setup
-    state, devices, monotonic_ns = target_capture_devices(data)
+    state, devices, monotonic_ns = target_capture_devices(profile, data)
     sample_at = devices.camera.sample_at
 
     def interrupted_sample(target):

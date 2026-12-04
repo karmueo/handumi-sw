@@ -509,7 +509,7 @@ def test_umi_capture_supports_desk_frame_and_resume_validation(tmp_path: Path, m
             "left_finger_tag_id": 0,
             "right_finger_tag_id": 1,
         },
-        "time": {"accepted": True, "offset_s": 0.0},
+        "time": {"offset_s": 0.0, "timestamp_source": "eof"},
     }
 
     # NativeUmi 禁止同时传 session 和 survive_frame。

@@ -19,7 +19,7 @@ import av
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from handumi.calibration.umi import v4l2_timing, verify
+from handumi.calibration.umi import verify
 from handumi.cameras.v4l2 import MjpegFrame
 from handumi.tracking.base import ControllerPairSample
 
@@ -131,17 +131,25 @@ def write_json(path: Path, data: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def load_info(root: Path) -> dict:
-    """读取原始录制元数据，要求保存的标定快照绑定驱动时间戳来源。"""
+def load_info(root: Path, *, migrate_legacy_time: bool = False) -> dict:
+    """读取并校验原始录制快照；离线转换可在内存中迁移旧版驱动时间标定。"""
     info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
     if info.get("format") != RAW_SCHEMA or info.get("fps") != FPS:
         raise ValueError(f"{root} 不是 {FPS} FPS 的 Vive UMI 原始录制目录")
     meta = info["conversion_metadata"]
-    snapshot = verify(meta["umi_calibration"], require_time=False, check_estimator=False)
     try:
-        v4l2_timing(snapshot)
+        snapshot = meta["umi_calibration"]
+        if migrate_legacy_time and isinstance(snapshot, dict) and "time_v4l2" in snapshot:
+            # 旧录制实际使用 time_v4l2，旧 time 可能是同机测得的 OpenCV 偏移。
+            legacy = snapshot["time_v4l2"]
+            if not isinstance(legacy, dict) or legacy.get("accepted") is not True:
+                raise ValueError("旧版 time_v4l2 缺少已通过的验收记录")
+            snapshot["time"] = legacy
+            if legacy.get("capture_backend") is None:
+                legacy["capture_backend"] = "v4l2"
+        snapshot = verify(snapshot, require_time=True, check_estimator=False)
     except (TypeError, ValueError) as error:
-        raise ValueError(f"{root} 的原始录制快照无法确认 V4L2 时间标定：{error}") from error
+        raise ValueError(f"{root} 的原始录制快照无法确认时间标定：{error}") from error
     meta["umi_calibration"] = snapshot
     return info
 

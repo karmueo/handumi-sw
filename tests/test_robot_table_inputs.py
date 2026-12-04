@@ -32,12 +32,12 @@ def _matrix(translation):
     return result
 
 
-def _inputs(tmp_path, *, frame="table", gap=False, wrist_fisheye=False):
+def _inputs(tmp_path, *, frame="table", gap=False, wrist_fisheye=False, recorded_source="eof"):
     """创建一个有不同标签组合的停稳区间，图像记录时间故意偏离图像头。"""
     snapshot = {
         "intrinsics": [200., 200., 160., 120.], "resolution": [320, 240],
         "distortion": [0.] * 4, "tracker_camera": _matrix([0., .2, 0.]).tolist(),
-        "time": {"accepted": True, "offset_s": .015},
+        "time": {"capture_backend": "v4l2", "timestamp_source": "eof", "offset_s": .015},
     }
     wrist = dict(intrinsics=snapshot["intrinsics"], resolution=snapshot["resolution"],
                  distortion_model="equidistant" if wrist_fisheye else "radtan",
@@ -52,6 +52,8 @@ def _inputs(tmp_path, *, frame="table", gap=False, wrist_fisheye=False):
     cfg["desk_frame"].write_text("8 9 10 1 0 0 0\n")
     cfg["umi_mcap"] = tmp_path / "bag"
     with Ros2McapBagWriter(cfg["umi_mcap"]) as writer:
+        if recorded_source is not None:
+            writer.write_timestamp_source(recorded_source)
         for ms in range(0, 1001, 20):
             if gap and 300 <= ms <= 700:
                 continue
@@ -94,6 +96,7 @@ def test_load_inputs_ranks_all_registered_tags_and_applies_transform_once(tmp_pa
     np.testing.assert_allclose(umi[0]["T_parent_cam"], expected @ _matrix([0, .2, 0]), atol=1e-9)
     assert np.shape(umi[0]["corners"][0]) == (4, 2)
     assert umi_cam["model"] == "equidistant" and wrist_cam["model"] == "pinhole"
+    assert diagnostics["time_timestamp_source"] == "eof"
     assert "435000000" in json.dumps(diagnostics, allow_nan=False)
     (tmp_path / "wrist/R01/sample.json").write_text("broken fit sample")
     del cfg["umi_mcap"]
@@ -108,6 +111,54 @@ def test_load_inputs_refuses_tracking_gap_or_wrong_frame(tmp_path, options, erro
     """跟踪中断不可跨越，非桌面系输入不可沿用桌面坐标。"""
     with pytest.raises(ValueError, match=error):
         load_inputs(_inputs(tmp_path, **options), tmp_path, "solve")
+
+
+@pytest.mark.parametrize(
+    ("bad_time", "error"),
+    [
+        ({"capture_backend": "opencv", "offset_s": .015}, "OpenCV"),
+        ({"capture_backend": "opencv", "timestamp_source": "eof", "offset_s": .015}, "OpenCV"),
+        ({"offset_s": .015}, "取戳来源"),
+        ({"acceptance": "external", "offset_s": .015}, "--timestamp-source"),
+        ({"capture_backend": "v4l2", "timestamp_source": "invalid", "offset_s": .015}, "取戳来源"),
+        (None, "缺少时间标定"),
+        ({"capture_backend": "v4l2", "timestamp_source": "eof", "offset_s": float("nan")}, "offset_s"),
+    ],
+)
+def test_load_inputs_refuses_non_v4l2_or_untagged_umi_time(tmp_path, bad_time, error):
+    """桌面求解阶段必须拒绝 OpenCV 用户态偏移和缺少 V4L2 取戳来源的 UMI 时间标定。"""
+    cfg = _inputs(tmp_path)
+    snapshot = yaml.safe_load(cfg["umi_calibration"].read_text())
+    snapshot["time"] = bad_time
+    cfg["umi_calibration"].write_text(yaml.safe_dump(snapshot))
+    with pytest.raises(ValueError, match=error):
+        load_inputs(cfg, tmp_path, "solve")
+
+
+@pytest.mark.parametrize("recorded_source, error", [("soe", "soe.*eof"), (None, "缺少.*取戳点")])
+def test_solve_rejects_mismatched_or_missing_recorded_source(tmp_path, recorded_source, error):
+    """直接读取单个 MCAP 时也必须按其内嵌取戳点核对标定。"""
+    cfg = _inputs(tmp_path, recorded_source=recorded_source)
+    cfg["umi_mcap"] = mcap_files(cfg["umi_mcap"])[0]
+    with pytest.raises(ValueError, match=error):
+        load_inputs(cfg, tmp_path, "solve")
+
+
+def test_solve_checks_source_in_later_image_shards(tmp_path):
+    """首片与标定一致时，后续图像分片仍须单独核对取戳点。"""
+    cfg = _inputs(tmp_path)
+    root = cfg["umi_mcap"]
+    with Ros2McapBagWriter(tmp_path / "second") as writer:
+        writer.write_timestamp_source("soe")
+        writer.write_compressed_image(480_000_000, "camera", _image(0))
+    first, = mcap_files(root)
+    second = writer.mcap_path.rename(root / "bag_1.mcap")
+    manifest = root / "metadata.yaml"
+    metadata = yaml.safe_load(manifest.read_text())
+    metadata["rosbag2_bagfile_information"]["relative_file_paths"] = [first.name, second.name]
+    manifest.write_text(yaml.safe_dump(metadata))
+    with pytest.raises(ValueError, match=r"bag_1\.mcap.*soe.*eof"):
+        load_inputs(cfg, tmp_path, "solve")
 
 
 def test_legacy_wrist_observations_can_verify_with_new_configuration(tmp_path):
@@ -178,6 +229,7 @@ def test_stationary_view_groups_select_sharp_tag_once_and_skip_motion(tmp_path):
     gray = cv2.imdecode(np.frombuffer(sharp, np.uint8), cv2.IMREAD_GRAYSCALE)
     blurred = cv2.imencode(".jpg", cv2.GaussianBlur(gray, (11, 11), 1.8))[1].tobytes()
     with Ros2McapBagWriter(cfg["umi_mcap"], overwrite=True) as writer:
+        writer.write_timestamp_source("eof")
         for ms in range(0, 2001, 20):
             x = np.clip((ms - 800) / 400, 0, 1) * .15
             writer.write_pose_stamped(ms * 10**6, "table", [x, 0, 0, 0, 0, 0, 1])

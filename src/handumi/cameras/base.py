@@ -8,6 +8,10 @@ from dataclasses import dataclass
 import numpy as np
 
 
+class CameraFrameUnavailable(TimeoutError):
+    """相机尚未产生任何可供采集的真实帧。"""
+
+
 @dataclass(frozen=True)
 class CameraSample:
     """One camera frame timestamped on the workstation monotonic clock."""

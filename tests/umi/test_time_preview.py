@@ -77,6 +77,8 @@ def test_board_detection_preserves_observation_mapping(monkeypatch):
 
 def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     """预览与检测使用同帧数据，失败帧不保留旧结果，且不改变采集结果。"""
+    import cv2
+
     clock = [0.0]
     monkeypatch.setattr(
         calibrate_umi,
@@ -86,56 +88,52 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
         ),
     )
-    source_images = []
     closed = []
 
     class Camera:
-        """依次提供四个具有独立像素标识的相机帧。"""
+        """依次提供四个具有独立编码字节的 V4L2 MJPEG 相机帧。"""
 
-        def __init__(self):
+        def __init__(self, *args):
             """重置帧序列。"""
             self.sequences = iter([2, 3, 4, 6])
-
-        def sample_at(self):
-            """提供帧序号、时间戳和图像。"""
-            sequence = next(self.sequences)
-            image = np.full((120, 640, 3), sequence, np.uint8)
-            source_images.append(image)
-            return SimpleNamespace(
-                image=image, sequence=sequence, capture_time_ns=sequence * 10**9
-            )
-
-    class Devices:
-        """模拟与预览共享的相机和 Tracker。"""
-
-        def __init__(self, snapshot):
-            """构造单个相机以及一条定位记录。"""
-            self.camera = Camera()
-            self.tracker = SimpleNamespace(
-                _lock=threading.Lock(),
-                _history=[
-                    SimpleNamespace(
-                        pc_monotonic_ns=100,
-                        right_controller_pose=np.array([0, 0, 0, 0, 0, 0, 1]),
-                        right_tracked=True,
-                    )
-                ],
-            )
+            self.timestamp_source = "eof"
 
         def __enter__(self):
-            """返回已连接设备。"""
             return self
 
         def __exit__(self, *args):
-            """记录设备释放。"""
             closed.append(True)
+
+        def read(self):
+            """提供帧序号、驱动时间戳和 JPEG 字节。"""
+            sequence = next(self.sequences)
+            clock[0] += 0.005
+            image = np.full((120, 640, 3), sequence * 40, np.uint8)
+            ok, encoded = cv2.imencode(".jpg", image)
+            assert ok
+            return SimpleNamespace(
+                jpeg=encoded.tobytes(), sequence=sequence, capture_time_ns=sequence * 10**9
+            )
+
+    tracker = SimpleNamespace(
+        start=lambda: None,
+        stop=lambda: None,
+        _lock=threading.Lock(),
+        _history=[
+            SimpleNamespace(
+                pc_monotonic_ns=100,
+                right_controller_pose=np.array([0, 0, 0, 0, 0, 0, 1]),
+                right_tracked=True,
+            )
+        ],
+    )
 
     marker = np.array([[20, 75], [40, 75], [40, 95], [20, 95]], np.float32)
     observation = (np.zeros((24, 3)), np.zeros((24, 2)), np.eye(4))
 
     def detect(image, matrix, distortion):
         """只在序号 4 的帧返回可用于标定的观测。"""
-        sequence = int(image[0, 0, 0])
+        sequence = round(int(image[0, 0, 0]) / 40)
         markers = [(sequence, marker)] if sequence != 6 else []
         return (observation if sequence == 4 else None), markers
 
@@ -144,7 +142,7 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
 
     def render(image, markers, accepted, frame_count, remaining):
         """记录帧与检测结果的对应关系，再绘制真实预览。"""
-        events.append((int(image[0, 0, 0]), len(markers), accepted, frame_count))
+        events.append((round(int(image[0, 0, 0]) / 40), len(markers), accepted, frame_count))
         return original_preview(image, markers, accepted, frame_count, remaining)
 
     class EncodedImage:
@@ -175,10 +173,15 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     )
     monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", lambda **kwargs: (proc, 9877))
     monkeypatch.setitem(sys.modules, "rerun", viewer)
-    monkeypatch.setattr(calibrate_umi, "NativeUmi", Devices)
+    monkeypatch.setattr(calibrate_umi, "V4L2MjpegCamera", Camera)
+    monkeypatch.setattr(calibrate_umi, "make_umi_tracker", lambda *a, **k: tracker)
     monkeypatch.setattr(calibrate_umi, "detect_board_details", detect)
     monkeypatch.setattr(calibrate_umi, "board_preview", render)
     snapshot = {
+        "camera_device": 0,
+        "resolution": [640, 120],
+        "fps": 30,
+        "fourcc": "MJPG",
         "intrinsics": [1, 1, 0, 0],
         "distortion": [0] * 4,
     }
@@ -188,17 +191,14 @@ def test_collect_preview_matches_sampling_and_closes(monkeypatch):
     assert timestamps == [2, 4, 6]
     assert len(logs) == 3 and all(path == "calibration/camera" for path, _ in logs)
     assert initialized and disconnected and terminated and closed
-    assert all(
-        np.all(image == sequence)
-        for image, sequence in zip(source_images, [2, 3, 4, 6])
-    )
-    assert np.any(logs[0][1] != 2)
+    assert np.any(logs[0][1] != 80)
 
     clock[0] = 0.0
     events.clear()
     plain_data = calibrate_umi.collect(snapshot, 0.016, preview=False)
     assert plain_data == preview_data
     assert preview_data["camera_times"] == [4.0]
+    assert preview_data["timestamp_source"] == "eof"
     assert not events
     assert len(initialized) == len(disconnected) == len(terminated) == 1
     assert len(closed) == 2
@@ -220,11 +220,11 @@ def test_preview_disconnects_when_device_open_fails(monkeypatch):
     monkeypatch.setattr(rerun_viewer, "spawn_managed_viewer", lambda **kwargs: (proc, 9877))
     monkeypatch.setitem(sys.modules, "rerun", viewer)
 
-    class BrokenDevices:
-        """模拟打开设备失败。"""
+    class BrokenCamera:
+        """模拟打开 V4L2 相机失败。"""
 
-        def __init__(self, snapshot):
-            """接收设备快照。"""
+        def __init__(self, *args):
+            """接收设备参数。"""
 
         def __enter__(self):
             """报告设备不可用。"""
@@ -233,10 +233,18 @@ def test_preview_disconnects_when_device_open_fails(monkeypatch):
         def __exit__(self, *args):
             """提供上下文管理接口。"""
 
-    monkeypatch.setattr(calibrate_umi, "NativeUmi", BrokenDevices)
+    monkeypatch.setattr(calibrate_umi, "V4L2MjpegCamera", BrokenCamera)
     with pytest.raises(RuntimeError, match="camera unavailable"):
         calibrate_umi.collect(
-            {"intrinsics": [1, 1, 0, 0], "distortion": [0] * 4}, 1
+            {
+                "camera_device": 0,
+                "resolution": [640, 480],
+                "fps": 30,
+                "fourcc": "MJPG",
+                "intrinsics": [1, 1, 0, 0],
+                "distortion": [0] * 4,
+            },
+            1,
         )
     assert disconnected == [True]
     assert terminated == [True]
@@ -248,6 +256,8 @@ def test_time_command_no_preview_and_offline(monkeypatch, tmp_path, offline):
     calibration = tmp_path / "calibration.yaml"
     calibration.write_text(yaml.safe_dump({"schema": "umi_calibration_v1"}))
     data = {
+        "capture_backend": "v4l2",
+        "timestamp_source": "soe",
         "camera_times": [],
         "observations": [],
         "tracker_times": [],
@@ -261,9 +271,9 @@ def test_time_command_no_preview_and_offline(monkeypatch, tmp_path, offline):
     monkeypatch.setattr(
         calibrate_umi,
         "collect",
-        lambda snapshot, duration, *, preview: calls.append(preview) or data,
+        lambda snapshot, duration, *, preview, **kwargs: calls.append(preview) or data,
     )
-    monkeypatch.setattr(calibrate_umi, "solve_time", lambda *args: {"accepted": True})
+    monkeypatch.setattr(calibrate_umi, "solve_time", lambda *args: {"offset_s": -0.01})
     args = ["time", "--calibration", str(calibration)]
     if offline:
         args.extend(["--input", str(observations_file)])
@@ -271,4 +281,7 @@ def test_time_command_no_preview_and_offline(monkeypatch, tmp_path, offline):
         args.append("--no-preview")
     calibrate_umi.main(args)
     assert calls == ([] if offline else [False])
-    assert yaml.safe_load(calibration.read_text())["time"]["accepted"]
+    saved_time = yaml.safe_load(calibration.read_text())["time"]
+    assert saved_time["offset_s"] == -0.01
+    assert saved_time["capture_backend"] == "v4l2"
+    assert saved_time["timestamp_source"] == "soe"
