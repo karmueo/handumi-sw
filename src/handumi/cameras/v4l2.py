@@ -233,7 +233,7 @@ class V4L2MjpegCameraDevice(CameraDevice):
         self._timestamp_source: str | None = None
         self._state = "closed"
         self._error: BaseException | None = None
-        self._decoded_cache: tuple[int, CameraSample] | None = None
+        self._decoded_cache: CameraSample | None = None
 
     @property
     def output_width(self) -> int:
@@ -318,13 +318,17 @@ class V4L2MjpegCameraDevice(CameraDevice):
                     self._error = exc
                     self._state = "error"
 
+    def _check_readable_locked(self) -> None:
+        """在持锁时检查采集状态，优先报告后台线程错误。"""
+        if self._error is not None:
+            raise RuntimeError(f"V4L2 相机采集线程失败：{self._error}") from self._error
+        if self._stop.is_set() or (self._state == "closed" and self._camera is None):
+            raise RuntimeError("V4L2 camera is not connected.")
+
     def samples_since(self, after_sequence: int = 0) -> list[V4L2CameraSample]:
         """返回序号大于 ``after_sequence`` 的原始样本；若未连接或后台出错则抛异常。"""
         with self._lock:
-            if self._error is not None:
-                raise RuntimeError(f"V4L2 相机采集线程失败：{self._error}") from self._error
-            if self._stop.is_set() or (self._state == "closed" and self._camera is None):
-                raise RuntimeError("V4L2 camera is not connected.")
+            self._check_readable_locked()
             return [sample for sample in self._samples if sample.sequence > after_sequence]
 
     def sample_at(
@@ -340,15 +344,8 @@ class V4L2MjpegCameraDevice(CameraDevice):
         deadline = time.monotonic() + (default_wait if timeout_s is None else float(timeout_s))
         while True:
             with self._lock:
-                error = self._error
+                self._check_readable_locked()
                 samples = tuple(self._samples)
-                state = self._state
-                stopped = self._stop.is_set()
-                camera = self._camera
-            if error is not None:
-                raise RuntimeError(f"V4L2 相机采集线程失败：{error}") from error
-            if stopped or (state == "closed" and camera is None):
-                raise RuntimeError("V4L2 camera is not connected.")
             if samples:
                 break
             if time.monotonic() >= deadline:
@@ -368,8 +365,8 @@ class V4L2MjpegCameraDevice(CameraDevice):
         )
         with self._lock:
             cached = self._decoded_cache
-            if cached is not None and cached[0] == chosen.sequence:
-                return cached[1]
+            if cached is not None and cached.sequence == chosen.sequence:
+                return cached
         bgr = cv2.imdecode(np.frombuffer(chosen.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"无法解码 V4L2 相机帧 {chosen.driver_sequence}")
@@ -380,7 +377,7 @@ class V4L2MjpegCameraDevice(CameraDevice):
             sequence=chosen.sequence,
         )
         with self._lock:
-            self._decoded_cache = (chosen.sequence, decoded)
+            self._decoded_cache = decoded
         return decoded
 
     def async_read(self) -> np.ndarray:
