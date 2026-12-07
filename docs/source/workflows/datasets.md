@@ -194,8 +194,12 @@ names that cannot be confused with each other or with their source. Use `--outpu
 Conversion supports RM75B and Franka Panda. It uses the local table calibration
 and the target tool TCP calibration to compute a flange target from each recorded
 TCP position and orientation. It solves IK from the first recorded frame and
-checks every frame against the TCP error limits. Conversion stops on a
-recording-quality rejection and skips episodes that fail IK. Use `--episodes`
+checks every frame against the TCP error limits. Conversion skips episodes that fail loading, recording-quality checks, or IK.
+At completion, the terminal lists failed source episode indices and reasons.
+The output directory contains `meta/conversion_report.json`, including success
+index mappings and rejection metrics. Partial success exits with code `0`;
+when all episodes fail, only the report is written and the exit code is `1`.
+`--dry-run` does not write a report. Use `--episodes`
 to select source episodes.
 
 Conversion reuses matching complete replay caches. `--jobs` caps concurrent

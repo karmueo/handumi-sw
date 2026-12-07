@@ -1115,7 +1115,7 @@ def _write_converted_dataset_readme(
 
 
 def main() -> None:
-    """校验本机标定和录制数据，求解并写入标准关节数据集。"""
+    """校验本机标定，逐段转换合格数据并保存成功及失败报告。"""
     raw_argv = list(sys.argv[1:])
     show_advanced = "--help-advanced" in raw_argv
     raw_argv = [value for value in raw_argv if value != "--help-advanced"]
@@ -1223,6 +1223,7 @@ def main() -> None:
     from handumi.dataset.quality import EpisodeQualityConfig, validate_episode
 
     results = []
+    episode_reports: list[dict[str, Any]] = []
     quality_reports = []
     quality_config = None
     if not args.skip_quality_filter:
@@ -1249,6 +1250,10 @@ def main() -> None:
                 download_videos=True,
             )
         except Exception as exc:
+            episode_reports.append({
+                "source_episode_index": src_idx, "status": "failed",
+                "stage": "load", "reason": str(exc) or type(exc).__name__,
+            })
             print(f"  SKIP: failed to load — {exc}", file=sys.stderr)
             continue
 
@@ -1269,13 +1274,13 @@ def main() -> None:
                     if finding.severity == "reject"
                 )
 
-                raise SystemExit(
-                    f"[convert] episode {src_idx} fails recording quality ({reasons}).\n"
-                    "Review the recording before converting:\n"
-                    f"  handumi dataset qa {source_root}\n"
-                    f"  handumi dataset curate {source_root} "
-                    "--output <new_root> --exclude-rejected"
-                )
+                episode_reports.append({
+                    "source_episode_index": src_idx, "status": "failed",
+                    "stage": "quality", "reason": f"Recording quality rejected: {reasons}",
+                    "quality": report.to_dict(),
+                })
+                print(f"  SKIP: recording quality rejected — {reasons}", file=sys.stderr)
+                continue
 
         task = get_task(src_idx)
         try:
@@ -1287,24 +1292,41 @@ def main() -> None:
                 task=task,
             )
         except Exception as exc:
+            episode_reports.append({
+                "source_episode_index": src_idx, "status": "failed",
+                "stage": "conversion", "reason": str(exc) or type(exc).__name__,
+            })
             print(f"  SKIP: IK failed — {exc}", file=sys.stderr)
             continue
 
+        episode_reports.append({
+            "source_episode_index": src_idx, "status": "success",
+            "output_episode_index": len(results),
+        })
         results.append(result)
         print(
             f"  Done: {len(result.states)} frames, "
             f"task={result.task!r}"
         )
 
-    if not results:
-        print("No episodes processed successfully. Exiting.", file=sys.stderr)
-        sys.exit(1)
+    from handumi.scripts.conversion_report import print_report, write_report
 
     with _conversion_destination(output_root, debug=args.debug) as destination:
-        _write_conversion(
-            destination, output_repo_id, args=args, source_info=source_info,
-            results=results, quality_config=quality_config, quality_reports=quality_reports,
-        )
+        if results:
+            _write_conversion(
+                destination, output_repo_id, args=args, source_info=source_info,
+                results=results, quality_config=quality_config, quality_reports=quality_reports,
+            )
+        try:
+            report = write_report(
+                destination, source=args.repo_id, robot=args.embodiment,
+                output=output_root, episodes=episode_reports,
+            )
+        except OSError as exc:
+            raise SystemExit(f"Could not write conversion report: {exc}") from exc
+    print_report(report, output_root / "meta" / "conversion_report.json")
+    if not results:
+        raise SystemExit(1)
     print(f"Wrote {output_repo_id} to {output_root}")
 
     if args.push_to_hub:

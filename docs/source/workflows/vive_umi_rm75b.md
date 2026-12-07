@@ -339,7 +339,7 @@ GPU 单进程及四进程。每种方案默认预热一次、测量三次；
 handumi convert outputs/umi-demo --robot rm75b --output outputs/umi-joints-passed
 ```
 
-用 `--episodes 0,2,5` 指定源回合。录制质量不合格时转换会停止，可按 QA 汇总结果整理后重试。IK 失败的回合会打印原因并跳过。
+用 `--episodes 0,2,5` 指定源回合。读取、录制质量检查或 IK 转换失败时跳过该回合并继续。结束时终端统一列出失败的源回合编号、阶段和原因，完整报告保存于输出目录的 `meta/conversion_report.json`，包含成功回合的编号映射及质量拒绝指标。部分成功退出码为 `0`；全部失败仅保存报告并以 `1` 退出。`--dry-run` 不写报告。
 
 #### 在仿真中检查 IK 超差
 

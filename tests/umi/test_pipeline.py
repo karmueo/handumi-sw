@@ -438,21 +438,26 @@ def test_legacy_vive_dataset_without_tcp_column_reads_and_converts(
     assert obsolete.read_text(encoding="utf-8") == "invalid historical report"
 
 
-def test_convert_stops_on_recording_quality_failure(capture, tmp_path, conversion_calibrations):
-    """录制质量不合格时报告源回合，且不写入关节数据集。"""
+def test_convert_reports_recording_quality_failure(capture, tmp_path, conversion_calibrations):
+    """录制质量不合格时保存失败报告，且不写入关节数据。"""
     from handumi.scripts import cli
 
     rig, tool = conversion_calibrations
     output = tmp_path / "rejected-conversion"
     quality = tmp_path / "quality.yaml"
     quality.write_text("min_duration_s: 10\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match=r"episode 0 fails recording quality"):
+    with pytest.raises(SystemExit) as failure:
         cli.main([
             "convert", str(capture), "--output", str(output),
             "--rig-config", str(rig), "--robot-tcp-calibration", str(tool),
             "--quality-config", str(quality), "--no-solve-cache", "--jobs", "1",
         ])
-    assert not output.exists()
+    assert failure.value.code == 1
+    report = json.loads((output / "meta/conversion_report.json").read_text())
+    assert report["summary"] == {"total": 1, "succeeded": 0, "failed": 1}
+    assert report["episodes"][0]["stage"] == "quality"
+    assert "episode_too_short" in report["episodes"][0]["reason"]
+    assert not (output / "meta/info.json").exists()
 
 
 def test_real_new_dataset_passes_resume_contract(capture, table_setup):
