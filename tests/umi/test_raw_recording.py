@@ -312,17 +312,17 @@ def test_jetson_pipeline_checks_pipe_and_child_exit(tmp_path, monkeypatch, failu
     assert processes[0].poll() is not None
 
 
-def test_preview_contention_cannot_wait_on_viewer():
+def test_preview_contention_cannot_wait_on_viewer(tmp_path):
     """预览占住邮箱锁时，采集端立即跳过预览帧。"""
     from unittest.mock import Mock
 
     from handumi.cameras.v4l2 import MjpegFrame
     from handumi.scripts._umi_raw_preview import RawPreview
 
-    preview = RawPreview(64)
+    preview = RawPreview(64, output_dir=tmp_path, repo_id="local/test", task="test")
     preview._process = Mock()
     with preview._lock:
-        assert not preview.put(MjpegFrame(b"jpeg", 100, 0, 100), Mock(), True)
+        assert not preview.put(MjpegFrame(b"jpeg", 100, 0, 100), Mock(), True, saved_episodes=0)
     assert preview.dropped == 1
 
 
@@ -410,8 +410,9 @@ def test_vive_record_rejects_invalid_gripper_before_opening_camera(
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_record_loop_saves_same_packets_when_preview_is_blocked(tmp_path, blocked):
-    """模拟按键、驱动帧与 Tracker，阻塞预览时录制片段仍完整。"""
+@pytest.mark.parametrize("control_key", [" ", "\r", "\n"], ids=["space", "enter-cr", "enter-lf"])
+def test_record_loop_saves_same_packets_when_preview_is_blocked(tmp_path, blocked, control_key):
+    """空格或回车均可开始、保存，阻塞预览时录制片段仍完整。"""
     import time
     from contextlib import nullcontext
     from dataclasses import replace
@@ -442,8 +443,8 @@ def test_record_loop_saves_same_packets_when_preview_is_blocked(tmp_path, blocke
     tracker = SimpleNamespace(error=None, latest=lambda: sample, battery=lambda: None,
                               events_since=lambda after: [sample] if after < start else [])
     camera = SimpleNamespace(width=64, height=48, read=next_frame)
-    keys = iter((" ", "", "", "", "", " "))
-    preview = RawPreview(len(jpeg))
+    keys = iter((control_key, "", "", "", "", control_key))
+    preview = RawPreview(len(jpeg), output_dir=tmp_path, repo_id="local/test", task="test")
     preview._process = Mock()
     with preview._lock if blocked else nullcontext():
         _record_loop(tmp_path, SimpleNamespace(num_episodes=1, task="test"), camera,

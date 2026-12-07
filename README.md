@@ -817,7 +817,7 @@ handumi dataset convert-umi outputs/umi-demo-raw --output outputs/umi-demo \
   --gripper-max-gap-ms 500
 ```
 
-- 空格开始和保存，Esc 取消当前段或退出待录状态。Rerun 预览繁忙时会跳过预览帧，
+- 空格或回车开始和保存，Esc 取消当前段或退出待录状态。Rerun 预览繁忙时会跳过预览帧，
   `--no-preview` 可关闭窗口。
 - 原始目录保存未重新编码的 MJPEG AVI、相机时间与序号、Vive 追踪和标定快照。
   正常保存后终端显示该段的帧数和实测 FPS。缺帧、停流或写盘异常的片段会保留并标记。

@@ -46,8 +46,10 @@ def _record_loop(
     tracker: ViveTrackingProvider, offset_ns: int, read_key: Callable[[], str],
     preview: RawPreview | None, low_battery: int,
 ) -> None:
-    """轮询采样和键盘，后台封口期间持续消费相机及尾部追踪样本。"""
-    ids = [row["episode_index"] for row in load_episodes(root)]
+    """以空格或回车开始、保存，后台封口期间持续消费相机及尾部追踪样本。"""
+    episodes = load_episodes(root)
+    ids = [row["episode_index"] for row in episodes]
+    existing_saved = sum(row["status"] == "complete" for row in episodes)
     index = max(ids, default=-1) + 1
     pad_ns = abs(offset_ns) + 50_000_000
     saved = 0
@@ -67,7 +69,7 @@ def _record_loop(
         interrupted = True
 
     old_handler = signal.signal(signal.SIGINT, interrupt)
-    print("空格开始或保存，Esc 取消或退出。夹爪在离线转换时计算。", flush=True)
+    print("空格或回车开始或保存，Esc 取消或退出。夹爪在离线转换时计算。", flush=True)
     try:
         while True:
             frame = camera.read()
@@ -82,6 +84,8 @@ def _record_loop(
                     print(format_terminal_alert(alert), flush=True)
                 battery_check_at = now + 1_000_000_000
             key = read_key()
+            if key in ("\r", "\n"):
+                key = " "
             if interrupted:
                 key, interrupted = "\x03", False
             if episode is not None and episode.done.is_set():
@@ -147,7 +151,11 @@ def _record_loop(
                     if finish_at is not None and now >= finish_at:
                         episode.seal()
             if preview is not None and frame is not None:
-                preview.put(frame, tracker, episode is not None and finish_at is None)
+                preview.put(
+                    frame, tracker, episode is not None and finish_at is None,
+                    saved_episodes=existing_saved + saved,
+                    saving=episode is not None and finish_at is not None,
+                )
     except BaseException as error:
         if episode is not None:
             episode.seal(str(error) or type(error).__name__)
@@ -245,7 +253,10 @@ def main(argv: list[str] | None = None) -> None:
 
                 try:
                     base = _load_table_from_robot_base(args.rig_config or DEFAULT_RIG_CONFIG) if desk_frame else None
-                    preview = stack.enter_context(RawPreview(camera.buffer_capacity, table_from_robot_base=base))
+                    preview = stack.enter_context(RawPreview(
+                        camera.buffer_capacity, output_dir=root, repo_id=args.repo_id, task=args.task,
+                        low_battery_percent=low_battery, table_from_robot_base=base,
+                    ))
                 except OSError as error:
                     print(f"Rerun 预览未能启动：{error}", flush=True)
             _record_loop(root, args, camera, tracker, offset_ns, read_key, preview, low_battery)
