@@ -210,6 +210,7 @@ def write_analysis_report(path: str | Path, report: dict[str, Any]) -> Path:
 
 
 def write_analysis_markdown(path: str | Path, report: dict[str, Any]) -> Path:
+    """将中文分析报告以 UTF-8 写入文件，并创建所需的父目录。"""
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_analysis_markdown(report), encoding="utf-8")
@@ -217,28 +218,49 @@ def write_analysis_markdown(path: str | Path, report: dict[str, Any]) -> Path:
 
 
 def render_analysis_markdown(report: dict[str, Any]) -> str:
-    """Render the machine-readable analysis as a compact human review report."""
+    """将机器可读分析渲染为中文复核报告，不修改原始报告。"""
+    # 仅转换展示文案，保留 JSON 中的状态和问题代码供后续整理使用。
+    status_labels = {"accepted": "通过", "outlier": "待复核", "rejected": "拒绝"}
+    finding_labels = {
+        "duration_iqr_outlier": "回合时长超出四分位距判定范围",
+        "quality_report_rejection": "质量报告判定拒绝",
+        "reversed_demonstration": "示教方向反转",
+        "invalid_state_shape": "状态数据形状无效",
+        "episode_too_short": "回合时长低于最小要求",
+        "non_finite_state": "状态包含非有限值",
+        "tracking_quality_fraction": "追踪异常占比超限",
+        "sensor_health_fraction": "传感器异常占比超限",
+        "sensor_sync_fraction": "传感器同步误差超限占比过高",
+        "source_timestamp_freeze": "数据源时间戳长时间未更新",
+        "invalid_quaternion": "姿态四元数无效",
+        "translation_jump": "平移速度超限",
+        "rotation_jump": "单帧旋转角度超限",
+        "single_side_pose_freeze": "单侧位姿长时间冻结",
+        "full_pose_freeze": "所有启用侧的位姿长时间冻结",
+        "invalid_gripper": "夹爪测量无效",
+        "aperture_freeze": "所有启用侧的夹爪开度持续不变",
+    }
     dataset = report["dataset"]
     summary = report["summary"]
     duration = summary["duration_seconds"]
     lines = [
-        "# HandUMI Dataset Analysis",
+        "# HandUMI 数据集分析报告",
         "",
-        f"- Dataset: `{dataset['repo_id']}`",
-        f"- Episodes: **{dataset['total_episodes']}**",
-        f"- Frames: **{dataset['total_frames']}**",
-        f"- FPS: **{dataset['fps']:g}**",
+        f"- 数据集： `{dataset['repo_id']}`",
+        f"- 回合数： **{dataset['total_episodes']}**",
+        f"- 总帧数： **{dataset['total_frames']}**",
+        f"- 帧率（FPS）： **{dataset['fps']:g}**",
         (
-            f"- Duration mean/min/max: **{duration['mean']:.2f}s / "
+            f"- 时长均值／最短／最长： **{duration['mean']:.2f}s / "
             f"{duration['min']:.2f}s / {duration['max']:.2f}s**"
         ),
-        f"- Accepted: **{summary['accepted']}**",
-        f"- Review: **{summary['outliers_for_review']}**",
-        f"- Rejected by quality checks: **{summary['quality_rejected']}**",
+        f"- 通过： **{summary['accepted']}**",
+        f"- 待复核： **{summary['outliers_for_review']}**",
+        f"- 质量检查拒绝： **{summary['quality_rejected']}**",
         "",
-        "## Episode duration histogram",
+        "## 回合时长直方图",
         "",
-        "| From (s) | To (s) | Episodes |",
+        "| 起始（秒） | 结束（秒） | 回合数 |",
         "|---:|---:|---:|",
     ]
     for item in summary["histogram"]:
@@ -250,48 +272,50 @@ def render_analysis_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Duration extremes",
+            "## 时长极值",
             "",
-            "| Tail | Source episode | Duration (s) | Status |",
+            "| 分类 | 源回合索引 | 时长（秒） | 状态 |",
             "|---|---:|---:|---|",
         ]
     )
-    for tail, items in (("shortest", shortest), ("longest", longest)):
+    for tail, items in (("最短", shortest), ("最长", longest)):
         for item in items:
             lines.append(
                 f"| {tail} | {item['source_episode_index']} | "
-                f"{item['duration_s']:.2f} | {item['status']} |"
+                f"{item['duration_s']:.2f} | {status_labels.get(item['status'], item['status'])} |"
             )
     lines.extend(
         [
             "",
-            "## Episodes requiring attention",
+            "## 需要关注的回合",
             "",
-            "| Source episode | Duration (s) | Status | Findings |",
+            "| 源回合索引 | 时长（秒） | 状态 | 问题原因 |",
             "|---:|---:|---|---|",
         ]
     )
     attention = [item for item in report["episodes"] if item["status"] != "accepted"]
     if attention:
         for item in attention:
-            codes = ", ".join(finding["code"] for finding in item["findings"])
+            codes = "；".join(
+                f"{finding_labels.get(finding['code'], '未知问题')}（{finding['code']}）"
+                for finding in item["findings"]
+            )
             lines.append(
                 f"| {item['source_episode_index']} | {item['duration_s']:.2f} | "
-                f"{item['status']} | {codes} |"
+                f"{status_labels.get(item['status'], item['status'])} | {codes} |"
             )
     else:
-        lines.append("| — | — | — | No findings |")
+        lines.append("| — | — | — | 未发现问题 |")
     lines.extend(
         [
             "",
-            "## Human confirmation required",
+            "## 需要人工确认",
             "",
-            f"- Automatic review candidates: `{report['candidates_for_review']}`",
+            f"- 自动标记的待复核回合： `{report['candidates_for_review']}`",
             "",
             (
-                "The report never removes episodes automatically. Review the histogram, "
-                "episode findings, and duration extremes, then pass the confirmed source "
-                "indices explicitly to `handumi dataset curate --exclude`."
+                "本报告不会自动删除回合。请查看时长直方图、问题原因和时长极值，"
+                "人工确认后，通过 `handumi dataset curate --exclude` 显式指定要排除的源回合索引。"
             ),
             "",
         ]
