@@ -99,6 +99,14 @@ class RawPreview:
         return True
 
 
+def _status_heading(text: str) -> str:
+    """合并换行并转义 Markdown 控制字符，将状态行格式化为一级标题。"""
+    text = " ".join(text.splitlines())
+    for char in "\\`*_{}[]<>()#!|":
+        text = text.replace(char, "\\" + char)
+    return f"# {text}"
+
+
 def capture_status_markdown(
     *, phase: int, tracked: bool, connected: bool, pose_valid: bool,
     battery: TrackerBatteryStatus, saved_episodes: int, capture_fps: float | None,
@@ -126,15 +134,7 @@ def capture_status_markdown(
         f"task：{task}",
     ]
     # TextDocument 不提供字号参数，使用一级标题将每行放大到约两倍正文大小。
-    # 转义配置内容，避免任务或目录中的 Markdown 字符改变面板格式。
-    def escape(text: str) -> str:
-        """把多行配置和 Markdown 控制字符转换成可直接显示的文字。"""
-        text = " ".join(text.splitlines())
-        for char in "\\`*_{}[]<>()#!|":
-            text = text.replace(char, "\\" + char)
-        return text
-
-    return "\n\n".join(f"# {escape(line)}" for line in lines)
+    return "\n\n".join(_status_heading(line) for line in lines)
 
 
 def _preview_worker(
@@ -160,20 +160,21 @@ def _preview_worker(
                 fields[0] = 0
             sample = replace(ControllerPairSample.empty("vive"), right_tracked=bool(tracked),
                              right_device_controller_pose=transform)
+            status_markdown = capture_status_markdown(
+                phase=phase, tracked=bool(tracked), connected=bool(connected),
+                pose_valid=bool(pose_valid),
+                battery=TrackerBatteryStatus(
+                    percent=None if percent < 0 else percent,
+                    charging=None if charging < 0 else bool(charging),
+                ),
+                saved_episodes=saved_episodes,
+                capture_fps=None if capture_millifps < 0 else capture_millifps / 1000,
+                output_dir=output_dir, repo_id=repo_id, task=task,
+                low_battery_percent=low_battery_percent,
+            )
             viewer.log_frame(
                 stamp_ns=stamp, image=None, pose_sample=sample, jpeg_bytes=frame,
-                status_markdown=capture_status_markdown(
-                    phase=phase, tracked=bool(tracked), connected=bool(connected),
-                    pose_valid=bool(pose_valid),
-                    battery=TrackerBatteryStatus(
-                        percent=None if percent < 0 else percent,
-                        charging=None if charging < 0 else bool(charging),
-                    ),
-                    saved_episodes=saved_episodes,
-                    capture_fps=None if capture_millifps < 0 else capture_millifps / 1000,
-                    output_dir=output_dir, repo_id=repo_id, task=task,
-                    low_battery_percent=low_battery_percent,
-                ),
+                status_markdown=status_markdown,
             )
     finally:
         viewer.disconnect()
