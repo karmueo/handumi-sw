@@ -13,9 +13,11 @@ import numpy as np
 import pytest
 
 from handumi.dataset.canonical import (
+    canonical_gripper_mode,
     canonical_joint_layout,
     canonicalize_joint_trajectory,
     expand_canonical_trajectory,
+    resolve_canonical_layout,
 )
 from handumi.robots.registry import load_embodiment
 
@@ -133,42 +135,49 @@ def test_independent_opening_override_restores_fingers(runtime) -> None:
                 np.testing.assert_allclose(default_normalized[:, side_index], 1.0)
 
 
-def test_rm75b_keeps_seven_axis_layout_and_uses_independent_openings() -> None:
-    """RM75B 规范列保持七轴，独立 normalized 列负责驱动模型双指。"""
+def test_rm75b_uses_eight_dim_normalized_layout_and_supports_legacy_seven_axis() -> None:
+    """RM75B 规范列为七轴加右侧归一化开度，同时支持显式七轴旧布局回放。"""
     runtime = load_embodiment("rm75b")
     layout = canonical_joint_layout(runtime)
-    assert layout.size == 7
-    assert layout.names == [f"joint{index}.pos" for index in range(1, 8)]
-    assert all(side is None for side in layout.gripper_sides)
-    old = np.tile(runtime.home_q()[:7], (3, 1)).astype(np.float32)
-    qpos, normalized = expand_canonical_trajectory(old, runtime=runtime)
-    np.testing.assert_array_equal(qpos[:, :7], old)
-    np.testing.assert_allclose(
-        qpos[:, 7:], np.tile(runtime.home_q()[7:], (3, 1)), atol=1e-7
-    )
-    np.testing.assert_allclose(normalized[:, 1], 1.0, atol=1e-7)
+    assert layout.size == 8
+    assert layout.names == [f"joint{index}.pos" for index in range(1, 8)] + [
+        "right_gripper.normalized"
+    ]
+    assert layout.gripper_sides == [None] * 7 + ["right"]
+    assert layout.gripper_modes == [None] * 7 + ["normalized"]
 
+    arm = np.tile(runtime.home_q()[:7], (3, 1)).astype(np.float32)
     openings = np.asarray([[1.0, 1.0], [0.5, 0.5], [0.0, 0.0]], dtype=np.float32)
+    canonical_8 = np.column_stack([arm, openings[:, 1]]).astype(np.float32)
     restored, restored_normalized = expand_canonical_trajectory(
-        old, runtime=runtime, gripper_normalized=openings
+        canonical_8, runtime=runtime
     )
-    np.testing.assert_allclose(restored_normalized, openings, atol=1e-7)
+    np.testing.assert_array_equal(restored[:, :7], arm)
+    np.testing.assert_allclose(restored_normalized[:, 1], openings[:, 1], atol=1e-7)
     expected_travel = 0.018134 * (1.0 - openings[:, 1])
-    np.testing.assert_allclose(
-        restored[:, 7], expected_travel, atol=1e-7
-    )
-    np.testing.assert_allclose(
-        restored[:, 8], expected_travel, atol=1e-7
-    )
-    canonical = canonicalize_joint_trajectory(
+    np.testing.assert_allclose(restored[:, 7], expected_travel, atol=1e-7)
+    np.testing.assert_allclose(restored[:, 8], expected_travel, atol=1e-7)
+    repacked = canonicalize_joint_trajectory(
         restored, runtime=runtime, gripper_normalized=openings
     )
-    assert canonical.shape == (3, 7)
-    np.testing.assert_array_equal(canonical, old)
+    assert repacked.shape == (3, 8)
+    np.testing.assert_allclose(repacked, canonical_8, atol=1e-7)
+
+    # 显式使用无夹爪列布局可兼容历史七轴数据。
+    legacy_layout = canonical_joint_layout(runtime, gripper_mode="none")
+    assert legacy_layout.size == 7
+    qpos_legacy, norm_legacy = expand_canonical_trajectory(
+        arm, runtime=runtime, layout=legacy_layout
+    )
+    np.testing.assert_array_equal(qpos_legacy[:, :7], arm)
+    np.testing.assert_allclose(
+        qpos_legacy[:, 7:], np.tile(runtime.home_q()[7:], (3, 1)), atol=1e-7
+    )
+    np.testing.assert_allclose(norm_legacy[:, 1], 1.0, atol=1e-7)
 
 
 def test_no_width_layout_preserves_non_open_home() -> None:
-    """无宽度列时保留 home 的真实夹指位置，并如实报告其开度。"""
+    """无夹爪列时保留 home 的真实夹指位置，并如实报告其开度。"""
     runtime = load_embodiment("rm75b")
     home = runtime.config.home_q.copy()
     home[7:] = [0.006, 0.003]
@@ -178,6 +187,7 @@ def test_no_width_layout_preserves_non_open_home() -> None:
             runtime.config,
             home_q=home,
             home_poses={runtime.config.default_home_pose: home},
+            canonical_gripper_column="none",
         ),
     )
     canonical = np.tile(home[:7], (2, 1)).astype(np.float32)
@@ -196,3 +206,57 @@ def test_expansion_rejects_a_foreign_layout(runtime) -> None:
     wrong = np.zeros((4, layout.size + 1), dtype=np.float32)
     with pytest.raises(ValueError, match="canonical columns"):
         expand_canonical_trajectory(wrong, runtime=runtime)
+
+
+def test_replacing_canonical_gripper_column_syncs_legacy_flag() -> None:
+    """仅修改 canonical_gripper_column 即可生效，且旧布尔属性同步更新。"""
+    runtime = load_embodiment("rm75b")
+    assert runtime.config.canonical_gripper_width_column is False
+    width_cfg = replace(runtime.config, canonical_gripper_column="width_m")
+    assert width_cfg.canonical_gripper_width_column is True
+    width_runtime = replace(runtime, config=width_cfg)
+    assert canonical_gripper_mode(width_runtime) == "width_m"
+    assert canonical_joint_layout(width_runtime).names[-1] == "right_gripper.width_m"
+
+
+def test_canonical_gripper_mode_rejects_invalid_values() -> None:
+    """非法夹爪列模式应显式抛出 ValueError。"""
+    runtime = load_embodiment("rm75b")
+    bad_runtime = replace(
+        runtime,
+        config=replace(runtime.config, canonical_gripper_column="invalid"),
+    )
+    with pytest.raises(ValueError, match="Unsupported canonical_gripper_column"):
+        canonical_gripper_mode(bad_runtime)
+    with pytest.raises(ValueError, match="Unsupported canonical gripper mode"):
+        canonical_joint_layout(runtime, gripper_mode="invalid")
+
+
+def test_resolve_canonical_layout_checks_recorded_names() -> None:
+    """同维或七轴数据若声明了列名，应核对夹爪模式并拒绝不匹配的列名。"""
+    runtime = load_embodiment("rm75b")
+    eight_col = np.zeros((2, 8), dtype=np.float32)
+    width_names = [f"joint{i}.pos" for i in range(1, 8)] + ["right_gripper.width_m"]
+    width_layout = resolve_canonical_layout(
+        runtime,
+        eight_col,
+        {"features": {"observation.state": {"names": width_names}}},
+    )
+    assert width_layout.gripper_modes[-1] == "width_m"
+
+    wrong_eight_names = [f"joint{i}.pos" for i in range(1, 8)] + ["other.pos"]
+    with pytest.raises(ValueError, match="do not match canonical layout"):
+        resolve_canonical_layout(
+            runtime,
+            eight_col,
+            {"features": {"observation.state": {"names": wrong_eight_names}}},
+        )
+
+    seven_col = np.zeros((2, 7), dtype=np.float32)
+    wrong_seven_names = [f"other{i}.pos" for i in range(1, 8)]
+    with pytest.raises(ValueError, match="Expected 8 joint columns"):
+        resolve_canonical_layout(
+            runtime,
+            seven_col,
+            {"features": {"observation.state": {"names": wrong_seven_names}}},
+        )

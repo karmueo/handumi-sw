@@ -129,3 +129,50 @@ def test_distribution_rejects_missing_episodes(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Joint data is incomplete"):
         initial_distribution(root)
+
+
+def test_distribution_reports_normalized_gripper_units_for_rm75b(tmp_path: Path) -> None:
+    """RM75B 八维规范数据集的夹爪列应标记为 normalized 且不按米制宽度缩放。"""
+    runtime = load_embodiment("rm75b")
+    layout = canonical_joint_layout(runtime)
+    assert layout.size == 8
+    root = tmp_path / "rm75b-joints"
+    starts = [
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5], dtype=np.float32),
+        np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+    ]
+    info = {
+        "robot_type": "rm75b",
+        "total_episodes": len(starts),
+        "features": {
+            "observation.state": {
+                "dtype": "float32",
+                "shape": [layout.size],
+                "names": layout.names,
+            }
+        },
+        "handumi": {
+            "state_layout": "yaml_arm_joints_plus_logical_gripper_normalized",
+            "target_robot": {"name": "rm75b"},
+        },
+    }
+    (root / "meta").mkdir(parents=True)
+    (root / "meta" / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    for episode, start in enumerate(starts):
+        path = root / "data" / "chunk-000" / f"file-{episode:03d}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "episode_index": [episode],
+                "frame_index": [0],
+                "observation.state": [start.tolist()],
+            }
+        ).to_parquet(path, index=False)
+
+    report = initial_distribution(root)
+
+    assert report["layout"]["units"] == ["rad"] * 7 + ["normalized"]
+    assert report["distribution"]["mean"][-1] == pytest.approx(0.5)
+    assert report["recommended"]["nearest_to_mean"]["episode_index"] == 1
+    assert report["recommended"]["nearest_to_mean"]["distance_to_mean"] == pytest.approx(0.0)

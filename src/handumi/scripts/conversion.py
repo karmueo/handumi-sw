@@ -29,10 +29,15 @@ from handumi.calibration.control_tcp import (
 )
 from handumi.calibration.deployment import deployment_calibration_metadata
 from handumi.config import DEFAULT_RIG_CONFIG
-from handumi.dataset.canonical import canonical_joint_layout, canonicalize_joint_trajectory
+from handumi.dataset.canonical import (
+    canonical_gripper_mode,
+    canonical_joint_layout,
+    canonical_state_layout_name,
+    canonicalize_joint_trajectory,
+)
 from handumi.dataset.reader import dataset_root_from_repo_id, handumi_metadata
 from handumi.dataset.tabular import row_scalar
-from handumi.robots.registry import load_embodiment, robot_config_metadata
+from handumi.robots.registry import load_embodiment, load_robot_config, robot_config_metadata
 from handumi.scripts.replay import ik_debug
 from handumi.scripts.replay.joint_smoothing import JOINT_SMOOTHING_VERSION, smooth_rm75b_rollout
 from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOTS, check_local_tcp_input
@@ -1168,6 +1173,12 @@ def main() -> None:
         parser.error(str(exc))
     args.umi_v2 = source_info.get("handumi", {}).get("capture_schema") == "synchronized_sources_v2"
 
+    robot_cfg = load_robot_config(args.embodiment)
+    layout_summary = {
+        "normalized": "canonical (radians + normalized gripper [0, 1])",
+        "width_m": "canonical (radians + meters)",
+        "none": "canonical (radians only)",
+    }.get(robot_cfg.canonical_gripper_column, "canonical (radians + meters)")
     print(
         "Conversion plan\n"
         f"  Source: {source_root} ({source_repo_id})\n"
@@ -1177,7 +1188,7 @@ def main() -> None:
         f"  Base placement: {args.base_placement}\n"
         f"  Placement file: {args.deployment_selection.path}\n"
         f"  Episodes: {args.episodes or 'all'}\n"
-        "  Output layout: canonical (radians + meters)"
+        f"  Output layout: {layout_summary}"
     )
     if args.debug:
         print("  Debug: keep TCP precision failures for simulation")
@@ -1379,17 +1390,26 @@ def _write_conversion(
                 if any("joint_smoothing_accepted_frames" in report for report in args.ik_reports)
                 else {}
             ),
-            "state_layout": "yaml_arm_joints_plus_logical_gripper_width_m",
-            "gripper_representation": {
-                "type": "opening_width",
-                "unit": "m",
-                "max_width_m": float(runtime.config.gripper_max_width_m),
-                "source": (
-                    "recorded HandUMI width in meters"
-                    if runtime.config.replay_gripper_mode == "physical-width"
-                    else "recorded Feetech normalized"
-                ),
-            },
+            "state_layout": canonical_state_layout_name(runtime),
+            "gripper_representation": (
+                {
+                    "type": "normalized_opening",
+                    "unit": "normalized_0_1",
+                    "range": [0.0, 1.0],
+                    "source": "recorded normalized opening",
+                }
+                if canonical_gripper_mode(runtime) == "normalized"
+                else {
+                    "type": "opening_width",
+                    "unit": "m",
+                    "max_width_m": float(runtime.config.gripper_max_width_m),
+                    "source": (
+                        "recorded HandUMI width in meters"
+                        if runtime.config.replay_gripper_mode == "physical-width"
+                        else "recorded Feetech normalized"
+                    ),
+                }
+            ),
             "deployment_calibration": _deployment_calibration_metadata(args),
             "robot_tcp_calibration": (args.robot_tcp_selection.metadata()
                                       if getattr(args, "robot_tcp_selection", None) is not None else None),

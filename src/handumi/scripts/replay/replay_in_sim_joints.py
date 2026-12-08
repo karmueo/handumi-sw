@@ -39,6 +39,7 @@ from handumi.dataset.canonical import (
     canonical_joint_layout,
     expand_canonical_trajectory,
     is_canonical_state_layout,
+    resolve_canonical_layout,
 )
 from handumi.dataset.external_layouts import (
     EXTERNAL_LAYOUTS,
@@ -398,19 +399,39 @@ def source_episode_index(root: Path, episode: int) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_replay_layout(
+    runtime,
+    states: np.ndarray,
+    info: dict[str, Any],
+    *,
+    robot_name: str,
+):
+    """解析关节回放使用的规范布局，向后兼容旧的无夹爪列数据。"""
+    try:
+        return resolve_canonical_layout(
+            runtime, states, info, robot_name=robot_name
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
     """展开录制关节并执行正向运动学，按需对齐逐帧 TCP 诊断。"""
     info = args.dataset_info
     external = args.external_layout
     meta = handumi_metadata(info)
     runtime = load_embodiment(args.robot)
-    layout = canonical_joint_layout(runtime)
 
     states, actions, fps = load_joint_episode(args)
-    if states.ndim != 2 or states.shape[1] != layout.size:
+    layout = (
+        canonical_joint_layout(runtime)
+        if external is not None
+        else _resolve_replay_layout(runtime, states, info, robot_name=args.robot)
+    )
+    if external is not None and (states.ndim != 2 or states.shape[1] != external.size):
         width = states.shape[1] if states.ndim == 2 else states.shape
         raise SystemExit(
-            f"Expected {layout.size} joint columns for {args.robot}, got {width}. "
+            f"Expected {external.size} joint columns for {args.robot}, got {width}. "
             "The dataset was converted for a different embodiment."
         )
 
@@ -447,7 +468,7 @@ def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
     canonical = selected[frame_indices]
     if external is not None:
         canonical = to_canonical(canonical, layout=external, runtime=runtime)
-    # 独立开度列优先于规范列中的物理宽度，确保双指与录制开度逐帧一致。
+    # 独立开度列优先于规范列中的夹爪值，确保双指与录制开度逐帧一致。
     qpos, gripper_normalized = expand_canonical_trajectory(
         canonical,
         runtime=runtime,
@@ -456,6 +477,7 @@ def build_rollout(args: argparse.Namespace) -> dict[str, np.ndarray]:
             if recorded_openings is not None
             else None
         ),
+        layout=layout,
     )
     solver = runtime.solver_cls()
     tool_poses = _recorded_tool_poses(meta, runtime)
@@ -729,10 +751,14 @@ def verify_episode(args: argparse.Namespace) -> bool:
         )
         return False
 
+    layout = _resolve_replay_layout(
+        runtime, joint_array, args.dataset_info, robot_name=args.robot
+    )
     expanded, _ = expand_canonical_trajectory(
         joint_array,
         runtime=runtime,
         gripper_normalized=verification_openings,
+        layout=layout,
     )
     solver = runtime.solver_cls()
     left = np.empty((len(expanded), 7), dtype=np.float32)
@@ -774,7 +800,6 @@ def verify_episode(args: argparse.Namespace) -> bool:
         f"rot max={rotation_deg:.4f}deg (tol {args.verify_rotation_tolerance_deg:g})"
     )
 
-    layout = canonical_joint_layout(runtime)
     arm_indices = [
         index
         for index, side in zip(layout.indices, layout.gripper_sides, strict=True)

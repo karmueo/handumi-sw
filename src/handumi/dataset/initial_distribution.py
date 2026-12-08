@@ -2,8 +2,8 @@
 
 One first ``observation.state`` is sampled per episode, so every episode has
 the same weight regardless of its duration.  Results are expressed in
-HandUMI's canonical physical layout: arm joints in radians and logical
-gripper openings in meters.
+HandUMI's canonical layout: arm joints in radians and logical gripper openings
+in meters or normalized ``[0, 1]`` units according to the robot configuration.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ def initial_distribution(
     *,
     repo_id: str | None = None,
 ) -> dict[str, Any]:
-    """Return first-state statistics for a converted joint-level dataset."""
+    """统计已转换关节数据集中每个回合的第一帧，沿用规范布局的关节和夹爪单位。"""
     dataset_root = Path(root)
     info_path = dataset_root / "meta" / "info.json"
     if not info_path.is_file():
@@ -95,11 +95,17 @@ def initial_distribution(
     mean = values.mean(axis=0)
     median = np.median(values, axis=0)
     scale = np.ones(canonical_layout.size, dtype=np.float64)
-    gripper_columns: list[int] = []
-    for column, side in enumerate(canonical_layout.gripper_sides):
-        if side is not None:
-            gripper_columns.append(column)
-            scale[column] = max(float(runtime.config.gripper_max_width_m), 1e-9)
+    units = ["rad"] * canonical_layout.size
+    for column, (side, mode) in enumerate(
+        zip(canonical_layout.gripper_sides, canonical_layout.gripper_modes, strict=True)
+    ):
+        if side is None:
+            continue
+        if mode == "normalized":
+            units[column] = "normalized"
+            continue
+        units[column] = "m"
+        scale[column] = max(float(runtime.config.gripper_max_width_m), 1e-9)
     distances = np.sqrt(np.mean(np.square((values - mean) / scale), axis=1))
     nearest_row = int(np.argmin(distances))
 
@@ -120,10 +126,7 @@ def initial_distribution(
         "layout": {
             "representation": "handumi_canonical",
             "names": list(canonical_layout.names),
-            "units": [
-                "m" if column in gripper_columns else "rad"
-                for column in range(canonical_layout.size)
-            ],
+            "units": units,
         },
         "distribution": {
             "count": int(len(values)),

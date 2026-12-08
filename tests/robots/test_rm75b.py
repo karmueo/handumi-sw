@@ -67,6 +67,7 @@ def test_gripper_joints_use_bounded_prismatic_travel(runtime):
     )
     assert runtime.home_q().shape == (9,)
     assert runtime.command_size == 7
+    assert runtime.config.canonical_gripper_column == "normalized"
     assert runtime.config.canonical_gripper_width_column is False
     assert runtime.arm_joint_names("right") == [f"joint{i}" for i in range(1, 8)]
     assert runtime.arms["right"].ee_link == "Link7"
@@ -116,6 +117,19 @@ def test_viewer_joint_order_uses_full_state(runtime):
     assert sim._joint_names == list(runtime.joint_names)
     assert len(sim._joint_names) == 9
     assert sim._command_size == 7
+
+
+def test_parse_canonical_gripper_column_handles_modes_and_errors():
+    """解析规范夹爪列配置时支持新枚举、旧布尔兼容以及非法值报错。"""
+    from handumi.robots.registry import _parse_canonical_gripper_column
+
+    assert _parse_canonical_gripper_column({"canonical_gripper_column": "normalized"}) == "normalized"
+    assert _parse_canonical_gripper_column({"canonical_gripper_column": "WIDTH_M"}) == "width_m"
+    assert _parse_canonical_gripper_column({"canonical_gripper_column": "none"}) == "none"
+    assert _parse_canonical_gripper_column({"canonical_gripper_width_column": False}) == "none"
+    assert _parse_canonical_gripper_column({}) == "width_m"
+    with pytest.raises(ValueError, match="Invalid canonical_gripper_column"):
+        _parse_canonical_gripper_column({"canonical_gripper_column": "meters"})
 
 
 def test_gripper_does_not_change_flange_fk(runtime, tmp_path):

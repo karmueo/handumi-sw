@@ -54,24 +54,27 @@ def test_other_robots_use_original_display_joint_positions():
     np.testing.assert_array_equal(joints._display_joint_positions(runtime, qpos), qpos)
 
 
-def test_rm75b_conversion_output_keeps_seven_axis_columns():
-    """转换输出仍为七轴，独立开度列不进入 observation.state。"""
+def test_rm75b_conversion_output_includes_normalized_gripper_column():
+    """转换输出为八维：七轴关节角加第八维右侧归一化夹爪开度。"""
     from handumi.scripts import conversion
 
     runtime = load_embodiment("rm75b")
     names = conversion._output_joint_names(SimpleNamespace(), runtime)
-    assert names == [f"joint{index}.pos" for index in range(1, 8)]
+    assert names == [f"joint{index}.pos" for index in range(1, 8)] + [
+        "right_gripper.normalized"
+    ]
     qpos = np.tile(runtime.home_q(), (2, 1))
     qpos[:, 7:] = [[0.0, 0.0], [0.018134, 0.018134]]
     canonical = conversion._canonical_command_states_from_rollout(
         {
             "qpos": qpos,
-            "gripper_normalized": np.asarray([[1.0, 1.0], [0.0, 0.0]]),
+            "gripper_normalized": np.asarray([[1.0, 0.8], [0.0, 0.25]]),
         },
         runtime=runtime,
     )
-    assert canonical.shape == (2, 7)
-    np.testing.assert_array_equal(canonical, np.tile(runtime.home_q()[:7], (2, 1)))
+    assert canonical.shape == (2, 8)
+    np.testing.assert_array_equal(canonical[:, :7], np.tile(runtime.home_q()[:7], (2, 1)))
+    np.testing.assert_allclose(canonical[:, 7], [0.8, 0.25], atol=1e-7)
 
 
 def test_verification_openings_use_last_action_and_drive_fingers():
@@ -84,7 +87,9 @@ def test_verification_openings_use_last_action_and_drive_fingers():
     expected = np.asarray(
         [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]], dtype=np.float32
     )
-    canonical = np.tile(runtime.home_q()[:7], (3, 1)).astype(np.float32)
+    canonical = np.column_stack(
+        [np.tile(runtime.home_q()[:7], (3, 1)), expected[:, 1]]
+    ).astype(np.float32)
     for source in ("observation.state", "action"):
         args = SimpleNamespace(
             source=source,
@@ -153,3 +158,79 @@ def test_recorded_openings_drive_rm75b_fingers(monkeypatch, tmp_path):
     np.testing.assert_allclose(legacy["qpos"][:, :7], np.tile(arm, (3, 1)))
     np.testing.assert_allclose(legacy["qpos"][:, 7:], 0.0)
     np.testing.assert_allclose(legacy["gripper_normalized"][:, 1], 1.0)
+
+
+def test_eight_dim_rm75b_dataset_drives_fingers_without_independent_column(
+    monkeypatch, tmp_path
+):
+    """新八维规范数据即使没有独立开度列，也能直接用第八维驱动 RM75B 双指。"""
+    runtime = load_embodiment("rm75b")
+    arm = runtime.home_q()[:7]
+    openings = np.asarray([1.0, 0.5, 0.0], dtype=np.float32)
+    states = np.column_stack([np.tile(arm, (3, 1)), openings]).astype(np.float32)
+    actions = states.copy()
+    monkeypatch.setattr(
+        joints,
+        "load_joint_episode",
+        lambda args: (states, actions, 30.0),
+    )
+    args = SimpleNamespace(
+        dataset_info={},
+        external_layout=None,
+        recorded_openings=None,
+        robot="rm75b",
+        source="observation.state",
+        start_frame=0,
+        stride=1,
+        max_frames=None,
+        approach_seconds=0.0,
+        dataset_root=tmp_path,
+        episode=0,
+        revision="main",
+        repo_id="local/test",
+    )
+    rollout = joints.build_rollout(args)
+    assert rollout["canonical_state"].shape == (3, 8)
+    np.testing.assert_allclose(rollout["gripper_normalized"][:, 1], openings, atol=1e-7)
+    expected = np.asarray([0.0, 0.009067, 0.018134], dtype=np.float32)
+    np.testing.assert_allclose(rollout["qpos"][:, 7], expected, atol=1e-7)
+    np.testing.assert_allclose(rollout["qpos"][:, 8], expected, atol=1e-7)
+    np.testing.assert_allclose(rollout["qpos"][:, :7], np.tile(arm, (3, 1)))
+
+
+def test_legacy_seven_column_replay_rejects_mismatched_state_names(
+    monkeypatch, tmp_path
+):
+    """七列数据的元数据列名与 RM75B 臂关节不一致时应拒绝回退并退出。"""
+    import pytest
+
+    runtime = load_embodiment("rm75b")
+    states = np.tile(runtime.home_q()[:7], (2, 1)).astype(np.float32)
+    monkeypatch.setattr(
+        joints,
+        "load_joint_episode",
+        lambda args: (states, states.copy(), 30.0),
+    )
+    args = SimpleNamespace(
+        dataset_info={
+            "features": {
+                "observation.state": {
+                    "names": [f"other{i}.pos" for i in range(1, 8)],
+                }
+            }
+        },
+        external_layout=None,
+        recorded_openings=None,
+        robot="rm75b",
+        source="observation.state",
+        start_frame=0,
+        stride=1,
+        max_frames=None,
+        approach_seconds=0.0,
+        dataset_root=tmp_path,
+        episode=0,
+        revision="main",
+        repo_id="local/test",
+    )
+    with pytest.raises(SystemExit, match="Expected 8 joint columns"):
+        joints.build_rollout(args)

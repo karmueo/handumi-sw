@@ -96,13 +96,15 @@ def test_convert_smooths_spike_only_when_candidate_passes(monkeypatch, tmp_path,
     np.testing.assert_array_equal(qpos, original)
     np.testing.assert_array_equal(result.gripper_normalized, rollout["gripper_normalized"][:-1])
     np.testing.assert_array_equal(result.action_gripper_normalized, rollout["gripper_normalized"][1:])
-    np.testing.assert_array_equal(exported[[0, -1]], original[[0, -1], :7])
+    assert exported.shape == (count, 8)
+    np.testing.assert_array_equal(exported[[0, -1], :7], original[[0, -1], :7])
+    np.testing.assert_array_equal(exported[:, 7], rollout["gripper_normalized"][:, 1])
     assert report["output_state_sha256"] == hashlib.sha256(exported.tobytes()).hexdigest()
     if reject:
-        np.testing.assert_array_equal(exported, original[:, :7])
+        np.testing.assert_array_equal(exported[:, :7], original[:, :7])
         assert report["joint_smoothing_rejected_frames"] == [12]
     else:
-        assert np.max(abs(np.diff(exported, n=2, axis=0))) < 0.08
+        assert np.max(abs(np.diff(exported[:, :7], n=2, axis=0))) < 0.08
         assert report["joint_smoothing_accepted_frames"] == [12]
         monkeypatch.setattr(
             replay_in_sim_joints, "resolve_dataset_selection",
@@ -114,6 +116,6 @@ def test_convert_smooths_spike_only_when_candidate_passes(monkeypatch, tmp_path,
         assert replay_in_sim_joints._solve_source_episode(replay_args, meta, tmp_path, 2) is rollout
         meta["joint_smoothing"] = JOINT_SMOOTHING_VERSION
         verified = replay_in_sim_joints._solve_source_episode(replay_args, meta, tmp_path, 2)
-        np.testing.assert_array_equal(verified["qpos"][:, :7], exported)
+        np.testing.assert_array_equal(verified["qpos"][:, :7], exported[:, :7])
         np.testing.assert_array_equal(verified["qpos"][:, 7:], original[:, 7:])
         assert report["qpos_sha256"] == hashlib.sha256(verified["qpos"].tobytes()).hexdigest()

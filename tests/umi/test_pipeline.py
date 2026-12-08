@@ -158,7 +158,7 @@ def no_collision_for_motion_tests(monkeypatch):
 
 
 def test_rm75_replay_and_conversion(capture, tmp_path, no_collision_for_motion_tests):
-    """同一片段经 IK 转换后保持内部九维、规范七轴并逐帧恢复双指。"""
+    """同一片段经 IK 转换后保持内部九维、规范八维（含归一化夹爪）并逐帧恢复双指。"""
     from handumi.dataset.canonical import (
         canonical_joint_layout,
         canonicalize_joint_trajectory,
@@ -182,8 +182,15 @@ def test_rm75_replay_and_conversion(capture, tmp_path, no_collision_for_motion_t
     np.testing.assert_allclose(
         rollout["gripper_normalized"][:, 1], np.linspace(0, 1, 32), atol=1e-6
     )
-    canonical = canonicalize_joint_trajectory(rollout["qpos"], runtime=runtime)
-    assert canonical.shape == (32, 7)
+    canonical = canonicalize_joint_trajectory(
+        rollout["qpos"],
+        runtime=runtime,
+        gripper_normalized=rollout["gripper_normalized"],
+    )
+    assert canonical.shape == (32, 8)
+    np.testing.assert_allclose(
+        canonical[:, 7], rollout["gripper_normalized"][:, 1], atol=1e-6
+    )
     output = tmp_path / "converted"
     info = json.loads((capture / "meta/info.json").read_text())
     write_dataset(
@@ -204,7 +211,7 @@ def test_rm75_replay_and_conversion(capture, tmp_path, no_collision_for_motion_t
         joint_names=canonical_joint_layout(runtime).names,
         fps=30,
         handumi_metadata={
-            "state_layout": "yaml_arm_joints_plus_logical_gripper_width_m",
+            "state_layout": "yaml_arm_joints_plus_logical_gripper_normalized",
             "target_robot": {"name": "rm75b"},
         },
     )
@@ -311,10 +318,16 @@ def test_convert_command_uses_source_tool_calibration(
     assert calibration["applied_to_state"] is True
     rows = pd.read_parquet(output / "data/chunk-000/file-000.parquet")
     runtime = load_embodiment("rm75b")
+    obs_states = np.stack(rows["observation.state"].to_numpy())
+    act_states = np.stack(rows["action"].to_numpy())
+    assert obs_states.shape[1] == 8
+    assert act_states.shape[1] == 8
     joints = runtime.config.home_q.copy()
-    joints[:7] = rows["observation.state"].iloc[0]
+    joints[:7] = obs_states[0, :7]
     _, flange = runtime.solver_cls().fk_pose7(joints)
     metadata = converted_info["handumi"]
+    assert metadata["state_layout"] == "yaml_arm_joints_plus_logical_gripper_normalized"
+    assert metadata["gripper_representation"]["type"] == "normalized_opening"
     table_from_robot = np.linalg.inv(
         pose7_to_mat(metadata["deployment_calibration"]["robot_from_table_pose7"])
     )
@@ -323,6 +336,8 @@ def test_convert_command_uses_source_tool_calibration(
     recorded_tcp = pose7_to_mat(recorded.signals["observation.tracking.right_tcp_pose"])
     assert np.linalg.norm(first_tcp[:3, 3] - recorded_tcp[0, :3, 3]) <= 0.005
     assert Rotation.from_matrix(first_tcp[:3, :3].T @ recorded_tcp[0, :3, :3]).magnitude() <= np.deg2rad(5)
+    np.testing.assert_allclose(obs_states[:, 7], np.linspace(0, 1, 32)[:-1], atol=1e-6)
+    np.testing.assert_allclose(act_states[:, 7], np.linspace(0, 1, 32)[1:], atol=1e-6)
     np.testing.assert_allclose(
         rows["observation.gripper.right.normalized"],
         np.linspace(0, 1, 32)[:-1],

@@ -143,9 +143,13 @@ class RobotConfig:
     real: RobotRealConfig
     real_options: dict[str, Any]
     manipulation_lock_joints: tuple[str, ...] = ()
-    # 规范训练向量是否为每侧包含一条逻辑夹爪宽度列。RM75B 保持既有
-    # 七轴布局，实际开度改由独立的 normalized 辅助列携带。
-    canonical_gripper_width_column: bool = True
+    # 规范训练向量中每侧夹爪列的模式："width_m"（米制宽度）、"normalized"（0~1 归一化开度）或 "none"（不含夹爪列）。
+    canonical_gripper_column: str = "width_m"
+
+    @property
+    def canonical_gripper_width_column(self) -> bool:
+        """兼容旧布尔属性：仅当规范夹爪列为米制宽度时为真。"""
+        return self.canonical_gripper_column == "width_m"
 
 
 @dataclass(frozen=True)
@@ -283,6 +287,22 @@ class RobotRuntime:
 
     def make_physics(self, *, scene_config=None):
         del scene_config
+
+
+_CANONICAL_GRIPPER_COLUMNS = frozenset({"width_m", "normalized", "none"})
+
+
+def _parse_canonical_gripper_column(data: Mapping[str, Any]) -> str:
+    """解析机器人配置中的规范夹爪列模式，兼容旧布尔字段。"""
+    if "canonical_gripper_column" in data and data["canonical_gripper_column"] is not None:
+        mode = str(data["canonical_gripper_column"]).strip().lower()
+        if mode not in _CANONICAL_GRIPPER_COLUMNS:
+            allowed = ", ".join(sorted(_CANONICAL_GRIPPER_COLUMNS))
+            raise ValueError(
+                f"Invalid canonical_gripper_column {mode!r}; expected one of: {allowed}."
+            )
+        return mode
+    return "width_m" if bool(data.get("canonical_gripper_width_column", True)) else "none"
 
 
 def yourdfpy_handler(pkg_root: str | Path):
@@ -456,9 +476,7 @@ def load_robot_config(name: str) -> RobotConfig:
         ),
         real_options={str(key): value for key, value in real.items()},
         manipulation_lock_joints=manipulation_lock_joints,
-        canonical_gripper_width_column=bool(
-            data.get("canonical_gripper_width_column", True)
-        ),
+        canonical_gripper_column=_parse_canonical_gripper_column(data),
     )
 
 
@@ -571,7 +589,7 @@ def _embodiment_cache_key(
         home_poses_sig,
         cfg.default_home_pose,
         cfg.manipulation_lock_joints,
-        cfg.canonical_gripper_width_column,
+        cfg.canonical_gripper_column,
         cfg.gripper_max_width_m,
         cfg.replay_max_joint_delta,
         tuple(sorted(cfg.replay_ik_weights.items())),

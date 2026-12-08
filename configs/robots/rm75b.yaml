@@ -18,8 +18,8 @@ home_q:
   [0.0, 0.3490658504, 0.0, 1.2217304764, 0.0, 1.5707963268, 1.5707963268, 0.0, 0.0]
 # CAD 全开时两指内侧 X 边界间距，按 STL 实际边界计算；闭合后约剩 0.2 mm。
 gripper_max_width_m: 0.036468
-# 训练数据保持既有七轴布局，夹爪开度只作为独立 normalized 辅助列。
-canonical_gripper_width_column: false
+# 训练向量为 7 轴关节角 + 1 维右侧归一化夹爪开度 [0, 1]，同时保留独立 normalized 辅助列。
+canonical_gripper_column: normalized
 ik_weights:
   pos: 100.0
   ori: 15.0
