@@ -53,6 +53,8 @@ struct TrackerPose
 {
   Eigen::Isometry3d table_from_tracker;  ///< Tracker 到桌面系的位姿，平移单位米。
   int64_t stamp_ns;  ///< 位姿回调单调时间戳，单位纳秒。
+  uint64_t sequence;  ///< 原生定位回调序号。
+  double device_time_s;  ///< 本次回调的设备采样时间，单位 s。
   int battery_percent{-1};  ///< 尚未收到有效上报时为 -1，正常为 0 至 100。
   bool charging{false};  ///< 有效电量对应的充电状态。
 };

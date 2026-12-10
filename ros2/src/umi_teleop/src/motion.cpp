@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <utility>
+#include <sstream>
 
 namespace umi_teleop
 {
@@ -18,6 +20,25 @@ constexpr double kPreviewAngleRad = 0.10;  ///< 单拍转角预判范围，单�
 constexpr double kPreviewFraction = 0.125;  ///< 用输入的八分之一估计局部关节变化。
 constexpr double kHoldMarginRad = 0.002;  ///< 进入保持的剩余角度，单位 rad。
 constexpr double kRetreatRad = 0.0008;  ///< 退出保持所需的反向关节量，单位 rad。
+
+constexpr int kStepTrials = 7;  ///< 一拍最多试算的 TCP 候选数。
+constexpr int kLimitPreviewTrials = 3;  ///< 局部边界预判的最多逆解次数。
+constexpr double kPositionNoiseM = 1e-12;  ///< 局部平移阈值比较的浮点容差，单位 m。
+constexpr double kAngleNoiseRad = 1e-12;  ///< 步长比较的双精度误差，单位 rad。
+
+/**
+ * @brief 比较映射后的局部步长，允许阈值处的浮点舍入误差。
+ * @param[in] from 步进起点，平移单位 m。
+ * @param[in] to 步进终点，平移单位 m。
+ * @param[in] scale 无量纲平移倍率。
+ * @return 平移和转角都在局部试算范围内时返回 true。
+ */
+bool local_step(const Eigen::Isometry3d &from, const Eigen::Isometry3d &to, double scale = 1.0)
+{
+  return scale * (to.translation() - from.translation()).norm() <= kPreviewDistanceM + kPositionNoiseM &&
+         Eigen::Quaterniond(from.linear()).angularDistance(Eigen::Quaterniond(to.linear())) <=
+           kPreviewAngleRad + kAngleNoiseRad;
+}
 
 /**
  * @brief 检查已发或待发关节目标，超过跟随上限时拒绝本周期并报告具体轴。
@@ -38,6 +59,29 @@ void check_tracking(const Joints &measured, const Joints &target, double limit, 
         "，上限 " + std::to_string(limit) + " rad");
     }
   }
+}
+
+/**
+ * @brief 根据跟随滞后计算七轴共用的减速比例。
+ * @param[in] issued 上次下发的关节角，单位 rad。
+ * @param[in] measured 实测关节角，单位 rad。
+ * @param[in] target 当前候选关节角，单位 rad。
+ * @param[in] limit 最大允许跟随误差，单位 rad。
+ * @return 仅在运动会加重滞后时减速，范围为 0.25 至 1。
+ */
+double following_scale(const Joints &issued, const Joints &measured, const Joints &target,
+  double limit)
+{
+  double scale = 1.0;  // 所有轴使用最严格的比例。
+  for (size_t i = 0; i < issued.size(); ++i) {
+    const double lead = issued[i] - measured[i];  // 实测关节落后于上次指令的有符号角度。
+    if (lead * (target[i] - issued[i]) > 0.0) {
+      // 偏差超过上限的一半才减速。保留非零比例，避免持续卡滞被无限逼近上限掩盖。
+      const double remaining = 1.0 - std::abs(lead) / limit;  // 剩余误差余量比例。
+      scale = std::min(scale, std::clamp(2.0 * remaining, 0.25, 1.0));
+    }
+  }
+  return scale;
 }
 
 /**
@@ -193,8 +237,19 @@ HeightChanges RelativeMotion::height_changes(
   };
 }
 
+MotionInputStep RelativeMotion::input_step(const Eigen::Isometry3d &table_from_umi, int64_t now_ns) const
+{
+  return {
+    (now_ns - previous_ns_) * 1e-6,
+    (table_from_umi.translation() - table_from_umi_anchor_.translation()).norm() * 1000.0,
+    Eigen::Quaterniond(table_from_umi_anchor_.linear()).angularDistance(
+      Eigen::Quaterniond(table_from_umi.linear()))
+  };
+}
+
 MotionCommand RelativeMotion::engage(const Eigen::Isometry3d &table_from_umi,
-  const Joints &measured_rad, double measured_gripper, const GripperVision &vision, int64_t now_ns)
+  const Joints &measured_rad, double measured_gripper, const GripperVision &vision, int64_t now_ns,
+  std::optional<double> tracker_time_s, const BodySample *body)
 {
   if (const auto problem = gripper_problem(vision, now_ns); !problem.empty()) {
     throw MotionRejected(problem);
@@ -202,23 +257,37 @@ MotionCommand RelativeMotion::engage(const Eigen::Isometry3d &table_from_umi,
   if (!std::isfinite(measured_gripper) || measured_gripper < 0.0 || measured_gripper > 1.0) {
     throw MotionRejected("Dex1-1 实测开度无效");
   }
+  if (!table_from_umi.matrix().allFinite()) {
+    throw MotionRejected("手持 TCP 位姿无效");
+  }
+  if (tracker_time_s && !std::isfinite(*tracker_time_s)) {
+    throw MotionRejected("Tracker 接合采样时刻无效");
+  }
   initial_tcp_ = actual_tcp(measured_rad);
   initial_umi_ = table_from_umi;
+  compensation_hand_ = initial_umi_;
+  compensation_tcp_ = path_tcp_ = initial_tcp_;
+  recovery_.reset_history();
+  if (body) {recovery_.accept(*body);}
+  sampled_hand_ = table_from_umi;
+  sampled_time_s_ = tracker_time_s;
+  hold_since_ns_ = 0;
+  can_confirm_ = false;
   table_from_umi_anchor_ = table_from_umi;
-  reference_rad_ = measured_rad;
   retreat_rad_ = 0.0;
   previous_ = {measured_rad, measured_gripper, initial_tcp_};
   previous_ns_ = now_ns;
   return previous_;
 }
 
-Joints RelativeMotion::checked_inverse(const Eigen::Isometry3d &target_tcp) const
+MotionCommand RelativeMotion::checked_inverse(const Eigen::Isometry3d &target_tcp, const char *stage) const
 {
   const Eigen::Isometry3d target_flange = target_tcp * flange_from_tcp_.inverse();
-  const auto solution = kinematics_.inverse(target_flange, reference_rad_);  // 以已验算的参考为种子。
+  const auto &seed = previous_.joint_rad;  // 上一条实际下发的关节角，单位 rad。
+  const auto solution = kinematics_.inverse(target_flange, seed);
   if (!solution) {
     throw MotionRejected("法兰逆解失败，joint4 参考角 " +
-      std::to_string(reference_rad_[3]) + " rad");
+      std::to_string(seed[3]) + " rad");
   }
   if (!joints_valid(*solution)) {
     throw MotionRejected("法兰逆解返回无效或越限关节");
@@ -232,47 +301,48 @@ Joints RelativeMotion::checked_inverse(const Eigen::Isometry3d &target_tcp) cons
   if (!(translation_error_m <= limits_.max_fk_position_m &&
       rotation_error_rad <= limits_.max_fk_angle_rad))
   {
-    throw MotionRejected("逆解的法兰位姿验回超差");
+    std::ostringstream detail;  // 保留候选目标和种子供 SDK 离线复算。
+    detail.precision(9);
+    detail << "逆解的法兰位姿验回超差（" << stage << "），位置 " << translation_error_m * 1000
+           << "/" << limits_.max_fk_position_m * 1000 << " mm，姿态 " << rotation_error_rad
+           << "/" << limits_.max_fk_angle_rad << " rad，目标 xyz(m) "
+           << target_flange.translation().transpose() << "，目标 xyzw "
+           << Eigen::Quaterniond(target_flange.linear()).coeffs().transpose()
+           << "，种子(rad) " << Eigen::Map<const Eigen::Matrix<double, 1, 7>>(seed.data());
+    throw MotionRejected(detail.str());
   }
 
   for (size_t i = 0; i < solution->size(); ++i) {
-    const double jump = std::abs((*solution)[i] - reference_rad_[i]);  // 单拍逆解变化，单位 rad。
+    const double jump = std::abs((*solution)[i] - seed[i]);  // 单拍逆解变化，单位 rad。
     if (jump > limits_.max_ik_jump_rad) {
-      const double delta = std::abs((*solution)[i] - previous_.joint_rad[i]);  // 相对上次指令。
       throw MotionRejected("逆解发生关节跳变，joint" + std::to_string(i + 1) +
-        " 与上一拍参考相差 " + std::to_string(jump) +
+        " 与上次指令相差 " + std::to_string(jump) +
         " rad，上限 " + std::to_string(limits_.max_ik_jump_rad) +
-        " rad，与上次指令相差 " + std::to_string(delta) +
-        " rad，参考角 " + std::to_string(reference_rad_[i]) +
+        " rad，参考角 " + std::to_string(seed[i]) +
         " rad，逆解角 " + std::to_string((*solution)[i]) + " rad");
     }
   }
-  return *solution;
+  return {*solution, previous_.gripper_opening, solved_flange * flange_from_tcp_};
 }
 
 void RelativeMotion::compensate_return(
-  const Eigen::Isometry3d &table_from_umi, Eigen::Isometry3d &target_tcp) const
+  const Eigen::Isometry3d &hand, const Eigen::Isometry3d &table_from_umi, Eigen::Isometry3d &target_tcp) const
 {
-  const auto &hand = table_from_umi_anchor_;  // 上一拍手持尖端在桌面系的位姿。
-  const auto &robot = previous_.base_from_tcp;  // 上一拍保留的机器人目标。
+  const auto &robot = path_tcp_;  // 上一拍接受的插值目标，避免把验回偏差当作保留的去程。
   const auto &axes = base_rotation_table_;  // 桌面方向到机器人底座的旋转。
   // 去程和回程均按机器人侧请求位移计算，避免把低倍率误判为丢弃行程。
   const Eigen::Vector3d move =
     translation_scale_ * (table_from_umi.translation() - hand.translation());  // 本拍请求，m。
   const auto turn = rotation_vector(table_from_umi.linear() * hand.linear().transpose());  // 本拍转角。
   const auto drop_m = dropped_return(
-    translation_scale_ * (hand.translation() - initial_umi_.translation()),
-    axes.transpose() * (robot.translation() - initial_tcp_.translation()), move);  // 多余回程，m。
+    translation_scale_ * (hand.translation() - compensation_hand_.translation()),
+    axes.transpose() * (robot.translation() - compensation_tcp_.translation()), move);  // 多余回程，m。
   const auto drop_rad = dropped_return(
-    rotation_vector(hand.linear() * initial_umi_.linear().transpose()),
-    axes.transpose() * rotation_vector(robot.linear() * initial_tcp_.linear().transpose()),
+    rotation_vector(hand.linear() * compensation_hand_.linear().transpose()),
+    axes.transpose() * rotation_vector(robot.linear() * compensation_tcp_.linear().transpose()),
     turn);  // 用桌面轴比较相对接合姿态的转角，仅扣除已丢弃的转动。
   if (drop_m.isZero(1e-9) && drop_rad.isZero(1e-9)) {
     return;
-  }
-  if (move.norm() > kPreviewDistanceM || turn.norm() > kPreviewAngleRad) {
-    // 大幅输入先按原始请求校验，避免回程折算掩盖追踪跳变。
-    checked_inverse(target_tcp);
   }
   target_tcp.translation() -= axes * drop_m;
   if (!drop_rad.isZero(1e-9)) {
@@ -284,109 +354,237 @@ void RelativeMotion::compensate_return(
   }
 }
 
-Joints RelativeMotion::plan_target(
-  Eigen::Isometry3d &target_tcp, int &held_joint, double &retreat_rad) const
+int RelativeMotion::limit_target(Eigen::Isometry3d &target_tcp, double &retreat_rad) const
 {
-  const auto &start = previous_.base_from_tcp;  // 上一拍已接受的参考，不含已丢弃的位移。
-  const double distance = (target_tcp.translation() - start.translation()).norm();  // 单拍米数。
-  const double rotation = Eigen::Quaterniond(start.linear()).angularDistance(
-    Eigen::Quaterniond(target_tcp.linear()));  // 单拍转角，单位 rad。
-  held_joint = 0;
-  retreat_rad = 0.0;
-  // 固定已发关节角，并清除此前参考仍待执行的运动。
-  const auto hold = [&](int joint) {
-      held_joint = joint;
-      target_tcp = actual_tcp(previous_.joint_rad);
-      return previous_.joint_rad;
-    };
-  // 小幅反向运动可以分多拍超过滞回阈值。只累计方向证据，恢复后仍只走当拍增量。
-  const auto still_held = [&](const Joints &angles, double fraction) {
-      if (previous_.held_joint == 0) {
-        return false;
-      }
-      const size_t i = std::abs(previous_.held_joint) - 1;  // 上一拍受阻的关节下标。
-      const double sign = previous_.held_joint > 0 ? 1.0 : -1.0;  // 受阻方向。
-      const double retreat = sign * (reference_rad_[i] - angles[i]) / fraction;  // 回撤为正。
-      if (retreat_rad_ + retreat < kRetreatRad) {
-        retreat_rad = std::max(0.0, retreat_rad_ + retreat);
-        return true;
-      }
-      return false;
-    };
-  bool near_limit = previous_.held_joint != 0;  // 接近余量区才额外求一次局部逆解。
-  for (size_t i = 0; i < reference_rad_.size(); ++i) {
-    const double angle = reference_rad_[i];  // 上次参考角，单位 rad。
-    if (std::min(available_angle(limits_, i, angle, 1), available_angle(limits_, i, angle, -1))
-      < 2 * limits_.max_ik_jump_rad)
-    {
-      near_limit = true;
+  const auto &seed = previous_.joint_rad;  // 上次指令的七轴角度，单位 rad。
+  bool near_limit = previous_.held_joint != 0;  // 接近运动边界才额外试算。
+  for (size_t i = 0; i < seed.size() && !near_limit; ++i) {
+    near_limit = std::min(available_angle(limits_, i, seed[i], 1),
+      available_angle(limits_, i, seed[i], -1)) < 2 * limits_.max_ik_jump_rad;
+  }
+  if (!near_limit) {
+    return 0;
+  }
+
+  const auto &start = path_tcp_;  // 上一拍接受的 TCP 路径点，位置单位 m。
+  const bool local = local_step(start, target_tcp);  // 大步先以完整候选确认边界方向。
+  double preview = local ? kPreviewFraction : 1.0;  // 边界探测所用的路径比例。
+  MotionCommand probe;  // 用当前解分支确认靠近或远离边界的方向。
+  for (int trial = 1; ; ++trial) {
+    try {
+      probe = checked_inverse(interpolate_tcp(start, target_tcp, preview), "边界预判");
       break;
+    } catch (const MotionRejected &) {
+      if (!local) {
+        throw;
+      }
+      if (trial >= kLimitPreviewTrials) {
+        if (previous_.held_joint != 0) {
+          throw;  // 无可靠回撤证据时不能解除保持。
+        }
+        return 0;  // 由主循环校验各候选的实际关节余量。
+      }
+      preview *= 0.5;
+    }
+  }
+  if (previous_.held_joint != 0) {
+    const size_t i = std::abs(previous_.held_joint) - 1;  // 上次受阻的关节下标。
+    const double sign = previous_.held_joint > 0 ? 1.0 : -1.0;  // 上次受阻方向。
+    const double retreat = sign * (seed[i] - probe.joint_rad[i]) / preview;  // 回撤角，rad。
+    if (retreat_rad_ + retreat < kRetreatRad) {
+      retreat_rad = std::max(0.0, retreat_rad_ + retreat);
+      return previous_.held_joint;
     }
   }
 
-  // 仅对短距离连续输入预判。异常的大幅输入必须原样通过跳变检查，不能切碎后放行。
-  if (near_limit && distance <= kPreviewDistanceM && rotation <= kPreviewAngleRad) {
-    const Joints probe = checked_inverse(
-      interpolate_tcp(start, target_tcp, kPreviewFraction));  // 试算短步的关节变化。
-    if (still_held(probe, kPreviewFraction)) {
-      return hold(previous_.held_joint);
+  double scale = 1.0;  // 接近边界时，按剩余关节角预先缩短 TCP 进度。
+  for (size_t i = 0; i < seed.size(); ++i) {
+    const double delta = probe.joint_rad[i] - seed[i];  // 试算的单轴变化，单位 rad。
+    if (std::abs(delta) < 1e-7) {
+      continue;
     }
-    double scale = 1.0;  // 平移和旋转使用共同进度，防止姿态改变时工具尖端偏离路径。
-    for (size_t i = 0; i < probe.size(); ++i) {
-      const double delta = probe[i] - reference_rad_[i];  // 局部关节增量。
-      const int joint = static_cast<int>(i + 1);  // 用户可见的关节编号。
-      if (std::abs(delta) < 1e-7) {
-        continue;
-      }
-      const double room = available_angle(limits_, i, reference_rad_[i], delta);  // 余量，rad。
-      if (room <= kHoldMarginRad) {
-        return hold(delta > 0 ? joint : -joint);
-      }
-      // 最多使用余量的一半，给非线性逆解保留空间。最终目标仍须重新验算。
-      const double allowed = 0.5 * std::min(room, limits_.max_ik_jump_rad);  // 预判步长，rad。
-      scale = std::min(scale, kPreviewFraction * allowed / std::abs(delta));
+    const double room = available_angle(limits_, i, seed[i], delta);  // 运动方向余量，单位 rad。
+    if (local ? room <= kHoldMarginRad : std::abs(delta) > room) {
+      return static_cast<int>(i + 1) * (delta > 0 ? 1 : -1);
     }
-    if (scale < 1.0) {
-      target_tcp = interpolate_tcp(start, target_tcp, scale);
+    if (local) {
+      scale = std::min(scale, preview * 0.5 * std::min(room, limits_.max_ik_jump_rad) /
+        std::abs(delta));
     }
   }
-  const Joints solution = checked_inverse(target_tcp);  // 完整校验实际采用的目标。
-  if (still_held(solution, 1.0)) {
-    return hold(previous_.held_joint);
-  }
-  for (size_t i = 0; i < solution.size(); ++i) {
-    const double delta = solution[i] - reference_rad_[i];  // 复核非线性逆解是否仍有余量。
-    if (std::abs(delta) > 1e-7 &&
-      std::abs(delta) > available_angle(limits_, i, reference_rad_[i], delta))
-    {
-      return hold(static_cast<int>(i + 1) * (delta > 0 ? 1 : -1));
-    }
-  }
-  return solution;
+  target_tcp = interpolate_tcp(start, target_tcp, scale);
+  return 0;
 }
 
-void RelativeMotion::check_direction(const MotionCommand &command) const
+void RelativeMotion::check_direction(
+  const Eigen::Isometry3d &goal, const Eigen::Isometry3d &end) const
 {
-  // 必须比较两条指令的正解，不能把执行器本身的跟随延迟算成规划位移。
-  const auto start = actual_tcp(previous_.joint_rad);  // 上一指令对应的 TCP。
-  const auto end = actual_tcp(command.joint_rad);  // 本拍限速后的 TCP。
-  const Eigen::Vector3d goal = command.base_from_tcp.translation() - start.translation();  // 目标位移，m。
-  const Eigen::Vector3d step = end.translation() - start.translation();  // 实际指令位移，m。
+  const auto &issued = previous_.base_from_tcp;  // 已发指令的 TCP 正解，排除实测的跟随延迟。
+  const Eigen::Vector3d requested = goal.translation() - path_tcp_.translation();  // 完整请求位移，m。
+  const Eigen::Vector3d step = end.translation() - issued.translation();  // 候选指令位移，m。
   const Eigen::Vector3d up = base_rotation_table_.col(2);  // 桌面正 Z 在基座系中的方向。
-  const double goal_z = up.dot(goal);  // 剩余目标高度，单位 m。
-  const double step_z = up.dot(step);  // 预计本拍高度变化，单位 m。
-  constexpr double tolerance = 0.0001;  // 忽略 0.1 mm 内的浮点与逆解微小残差。
-  if (!step.allFinite() || !goal.allFinite() ||
-    (goal.norm() > tolerance && step.dot(goal) < -tolerance * goal.norm()) ||
-    (std::abs(goal_z) > tolerance && std::abs(step_z) > tolerance && goal_z * step_z < 0.0))
+  const double goal_z = up.dot(requested);  // 原目标高度差，单位 m。
+  const double step_z = up.dot(step);  // 候选高度差，单位 m。
+  constexpr double height_deadband_m = 0.0001;  // 小于 0.1 mm 时不假定操作者的垂向意图。
+  constexpr double overshoot_noise_m = 20e-6;  // 容许 SDK 的微小数值残差，单位 m。
+  const double distance = requested.norm();  // 完整目标的平移距离，单位 m。
+  if (!end.matrix().allFinite() || !std::isfinite(distance) ||
+    (distance > height_deadband_m && step.dot(requested) < -1e-9 * distance) ||
+    (std::abs(goal_z) > height_deadband_m && std::abs(step_z) > 1e-9 && goal_z * step_z < 0.0) ||
+    step.norm() > distance + overshoot_noise_m ||
+    std::abs(step_z) > std::max(std::abs(goal_z), height_deadband_m) + overshoot_noise_m)
   {
-    throw MotionRejected("限速后 TCP 方向异常，目标高度差 " + std::to_string(goal_z * 1000) +
-      " mm，待发高度变化 " + std::to_string(step_z * 1000) + " mm");
+    throw MotionRejected("限速后 TCP 方向异常，目标高度差 " +
+      std::to_string(goal_z * 1000) + " mm，待发高度变化 " + std::to_string(step_z * 1000) + " mm");
   }
+  const auto requested_turn = rotation_vector(goal.linear() * path_tcp_.linear().transpose());  // 请求转角，rad。
+  const auto step_turn = rotation_vector(end.linear() * issued.linear().transpose());  // 指令转角，rad。
+  const double angle = requested_turn.norm();  // 原目标转角，单位 rad。
+  constexpr double turn_noise_rad = 1e-4;  // SDK 姿态验回的数值容差。
+  if (!step_turn.allFinite() || !std::isfinite(angle) ||
+    step_turn.norm() > angle + turn_noise_rad ||
+    step_turn.dot(requested_turn) < -turn_noise_rad * angle)
+  {
+    throw MotionRejected("限速后 TCP 姿态方向或转角异常");
+  }
+}
+
+RelativeMotion::PlannedStep RelativeMotion::plan_step(
+  const Eigen::Isometry3d &goal, const Joints &measured_rad, double dt) const
+{
+  const auto &start = path_tcp_;  // TCP 路径起点。
+  PlannedStep hold{previous_, start, retreat_rad_};  // 保持时继续使用上一条指令和路径点。
+  if (goal.matrix().isApprox(start.matrix(), 1e-12)) {
+    checked_inverse(previous_.base_from_tcp, "静止保持");  // 校验解分支，保持已发关节角。
+    return hold;
+  }
+
+  const auto &seed = previous_.joint_rad;  // 本拍全部候选使用同一个分支种子。
+  auto target = goal;  // 关节边界预判可能缩短完整 TCP 目标。
+  double retreat_rad = 0.0;  // 预判试算确认的回撤量，单位 rad。
+  hold.command.held_joint = limit_target(target, retreat_rad);
+  if (hold.command.held_joint != 0) {
+    hold.retreat_rad = retreat_rad;
+    return hold;
+  }
+  hold.command.held_joint = previous_.held_joint;
+
+  std::exception_ptr rejection;  // 搜索耗尽时报告最先观察到的运动异常。
+  double fraction = 1.0;  // 候选 TCP 进度，共用于位置和姿态。
+  for (int trial = 0; trial < kStepTrials; ++trial) {
+    const auto candidate_tcp = interpolate_tcp(start, target, fraction);  // 当前候选的插值目标。
+    MotionCommand candidate;  // 只有这一候选的全部检查通过后才可下发。
+    double scale = 1.0;  // 按各轴步长和软限位估计下一次试算比例。
+    int blocked_joint = 0;  // 记录余量不足的受阻方向和关节编号。
+    try {
+      candidate = checked_inverse(candidate_tcp, "路径候选");
+      if (previous_.held_joint != 0) {
+        const size_t held = std::abs(previous_.held_joint) - 1;  // 上一拍受阻关节下标。
+        const double delta = candidate.joint_rad[held] - seed[held];  // 待发候选的实际回撤量。
+        if (previous_.held_joint * delta >= 0.0) {
+          fraction *= 0.5;
+          continue;
+        }
+      }
+      const double follow = following_scale(seed, measured_rad, candidate.joint_rad,
+        limits_.max_tracking_error_rad);  // 有滞后时相应缩小候选关节步长。
+      for (size_t i = 0; i < seed.size(); ++i) {
+        const double delta = candidate.joint_rad[i] - seed[i];  // 候选单轴增量，单位 rad。
+        const double magnitude = std::abs(delta);  // 忽略数值误差后才比较步长。
+        if (magnitude <= kAngleNoiseRad) {
+          continue;
+        }
+        const double room = available_angle(limits_, i, seed[i], delta);  // 剩余关节角，rad。
+        const double budget = limits_.velocity_rad_s[i] * dt * follow;  // 本拍单轴上限，rad。
+        if (magnitude > 1e-7 && (room <= kHoldMarginRad || magnitude > room)) {
+          blocked_joint = static_cast<int>(i + 1) * (delta > 0 ? 1 : -1);
+          scale = std::min(scale, room <= kHoldMarginRad ? 0.0 : room / magnitude);
+        }
+        if (magnitude > budget + kAngleNoiseRad) {
+          scale = std::min(scale, budget / magnitude);
+        }
+      }
+      if (scale >= 1.0) {
+        check_direction(goal, candidate.base_from_tcp);
+      }
+    } catch (const MotionRejected &) {
+      if (!rejection) {
+        rejection = std::current_exception();
+      }
+      fraction *= 0.5;
+      continue;
+    }
+
+    if (scale >= 1.0) {
+      check_tracking(measured_rad, candidate.joint_rad, limits_.max_tracking_error_rad, true);
+      // 逆解返回原关节角时保持路径点，避免把未执行的小步变成积压。
+      if (candidate.joint_rad == seed) {
+        return hold;
+      }
+      return {candidate, candidate_tcp, 0.0};
+    }
+    if (hold.command.held_joint == 0) {
+      hold.command.held_joint = blocked_joint;
+    }
+    if (scale <= 0.0) {
+      break;
+    }
+    fraction *= std::min(0.999, scale);
+  }
+  if (rejection) {
+    std::rethrow_exception(rejection);
+  }
+  return hold;
+}
+
+std::optional<Eigen::Isometry3d> RelativeMotion::tracker_step_origin(
+  const Eigen::Isometry3d &table_from_umi, bool large, double tracker_time_s, int64_t now_ns)
+{
+  auto from = table_from_umi_anchor_;  // 故障回归按可信锚点恢复，快动作丢弃保持时的积压。
+  constexpr int64_t hold_timeout_ns = 80'000'000;  // 疑似跳点最多保持 80 ms。
+  if (hold_since_ns_ && now_ns - hold_since_ns_ >= hold_timeout_ns) {
+    throw MotionRejected("Tracker 保持超时，实际 " + std::to_string((now_ns - hold_since_ns_) * 1e-6) + " ms，" + recovery_.detail());
+  }
+  if (!sampled_time_s_ || !std::isfinite(tracker_time_s) ||
+    tracker_time_s < *sampled_time_s_) {
+    throw MotionRejected("Tracker 设备采样时间无效或倒退");
+  }
+  const double interval = tracker_time_s - *sampled_time_s_;  // 两个控制观测间的设备秒数。
+  const bool repeated = interval == 0 && table_from_umi.matrix().isApprox(sampled_hand_.matrix(), 1e-12);
+  bool confirmed = false;  // 重复样本不能作为快动作的连续性证据。
+  if (interval > 0) {
+    const Eigen::Vector3d velocity =
+      (table_from_umi.translation() - sampled_hand_.translation()) / interval;  // m/s。
+    const Eigen::Vector3d spin = rotation_vector(
+      table_from_umi.linear() * sampled_hand_.linear().transpose()) / interval;  // rad/s。
+    const bool plausible = interval <= 0.060 && velocity.norm() <= 6.0 && spin.norm() <= 24.0;
+    confirmed = plausible && can_confirm_ &&
+      (velocity - linear_speed_).norm() <= 0.15 + 0.45 * linear_speed_.norm() &&
+      (spin - angular_speed_).norm() <= 0.4 + 0.45 * angular_speed_.norm() &&
+      !local_step(sampled_hand_, table_from_umi, translation_scale_);
+    if (large && confirmed) {
+      from = sampled_hand_;
+    }
+    // 一旦后续样本也不一致，只允许回到可信锚点或超时脱开，避免接受偏移后的新轨迹。
+    can_confirm_ = plausible && (!hold_since_ns_ || confirmed || !large);
+    linear_speed_ = velocity;
+    angular_speed_ = spin;
+    sampled_time_s_ = tracker_time_s;
+    sampled_hand_ = table_from_umi;
+  }
+  if ((large && !confirmed) || (interval == 0 && !repeated)) {
+    if (!hold_since_ns_) {
+      hold_since_ns_ = now_ns;
+    }
+    return std::nullopt;
+  }
+  hold_since_ns_ = 0;
+  return from;
 }
 
 MotionCommand RelativeMotion::advance(const Eigen::Isometry3d &table_from_umi,
-  const Joints &measured_rad, const GripperVision &vision, int64_t now_ns)
+  const Joints &measured_rad, const GripperVision &vision, int64_t now_ns,
+  std::optional<double> tracker_time_s, const BodySample *body)
 {
   if (!fresh(now_ns, vision.last_valid_ns, limits_.gripper_loss_ns)) {
     using namespace std::chrono;
@@ -401,65 +599,66 @@ MotionCommand RelativeMotion::advance(const Eigen::Isometry3d &table_from_umi,
   }
   check_tracking(measured_rad, previous_.joint_rad, limits_.max_tracking_error_rad, false);
 
-  MotionCommand command = previous_;  // 漏检时保留上次实际发布的夹爪开度。
-  command.base_from_tcp = relative_tcp(
-    base_rotation_table_, table_from_umi_anchor_, previous_.base_from_tcp, table_from_umi,
-    translation_scale_);
-  compensate_return(table_from_umi, command.base_from_tcp);
-  double retreat_rad = 0.0;  // 所有检查通过后再提交保持状态。
-  const Joints solution = plan_target(command.base_from_tcp, command.held_joint, retreat_rad);
+  if (!table_from_umi.matrix().allFinite()) {
+    throw MotionRejected("手持 TCP 位姿无效");
+  }
+  const bool large = !local_step(table_from_umi_anchor_, table_from_umi, translation_scale_);
+  auto from = table_from_umi_anchor_;  // 确认快动作后仅跟随最新采样区间。
+  if (tracker_time_s) {
+    const bool was_held = hold_since_ns_ != 0;  // 旧状态机可能在本拍进入或退出保持。
+    const bool adjacent_local = local_step(sampled_hand_, table_from_umi, translation_scale_);
+    const auto origin = tracker_step_origin(table_from_umi, large, *tracker_time_s, now_ns);
+    if (!origin) {
+      if (body && !was_held) {
+        recovery_.begin(*body);
+      } else if (body && recovery_.observe(*body, adjacent_local)) {
+        // 两个锚点成对重置，恢复拍原样发布上一指令，接合高度参考继续沿用。
+        compensation_hand_ = table_from_umi_anchor_ = table_from_umi;
+        compensation_tcp_ = path_tcp_ = previous_.base_from_tcp;
+        previous_ns_ = now_ns;
+        retreat_rad_ = 0;
+        hold_since_ns_ = 0;
+        can_confirm_ = false;
+        recovery_.reset_history();
+        recovery_.accept(*body);
+        return previous_;
+      }
+      auto held = previous_;  // 已检查反馈和视觉有效期，保持关节和夹爪。
+      held.tracker_hold = true;
+      return held;
+    }
+    if (was_held) {recovery_.reset_history();}
+    from = *origin;
+  }
+  auto goal = relative_tcp(base_rotation_table_, from, path_tcp_,
+    table_from_umi, translation_scale_);
+  if (large && !tracker_time_s) {
+    checked_inverse(goal, "无采样时刻的整步");
+  }
+  compensate_return(from, table_from_umi, goal);
+  if (large && tracker_time_s) {
+    const auto &start = path_tcp_;  // 只对可信快动作限制候选路径长度。
+    const double distance = (goal.translation() - start.translation()).norm();
+    const double angle = Eigen::Quaterniond(start.linear()).angularDistance(
+      Eigen::Quaterniond(goal.linear()));
+    const double ratio = std::max({1.0, distance / kPreviewDistanceM, angle / kPreviewAngleRad});
+    goal = interpolate_tcp(start, goal, 1.0 / ratio);
+  }
 
-  // 迟到一拍时最多按正常周期前进一步，避免调度停顿后追赶。
+  // 迟到一拍仍最多按一个正常周期前进。
   const double dt = std::clamp(now_ns - previous_ns_, int64_t{0}, limits_.command_period_ns) * 1e-9;
-  Joints steps{};  // 保存完整逆解增量，单位 rad。逐轴截断会改变末端运动方向。
-  double speed_scale = 1.0;  // 由最慢到达目标的轴决定七轴共同进度。
-  double tracking_scale = 1.0;  // 跟随滞后时进一步同比减速。
-  for (size_t index = 0; index < command.joint_rad.size(); ++index) {
-    const double delta_rad = solution[index] - previous_.joint_rad[index];  // 到指令的距离。
-    const double step_rad = limits_.velocity_rad_s[index] * dt;  // 本周期最大步长。
-    steps[index] = delta_rad;
-    if (std::abs(delta_rad) > step_rad) {
-      speed_scale = std::min(speed_scale, step_rad / std::abs(delta_rad));
-    }
-    const double lead = previous_.joint_rad[index] - measured_rad[index];  // 有符号领先量。
-    if (lead * steps[index] > 0.0) {
-      // 偏差超过上限的一半才减速。保留非零比例，避免持续卡滞被无限逼近上限掩盖。
-      const double remaining = 1.0 - std::abs(lead) / limits_.max_tracking_error_rad;
-      tracking_scale = std::min(tracking_scale, std::clamp(2.0 * remaining, 0.25, 1.0));
-    }
-  }
-  for (size_t index = 0; index < steps.size(); ++index) {
-    command.joint_rad[index] += speed_scale * tracking_scale * steps[index];
-  }
-  check_tracking(measured_rad, command.joint_rad, limits_.max_tracking_error_rad, true);
-  check_direction(command);
+  auto planned = plan_step(goal, measured_rad, dt);  // 通过检查的指令和插值路径点。
+  auto &command = planned.command;  // 与本拍路径点一起提交的关节及夹爪目标。
   if (gripper_problem(vision, now_ns).empty()) {
     const double step = limits_.gripper_slew_per_s * dt;
     command.gripper_opening += std::clamp(*vision.opening - command.gripper_opening, -step, step);
   }
-  // 以本拍实际可发位置为起点，七轴同比截短未执行的位移，避免停手后长时间追赶。
-  const double horizon_s = 2.0 * limits_.command_period_ns * 1e-9;  // 两个正常周期，单位秒。
-  double keep = 1.0;  // 保留的剩余位移比例。
-  for (size_t i = 0; i < steps.size(); ++i) {
-    const double residual = std::abs(solution[i] - command.joint_rad[i]);  // 剩余弧度。
-    const double bound = limits_.velocity_rad_s[i] * horizon_s;  // 该轴积压上限，单位 rad。
-    if (residual > bound) {
-      keep = std::min(keep, bound / residual);
-    }
-  }
-  Joints reference = solution;  // 未截短时保留原始逆解。
-  if (keep < 1.0) {
-    for (size_t i = 0; i < reference.size(); ++i) {
-      reference[i] = command.joint_rad[i] + keep * (reference[i] - command.joint_rad[i]);
-    }
-    // 以截短关节对应的 TCP 和当前手持位姿重新建立映射，丢弃的位移不在下一拍补发。
-    command.base_from_tcp = actual_tcp(reference);
-  }
-  // 每一拍都以已接受的目标和当前手持位姿为新锚点，不积压减速或保持期间的位移。
+  // 仅接受本拍通过试算的路径进度，停手或保持后不追发剩余运动。
   table_from_umi_anchor_ = table_from_umi;
-  retreat_rad_ = retreat_rad;
-  reference_rad_ = reference;
+  path_tcp_ = planned.path_tcp;
+  retreat_rad_ = planned.retreat_rad;
   previous_ns_ = now_ns;
+  if (body) {recovery_.accept(*body);}
   previous_ = command;
   return command;
 }

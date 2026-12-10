@@ -20,7 +20,7 @@ umi_teleop:
     gripper_fresh_ms: 100
     gripper_loss_timeout_ms: 500
     # 手持夹爪尖端到机械臂 TCP 的三轴平移倍率，1.0 等比例，2.0 放大一倍。姿态和开度不变。
-    translation_scale: 1.5
+    translation_scale: 1.0
     max_joint_speed_rad_s: 1.0
     max_ik_jump_rad: 0.15
     max_tracking_error_rad: 0.20

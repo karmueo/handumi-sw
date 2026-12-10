@@ -302,7 +302,8 @@ void ViveTracker::run(const std::string &frame, const std::string &config, const
           pose = TrackerPose{
             quaternion_pose(Eigen::Vector3d(sample.pos),
               Eigen::Quaterniond(q[0], q[1], q[2], q[3]), "Vive Tracker 位姿"),
-            sample.pose_monotonic_ns, sample.battery_valid ? sample.battery_percent : -1,
+            sample.pose_monotonic_ns, sample.pose_sequence, sample.device_time_s,
+            sample.battery_valid ? sample.battery_percent : -1,
             sample.battery_charging != 0};
         } catch (const std::runtime_error &) {
           // 追踪线程继续轮询，后续有效样本可以恢复定位。

@@ -27,7 +27,8 @@ public:
   {
     Eigen::Isometry3d flange = Eigen::Isometry3d::Identity();  // 模拟的法兰位姿。
     flange.translation().x() = joint_rad.front() + bias;
-    flange.linear() = Eigen::AngleAxisd(joint_rad[1], Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    flange.linear() =
+      Eigen::AngleAxisd(joint_rad[1] + yaw_bias_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
     if (reversed_step && joint_rad.front() > 0.0 && joint_rad.front() < 0.03) {
       flange.translation().x() *= -1.0;
     }
@@ -37,7 +38,8 @@ public:
   /** @brief 模拟成功或失败的目标法兰逆解。 */
   std::optional<Joints> inverse(const Eigen::Isometry3d &pose, const Joints &seed) const override
   {
-    if (reject) {
+    ++inverse_calls;
+    if (reject || pose.translation().x() > max_x_m) {
       return std::nullopt;
     }
     Joints solution = seed;  // 使用本次种子确保不擅自改变无关轴。
@@ -48,9 +50,51 @@ public:
   }
 
   bool reject{false};  ///< 模拟目标不可达。
+  double max_x_m{std::numeric_limits<double>::infinity()};  ///< 超过此 X 位置的目标无法求解，单位 m。
+  mutable int inverse_calls{0};  ///< 当前测试累计的逆解调用数。
   double bias{0.0};  ///< 模拟逆解验回平移误差。
+  double yaw_bias_rad{0.0};  ///< 模拟逆解验回的偏航角误差，单位 rad。
   double jump{0.0};  ///< 模拟冗余关节发生跳变。
   bool reversed_step{false};  ///< 完整目标正确，但靠近起点的中间指令会反向。
+};
+
+/** @brief 模拟关节空间直线插值时 TCP 高度发生弯曲的运动学。 */
+class CurvedKinematics final : public Kinematics
+{
+public:
+  /**
+   * @brief 用前两轴计算 X 位置和非线性 Z 高度。
+   * @param[in] joint_rad 模拟关节角，单位 rad。
+   * @return 模拟法兰位姿，位置单位 m。
+   */
+  Eigen::Isometry3d forward(const Joints &joint_rad) const override
+  {
+    Eigen::Isometry3d flange = Eigen::Isometry3d::Identity();  // 模拟法兰位姿。
+    flange.translation().x() = joint_rad[0];
+    flange.translation().z() = joint_rad[1] - 3.0 * joint_rad[0] * joint_rad[0];
+    return flange;
+  }
+
+  /**
+   * @brief 求模拟逆解，为不足 25 mm 的正向目标计数并可注入高度偏差。
+   * @param[in] pose 模拟法兰目标，位置单位 m。
+   * @param[in] seed 保持无关轴的参考关节角，单位 rad。
+   * @return 模拟关节角，单位 rad。
+   */
+  std::optional<Joints> inverse(const Eigen::Isometry3d &pose, const Joints &seed) const override
+  {
+    Joints solution = seed;  // 只更新用于模拟 X 和 Z 的两个轴。
+    solution[0] = pose.translation().x();
+    solution[1] = pose.translation().z() + 3.0 * solution[0] * solution[0];
+    if (solution[0] > 0.0 && solution[0] < 0.025) {
+      ++shortened_targets;
+      solution[1] += shortened_height_error_m;
+    }
+    return solution;
+  }
+
+  mutable int shortened_targets{0};  ///< 记录缩短目标的逆解次数。
+  double shortened_height_error_m{0.0};  ///< 缩短目标的逆解验回高度偏差，单位 m。
 };
 
 /** @brief 创建用于测试的限速和失效判定阈值。 */
@@ -125,7 +169,7 @@ TEST(Motion, TranslationScaleAppliesOnlyToRelativePosition)
 }
 
 /** @brief 放大后仍检查逆解跳变，且回撤只抵消实际保留的行程。 */
-TEST(Motion, ScaledTranslationRespectsJumpAndBacklogLimits)
+TEST(Motion, ScaledTranslationRespectsJumpAndDropsUnsentMotion)
 {
   StubKinematics solver;  // 第一轴直接表示平移，便于核对丢弃量。
   RelativeMotion controller(
@@ -137,11 +181,12 @@ TEST(Motion, ScaledTranslationRespectsJumpAndBacklogLimits)
   EXPECT_THROW(controller.advance(umi, {}, vision, kStart + 20 * kMs), MotionRejected);
   umi.translation().x() = 0.05;
   const auto out = controller.advance(umi, {}, vision, kStart + 40 * kMs);  // 请求 100 mm。
-  EXPECT_NEAR(out.joint_rad[0], 0.02, 1e-10);
-  EXPECT_NEAR(out.base_from_tcp.translation().x(), 0.06, 1e-10);
+  EXPECT_GT(out.joint_rad[0], 0.0);
+  EXPECT_LE(out.joint_rad[0], 0.02 + 1e-10);
+  EXPECT_NEAR(out.base_from_tcp.translation().x(), out.joint_rad[0], 1e-10);
   umi.translation().x() = 0.025;
   const auto half = controller.advance(umi, out.joint_rad, vision, kStart + 60 * kMs);
-  EXPECT_NEAR(half.base_from_tcp.translation().x(), 0.03, 1e-10);
+  EXPECT_NEAR(half.base_from_tcp.translation().x(), 0.5 * out.joint_rad[0], 1e-10);
   umi.translation().x() = 0.0;
   const auto back = controller.advance(umi, half.joint_rad, vision, kStart + 80 * kMs);
   EXPECT_NEAR(back.base_from_tcp.translation().x(), 0.0, 1e-10);
@@ -159,6 +204,7 @@ TEST(Motion, RejectsInvalidTranslationScale)
   }
 }
 
+/** @brief 从实测反馈接合，验证指令步长上限和 TCP 预览一致性。 */
 TEST(Motion, StartsFromFeedbackThenLimitsAppliedJointAndGripperCommands)
 {
   StubKinematics solver;
@@ -175,13 +221,13 @@ TEST(Motion, StartsFromFeedbackThenLimitsAppliedJointAndGripperCommands)
   EXPECT_DOUBLE_EQ(initial.gripper_opening, 0.2);
   umi.translation().x() = 0.1;
   const auto stepped = controller.advance(umi, measured, valid, kStart + 40 * kMs);
-  EXPECT_DOUBLE_EQ(stepped.joint_rad[0], 0.22);
-  // 限速后预览显示保留的目标，含两拍积压和工具偏移。
-  EXPECT_DOUBLE_EQ(stepped.base_from_tcp.translation().x(), 0.22 + 0.04 + 0.12);
+  EXPECT_GT(stepped.joint_rad[0], 0.2);
+  EXPECT_LE(stepped.joint_rad[0], 0.22 + 1e-10);
+  EXPECT_DOUBLE_EQ(stepped.base_from_tcp.translation().x(), stepped.joint_rad[0] + 0.12);
   EXPECT_DOUBLE_EQ(stepped.gripper_opening, 0.24);
 }
 
-/** @brief 桌面正 Z 对准基座 X 时，诊断仍区分手持、保留目标和实测三种高度。 */
+/** @brief 桌面正 Z 对准基座 X 时，诊断区分手持、下发指令和实测三种高度。 */
 TEST(Motion, ReportsRelativeTableHeightForEachPoseAndResetsAtEngagement)
 {
   StubKinematics solver;  // 用关节一模拟桌面法向位移。
@@ -194,12 +240,14 @@ TEST(Motion, ReportsRelativeTableHeightForEachPoseAndResetsAtEngagement)
   const GripperVision vision{kStart, kStart, 0.2};  // 唯一控制周期内有效。
   controller.engage(umi, measured, 0.2, vision, kStart);
   umi.translation().z() += 0.1;
-  controller.advance(umi, measured, vision, kStart + 20 * kMs);
+  const auto command = controller.advance(umi, measured, vision, kStart + 20 * kMs);  // 本拍已发位姿。
   measured[0] -= 0.003;
   const auto actual = controller.actual_tcp(measured);  // 模拟实际向下偏移 3 mm。
-  const auto dz = controller.height_changes(umi, actual);  // 保留的目标包含两拍积压。
+  const auto dz = controller.height_changes(umi, actual);  // 目标高度取自本拍实际下发的指令。
   EXPECT_NEAR(dz.umi_mm, 100.0, 1e-8);
-  EXPECT_NEAR(dz.target_mm, 60.0, 1e-8);
+  EXPECT_NEAR(dz.target_mm, (command.joint_rad[0] - 0.1) * 1000.0, 1e-8);
+  EXPECT_GT(dz.target_mm, 0.0);
+  EXPECT_LE(dz.target_mm, 20.0 + 1e-8);
   EXPECT_NEAR(dz.actual_mm, -3.0, 1e-8);
   controller.engage(umi, measured, 0.2, vision, kStart + 40 * kMs);
   const auto reset = controller.height_changes(umi, actual);  // 接合后全部重新归零。
@@ -248,7 +296,8 @@ TEST(Motion, MarkerLossFreezesTheGripperButKeepsMovingUntilTimeout)
   umi.translation().x() = 0.1;
   const GripperVision missing{kStart + 50 * kMs, kStart, std::nullopt};
   const auto frozen = controller.advance(umi, measured, missing, kStart + 60 * kMs);
-  EXPECT_DOUBLE_EQ(frozen.joint_rad[0], 0.02);
+  EXPECT_GT(frozen.joint_rad[0], 0.0);
+  EXPECT_LE(frozen.joint_rad[0], 0.02 + 1e-10);
   EXPECT_DOUBLE_EQ(frozen.gripper_opening, 0.2);
   const GripperVision recovered{kStart + 70 * kMs, kStart + 70 * kMs, 0.0};
   const auto resumed = controller.advance(umi, measured, recovered, kStart + 80 * kMs);
@@ -291,7 +340,12 @@ TEST(Motion, RejectsInvalidFeedbackSolutionJumpAndForwardResidual)
   EXPECT_THROW(controller.advance(umi, measured, vision, kStart + 20 * kMs), MotionRejected);
   solver.bias = 0.0;
   solver.reject = true;
-  EXPECT_THROW(controller.advance(umi, measured, vision, kStart + 20 * kMs), MotionRejected);
+  solver.inverse_calls = 0;
+  auto local = umi;  // 使用有效的短距离请求，检查重试有界。
+  local.translation().x() = 0.01;
+  EXPECT_THROW(controller.advance(local, measured, vision, kStart + 20 * kMs), MotionRejected);
+  EXPECT_GT(solver.inverse_calls, 1);
+  EXPECT_LE(solver.inverse_calls, 7);
 }
 
 /** @brief 模拟反馈连续更新但执行滞后 12 个周期，确认双向运动均能减速并恢复。 */
@@ -307,24 +361,26 @@ TEST(Motion, SlowsBeforeLimitAndRecoversAfterDelayedFollowing)
     for (size_t tick = 1; tick < history.size(); ++tick) {
       const int64_t now = kStart + tick * 20 * kMs;  // 每次反馈和视觉均为新包。
       const auto &measured = history[tick > 12 ? tick - 12 : 0];  // 模拟执行滞后。
-      umi.translation().x() = direction * std::min(0.24, tick * 0.02);
+      const auto moving_ticks = std::min<size_t>(tick, 12) + (tick > 26 ? tick - 26 : 0);  // 手持移动拍数。
+      umi.translation().x() = direction * static_cast<double>(moving_ticks) * 0.02;
       history[tick] = controller.advance(umi, measured, {now, now, 0.2}, now).joint_rad;
       EXPECT_LE(std::abs(history[tick][0] - measured[0]), 0.20);
       EXPECT_LE(std::abs(history[tick][0] - history[tick - 1][0]), 0.02000001);
     }
-    EXPECT_DOUBLE_EQ(history[5][0], direction * 0.10);
-    EXPECT_LT(std::abs(history[12][0]), 0.20);
-    // 停手后只追到第 12 拍已发指令加两拍余量，不再补足原始 0.24 rad 目标。
-    EXPECT_NEAR(history.back()[0], history[12][0] + direction * 0.04, 1e-9);
-    EXPECT_NEAR(history.back()[0], history[30][0], 1e-9);
+    EXPECT_NEAR(history[5][0], direction * 0.10, 1e-9);
+    EXPECT_LT(direction * (history[12][0] - history[11][0]), 0.02);
+    // 手持静止期间保持原指令，反馈追上后继续响应新输入。
+    for (size_t tick = 13; tick <= 26; ++tick) {
+      EXPECT_EQ(history[tick], history[12]);
+    }
+    EXPECT_NEAR(history[27][0] - history[26][0], direction * 0.02, 1e-9);
   }
 }
 
-/** @brief 多轴同比减速，反向缩小误差时允许正常回退，夹爪仍按原速限更新。 */
+/** @brief 跟随误差减慢 TCP 路径进度，回撤允许恢复，夹爪独立限速。 */
 TEST(Motion, PreservesStepDirectionAndAllowsRetreat)
 {
-  StubKinematics solver;  // 冗余轴提供另一个运动分量。
-  solver.jump = 0.01;
+  StubKinematics solver;  // 同时跟随手持平移和偏航。
   RelativeMotion controller(
     solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
   auto umi = Eigen::Isometry3d::Identity();  // 模拟静止接合后开始移动。
@@ -333,17 +389,19 @@ TEST(Motion, PreservesStepDirectionAndAllowsRetreat)
   Joints measured{};  // 第一轴落后 0.15 rad。
   measured.front() = -0.15;
   umi.translation().x() = 0.1;
+  umi.rotate(Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitZ()));
   const auto slowed = controller.advance(umi, measured, vision, kStart + 20 * kMs);
-  EXPECT_NEAR(slowed.joint_rad.front(), 0.01, 1e-9);
-  // 两轴原始目标比为 10:1，即使最快的轴受限也不能分别截断。
-  EXPECT_NEAR(slowed.joint_rad.back(), 0.001, 1e-9);
+  EXPECT_GT(slowed.joint_rad.front(), 0.0);
+  EXPECT_LE(slowed.joint_rad.front(), 0.01 + 1e-9);
+  EXPECT_NEAR(slowed.joint_rad[1], 0.8 * slowed.joint_rad.front(), 1e-9);
   EXPECT_DOUBLE_EQ(slowed.gripper_opening, 0.24);
   umi.translation().x() = -0.02;  // 单拍回撤 0.12 rad，跨过接合点后保留新位移。
   const auto retreat = controller.advance(umi, measured, vision, kStart + 40 * kMs);
-  EXPECT_NEAR(retreat.joint_rad.front(), -0.01, 1e-9);
+  EXPECT_LT(retreat.joint_rad.front(), 0.0);
+  EXPECT_LE(slowed.joint_rad.front() - retreat.joint_rad.front(), 0.02 + 1e-9);
 }
 
-/** @brief 最终逆解验回正确时，限速产生的反向中间步也必须在下发前拒绝。 */
+/** @brief 大目标验回通过后，各个短步仍要拒绝反向正解，并保留失败前锚点。 */
 TEST(Motion, RejectsReversedLimitedStepBeforeUpdatingState)
 {
   StubKinematics solver;  // 模拟非线性正解在指令步长内发生反向。
@@ -354,15 +412,280 @@ TEST(Motion, RejectsReversedLimitedStepBeforeUpdatingState)
   controller.engage(umi, {}, 0.2, vision, kStart);
   umi.translation().x() = 0.1;
   solver.reversed_step = true;
-  try {
-    controller.advance(umi, {}, vision, kStart + 20 * kMs);
-    FAIL() << "反向的限速指令不应通过";
-  } catch (const MotionRejected &failure) {
-    EXPECT_NE(std::string(failure.what()).find("限速后 TCP 方向异常"), std::string::npos);
-  }
+  EXPECT_THROW(controller.advance(umi, {}, vision, kStart + 20 * kMs), MotionRejected);
+  EXPECT_NEAR(controller.input_step(umi, kStart + 20 * kMs).translation_mm, 100.0, 1e-9);
   solver.reversed_step = false;
   const auto retry = controller.advance(umi, {}, vision, kStart + 40 * kMs);
-  EXPECT_NEAR(retry.joint_rad[0], 0.02, 1e-9);
+  EXPECT_GT(retry.joint_rad[0], 0.0);
+  EXPECT_LE(retry.joint_rad[0], 0.02 + 1e-9);
+}
+
+/** @brief 受限时沿请求的 TCP 直线推进，停手后丢弃未执行位移。 */
+TEST(Motion, PlansFirstCommandAlongCartesianPathAndDropsUnsentMotion)
+{
+  CurvedKinematics solver;  // 均匀缩短关节步长会让小幅下降变成上升。
+  RelativeMotion controller(
+    solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  auto umi = Eigen::Isometry3d::Identity();  // 桌面系手持位姿。
+  const GripperVision vision{kStart, kStart, 0.2};  // 试算和停手两拍均有有效夹爪反馈。
+  controller.engage(umi, {}, 0.2, vision, kStart);
+  umi.translation() = Eigen::Vector3d(0.025, 0.0, -0.000100169);
+
+  const auto command = controller.advance(umi, {}, vision, kStart + 20 * kMs);  // 本拍待发指令。
+  const auto tcp = controller.actual_tcp(command.joint_rad);  // 用已选关节角验回实际方向。
+  EXPECT_GT(solver.shortened_targets, 0);
+  EXPECT_GT(tcp.translation().x(), 0.0);
+  EXPECT_LE(tcp.translation().x(), 0.02 + 1e-9);
+  EXPECT_LT(tcp.translation().z(), 0.0);
+  const double progress = tcp.translation().x() / umi.translation().x();  // TCP 路径的推进比例。
+  EXPECT_NEAR(tcp.translation().z(), progress * umi.translation().z(), 1e-12);
+  EXPECT_TRUE(command.base_from_tcp.matrix().isApprox(tcp.matrix(), 1e-9));
+
+  const auto still = controller.advance(umi, command.joint_rad, vision, kStart + 40 * kMs);  // 停手后的指令。
+  // 逐轴比较关节目标（rad），确认停手后没有补发剩余运动。
+  for (size_t axis = 0; axis < command.joint_rad.size(); ++axis) {
+    EXPECT_NEAR(still.joint_rad[axis], command.joint_rad[axis], 1e-9);
+  }
+}
+
+/** @brief 短步反向或越过原始高度时拒绝候选，保留上一拍状态。 */
+TEST(Motion, RejectsShortStepOutsideOriginalHeightRange)
+{
+  // 两种验回偏差都小于 3 mm 公差，分别产生细微反向和同向超调。
+  for (const double height_error_m : {0.00015, -0.002}) {
+    SCOPED_TRACE(height_error_m);
+    CurvedKinematics solver;  // 只给短步注入误差。
+    solver.shortened_height_error_m = height_error_m;
+    RelativeMotion controller(
+      solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+    const auto initial = Eigen::Isometry3d::Identity();  // 桌面系接合位姿。
+    auto umi = initial;  // 当前手持位姿。
+    const GripperVision vision{kStart, kStart, 0.2};  // 夹爪反馈在检查时保持有效。
+    const auto start = controller.engage(umi, {}, 0.2, vision, kStart);  // 接合时的安全指令。
+    umi.translation() = Eigen::Vector3d(0.025, 0.0, -0.000100169);
+
+    EXPECT_THROW(controller.advance(umi, {}, vision, kStart + 20 * kMs), MotionRejected);
+    EXPECT_GT(solver.shortened_targets, 0);
+    EXPECT_LE(solver.shortened_targets, 7);
+    const auto rejected_step = controller.input_step(umi, kStart + 20 * kMs);  // 以接合时刻为参考。
+    EXPECT_NEAR(rejected_step.interval_ms, 20.0, 1e-9);
+    EXPECT_NEAR(rejected_step.translation_mm, umi.translation().norm() * 1000.0, 1e-9);
+    const auto returned = controller.advance(initial, {}, vision, kStart + 40 * kMs);  // 手持返回接合位姿。
+    EXPECT_EQ(returned.joint_rad, start.joint_rad);
+  }
+}
+
+/** @brief 法兰姿态验回误差虽在容差内，仍拒绝与原方向相反的纯旋转。 */
+TEST(Motion, RejectsReverseRotationWithinForwardResidualTolerance)
+{
+  StubKinematics solver;  // 法兰的偏航角由关节二决定。
+  RelativeMotion controller(
+    solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  auto umi = Eigen::Isometry3d::Identity();  // 接合时没有旋转目标。
+  const GripperVision vision{kStart, kStart, 0.2};  // 有效夹爪反馈。
+  controller.engage(umi, {}, 0.2, vision, kStart);
+  umi.rotate(Eigen::AngleAxisd(0.006, Eigen::Vector3d::UnitZ()));
+  solver.yaw_bias_rad = -0.01;
+  try {
+    controller.advance(umi, {}, vision, kStart + 20 * kMs);
+    FAIL() << "正解偏航反向必须拒绝";
+  } catch (const MotionRejected &error) {
+    EXPECT_NE(std::string(error.what()).find("TCP 姿态"), std::string::npos);
+  }
+  solver.yaw_bias_rad = 0.0;
+  const auto command = controller.advance(umi, {}, vision, kStart + 40 * kMs);  // 故障后重新试算。
+  EXPECT_NEAR(command.joint_rad[1], 0.006, 1e-9);
+  EXPECT_TRUE(command.base_from_tcp.linear().isApprox(umi.linear(), 1e-9));
+}
+
+/** @brief 用现场量级的转腕确认快动作可限速，重复源帧不能确认，停手不追发。 */
+TEST(Motion, FastTrackerMotionNeedsDistinctCoherentSamples)
+{
+  StubKinematics solver;  // 两轴独立表达平移和转角。
+  RelativeMotion motion(solver, test_limits(), Eigen::Matrix3d::Identity(),
+    Eigen::Isometry3d::Identity(), 1.5);
+  auto hand = Eigen::Isometry3d::Identity();  // 桌面系手持位姿。
+  const GripperVision vision{kStart, kStart, 0.2};  // 全程有效的视觉反馈。
+  auto issued = motion.engage(hand, {}, 0.2, vision, kStart, 1.0);
+  hand.translation().x() = 0.09277;
+  hand.rotate(Eigen::AngleAxisd(0.3571, Eigen::Vector3d::UnitZ()));
+  EXPECT_TRUE(motion.advance(hand, {}, vision, kStart + 20 * kMs, 1.020).tracker_hold);
+  EXPECT_TRUE(motion.advance(hand, {}, vision, kStart + 40 * kMs, 1.020).tracker_hold);
+  for (int i = 2; i <= 3; ++i) {
+    hand.translation().x() += 0.09277;
+    hand.rotate(Eigen::AngleAxisd(0.3571, Eigen::Vector3d::UnitZ()));
+    const auto next = motion.advance(hand, issued.joint_rad, vision,
+      kStart + (i + 1) * 20 * kMs, 1.0 + i * 0.020);  // 新样本延续相同的六维运动。
+    EXPECT_FALSE(next.tracker_hold);
+    for (int joint : {0, 1}) {
+      EXPECT_GT(next.joint_rad[joint], issued.joint_rad[joint]);
+      EXPECT_LE(next.joint_rad[joint] - issued.joint_rad[joint], 0.020001);
+    }
+    issued = next;
+  }
+  EXPECT_EQ(motion.advance(hand, issued.joint_rad, vision, kStart + 100 * kMs, 1.080).joint_rad,
+    issued.joint_rad);
+}
+
+/** @brief 突跳后回到原轨迹可恢复，停留或在偏移后的新轨迹上移动则按时脱开。 */
+TEST(Motion, TrackerSpikeRecoveryAndPersistentOffset)
+{
+  StubKinematics solver;  // 只在可信的小步上进行求解。
+  RelativeMotion motion(solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  const auto origin = Eigen::Isometry3d::Identity();  // 最近可信锚点。
+  auto hand = origin;
+  const GripperVision vision{kStart, kStart, 0.2};  // 手持开度。
+  motion.engage(hand, {}, 0.2, vision, kStart, 1.0);
+  hand.translation().x() = 0.09;
+  const auto held = motion.advance(hand, {}, vision, kStart + 20 * kMs, 1.020);
+  EXPECT_TRUE(held.tracker_hold);
+  EXPECT_EQ(held.joint_rad, Joints{});
+  Joints stalled{};  // 保持期间实测仍需满足跟随误差检查。
+  stalled[0] = 0.3;
+  EXPECT_THROW(motion.advance(hand, stalled, vision, kStart + 30 * kMs, 1.020), MotionRejected);
+  const auto recovered = motion.advance(origin, {}, vision, kStart + 40 * kMs, 1.040);
+  EXPECT_FALSE(recovered.tracker_hold);
+  EXPECT_EQ(recovered.joint_rad, Joints{});
+  motion.engage(origin, {}, 0.2, vision, kStart, 1.0);
+  EXPECT_TRUE(motion.advance(hand, {}, vision, kStart + 20 * kMs, 1.020).tracker_hold);
+  EXPECT_TRUE(motion.advance(hand, {}, vision, kStart + 40 * kMs, 1.040).tracker_hold);
+  for (int i = 3; i <= 4; ++i) {
+    hand.translation().x() += 0.09;
+    EXPECT_TRUE(motion.advance(hand, {}, vision, kStart + i * 20 * kMs, 1.0 + i * 0.020).tracker_hold);
+  }
+  EXPECT_THROW(motion.advance(hand, {}, vision, kStart + 100 * kMs, 1.080), MotionRejected);
+}
+
+/** @brief 验回失败包含候选阶段、两项误差和目标及种子，便于离线复算。 */
+TEST(Motion, LogsFlangeResidualsWithUnitsAndStage)
+{
+  StubKinematics solver;
+  RelativeMotion motion(solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  auto hand = Eigen::Isometry3d::Identity();
+  const GripperVision vision{kStart, kStart, 0.2};
+  motion.engage(hand, {}, 0.2, vision, kStart, 1.0);
+  solver.bias = 0.01;
+  hand.translation().x() = 0.005;
+  try {
+    motion.advance(hand, {}, vision, kStart + 20 * kMs, 1.020);
+    FAIL() << "超差候选必须拒绝";
+  } catch (const MotionRejected &failure) {
+    const std::string reason = failure.what();
+    for (const auto fragment : {"路径候选", "10/3 mm", "0/0.03 rad", "目标 xyzw", "种子(rad)"}) {
+      EXPECT_NE(reason.find(fragment), std::string::npos) << reason;
+    }
+  }
+}
+
+/** @brief 回放脱敏的相对轨迹，覆盖收敛恢复、零步重锚及异常截止边界。 */
+TEST(Motion, ReplaysTrackerConvergenceAndRejectsPersistentOffsets)
+{
+  // 使用设备相对毫秒、本体外推残差和相对可信姿态角，省去现场绝对标定。
+  const std::array<double, 8> times{0, 15.98, 31.97, 55.94, 79.92, 95.90, 119.88, 135.86};
+  const std::array<double, 8> errors{0, 0, 0, 0, 7.59, 8.00, 10.59, 12.94};
+  const std::array<double, 8> angles{-0.025, -0.017, -0.0104, 0, 0.2639, 0.2342, 0.199, 0.1785};
+  enum Scenario { Recovery, Offset, Oscillation, Drift, Duplicate, Reordered, Deadline };
+  for (auto scenario : {Recovery, Offset, Oscillation, Drift, Duplicate, Reordered, Deadline}) {
+    SCOPED_TRACE(scenario);
+    StubKinematics solver;
+    RelativeMotion motion(solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity(), 1.5);
+    MotionCommand issued{};
+    BodySample sample{};
+    Eigen::Isometry3d hand;
+    for (size_t i = 0; i < times.size(); ++i) {
+      const double t = times[i] * 0.001;
+      sample.time = 1.0 + t;
+      sample.seq = i + 1;
+      sample.pose.setIdentity();
+      sample.pose.translation() = Eigen::Vector3d(0.4575 * t, errors[i] * 0.001, 0);
+      double turn = angles[i];
+      if (scenario == Offset && i > 4) {turn = angles[4];}
+      if (scenario == Oscillation && i == 6) {turn = angles[5] + 0.01;}
+      if (scenario == Drift && i == 6) {sample.pose.translation().y() = 0.025;}
+      if (scenario == Duplicate && i == 6) {sample.seq = i; sample.time = 1 + times[5] * 0.001;}
+      if (scenario == Reordered && i == 6) {sample.time = 1 + times[4] * 0.001;}
+      sample.pose.linear() = Eigen::AngleAxisd(turn, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      hand = sample.pose;  // 模拟求解器只映射 X 和偏航，独立传入本体平移。
+      hand.translation().y() = 0;
+      const int64_t now = kStart + (scenario == Deadline && i == 7 ? 160 : i * 20) * kMs;
+      const GripperVision vision{now, now, i >= 7 ? 0.9 : 0.2};
+      if (i == 0) {
+        issued = motion.engage(hand, {}, 0.2, vision, now, sample.time, &sample);
+        continue;
+      }
+      if ((scenario == Reordered && i == 6) || (scenario == Deadline && i == 7)) {
+        EXPECT_THROW(motion.advance(hand, issued.joint_rad, vision, now, sample.time, &sample), MotionRejected);
+        break;
+      }
+      const auto next = motion.advance(hand, issued.joint_rad, vision, now, sample.time, &sample);
+      if (i >= 4) {
+        EXPECT_EQ(next.tracker_hold, i < 7 || scenario != Recovery);
+        EXPECT_EQ(next.joint_rad, issued.joint_rad);
+        EXPECT_EQ(next.gripper_opening, issued.gripper_opening);
+      }
+      issued = next;
+    }
+    if (scenario == Reordered || scenario == Deadline) {continue;}
+    const auto now = kStart + 160 * kMs;
+    const GripperVision vision{now, now, 0.2};
+    ++sample.seq;
+    sample.time += 0.020;
+    if (scenario != Recovery) {
+      EXPECT_THROW(motion.advance(hand, issued.joint_rad, vision, now, sample.time, &sample), MotionRejected);
+      continue;
+    }
+    const auto stationary = motion.advance(hand, issued.joint_rad, vision, now, sample.time, &sample);
+    EXPECT_EQ(stationary.joint_rad, issued.joint_rad);
+    hand.translation().x() -= 0.005;
+    sample.pose.translation().x() -= 0.005;
+    ++sample.seq;
+    sample.time += 0.020;
+    const auto reversed = motion.advance(hand, issued.joint_rad, vision, now + 20*kMs, sample.time, &sample);
+    EXPECT_NEAR(reversed.joint_rad[0] - issued.joint_rad[0], -0.0075, 1e-8);
+  }
+}
+
+/** @brief 整个小幅目标逆解失败时，可以沿同一路径求可行短步。 */
+TEST(Motion, RetriesSmallTargetAfterEndpointInverseFailure)
+{
+  StubKinematics solver;  // 超过 18 mm 的目标失败，较短的候选可以精确求解。
+  solver.max_x_m = 0.018;
+  RelativeMotion controller(
+    solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  auto umi = Eigen::Isometry3d::Identity();  // 手持起点，对应关节零位。
+  const GripperVision vision{kStart, kStart, 0.2};  // 全程有效的夹爪反馈。
+  controller.engage(umi, {}, 0.2, vision, kStart);
+  umi.translation().x() = 0.025;
+  umi.rotate(Eigen::AngleAxisd(0.04, Eigen::Vector3d::UnitZ()));
+
+  const auto cmd = controller.advance(umi, {}, vision, kStart + 20 * kMs);  // 通过验回的缩短指令。
+  EXPECT_GT(cmd.joint_rad[0], 0.0);
+  EXPECT_LE(cmd.joint_rad[0], solver.max_x_m);
+  EXPECT_NEAR(cmd.joint_rad[1], 0.04 * cmd.joint_rad[0] / 0.025, 1e-9);
+  EXPECT_GT(solver.inverse_calls, 1);
+  EXPECT_LE(solver.inverse_calls, 7);
+}
+
+/** @brief 平移或转角超出局部范围时，整步失败仍须脱开。 */
+TEST(Motion, RejectsLargeInputBeforeShorteningFailedEndpoint)
+{
+  StubKinematics solver;  // 若允许缩短，存在通过逆解的更短目标。
+  solver.max_x_m = 0.018;
+  RelativeMotion controller(
+    solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  const auto initial = Eigen::Isometry3d::Identity();  // 手持起点锚点。
+  const GripperVision vision{kStart, kStart, 0.2};  // 全程有效的夹爪反馈。
+  controller.engage(initial, {}, 0.2, vision, kStart);
+
+  auto long_translation = initial;  // 仅平移量超出局部范围。
+  long_translation.translation().x() = 0.032;
+  EXPECT_THROW(controller.advance(long_translation, {}, vision, kStart + 20 * kMs), MotionRejected);
+  auto large_turn = initial;  // 平移量正常，仅转角超出局部范围。
+  large_turn.translation().x() = 0.025;
+  large_turn.rotate(Eigen::AngleAxisd(0.11, Eigen::Vector3d::UnitZ()));
+  EXPECT_THROW(controller.advance(large_turn, {}, vision, kStart + 20 * kMs), MotionRejected);
+  EXPECT_EQ(solver.inverse_calls, 2);
+  EXPECT_NEAR(controller.input_step(large_turn, kStart + 20 * kMs).rotation_rad, 0.11, 1e-9);
 }
 
 /** @brief 关节上下限均提前减速，保持不积压，回撤时恢复，期间保留全部异常保护。 */
@@ -473,8 +796,8 @@ TEST(Motion, SlowRetreatReleasesHoldWithoutReplayingTheDeadband)
   EXPECT_TRUE(resumed);
 }
 
-/** @brief 已截短的参考仍能识别反向真实跳变，失败后不污染锚点或重新接合状态。 */
-TEST(Motion, RejectsRealJumpEvenWhenCloseToLastCommand)
+/** @brief 回程折算前先检查大幅反向跳变，失败后保留本次锚点。 */
+TEST(Motion, RejectsRealJumpBeforeReturnCompensation)
 {
   StubKinematics solver;  // 第一轴直接映射手持 X。
   RelativeMotion controller(
@@ -484,24 +807,50 @@ TEST(Motion, RejectsRealJumpEvenWhenCloseToLastCommand)
   controller.engage(umi, {}, 0.2, vision, kStart);
   umi.translation().x() = 0.10;
   const auto first = controller.advance(umi, {}, vision, kStart + 20 * kMs);
-  // 反向跳变 0.172637 rad，与已发指令仅差 0.132637 rad，仍应拒绝。
+  // 在回程折算前，原始反向请求超过 0.15 rad 的逆解连续性阈值。
   umi.translation().x() = 0.10 - 0.172637;
   try {
     controller.advance(umi, first.joint_rad, vision, kStart + 40 * kMs);
-    FAIL() << "不能用累积滞后抵消真实跳变";
+    FAIL() << "回程折算前应拒绝大幅反向跳变";
   } catch (const MotionRejected &failure) {
-    const std::string detail = failure.what();  // 验证两种差值分开报告。
-    EXPECT_NE(detail.find("上一拍参考相差 0.172637"), std::string::npos);
-    EXPECT_NE(detail.find("上次指令相差 0.132637"), std::string::npos);
+    const std::string detail = failure.what();  // 大幅请求触发逆解连续性保护。
+    EXPECT_NE(detail.find("逆解发生关节跳变"), std::string::npos);
+    EXPECT_NE(detail.find("0.172637"), std::string::npos);
   }
   umi.translation().x() = 0.10;
   const auto resumed = controller.advance(umi, first.joint_rad, vision, kStart + 60 * kMs);
-  EXPECT_NEAR(resumed.base_from_tcp.translation().x(), 0.06, 1e-9);
+  EXPECT_EQ(resumed.joint_rad, first.joint_rad);
+  EXPECT_TRUE(resumed.base_from_tcp.matrix().isApprox(first.base_from_tcp.matrix(), 1e-9));
   Joints measured{};  // 重新接合以新实测位置为准。
   measured[0] = -0.5;
   controller.engage(umi, measured, 0.2, vision, kStart + 80 * kMs);
   const auto reset = controller.advance(umi, measured, vision, kStart + 100 * kMs);
   EXPECT_EQ(reset.joint_rad, measured);
+}
+
+/** @brief 拒绝后仍以最近接受的手持位姿和控制时刻为诊断参考。 */
+TEST(Motion, ReportsUnclampedInputStepAfterRejection)
+{
+  StubKinematics solver;  // 以模拟关节跳变触发拒绝。
+  RelativeMotion controller(
+    solver, test_limits(), Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+  auto umi = Eigen::Isometry3d::Identity();  // 手持尖端在桌面系中的位姿。
+  const GripperVision vision{kStart, kStart, 0.2};  // 三次计算间视觉数据保持有效。
+  controller.engage(umi, {}, 0.2, vision, kStart);
+
+  umi.translation().x() = 0.010;
+  umi.rotate(Eigen::AngleAxisd(0.04, Eigen::Vector3d::UnitZ()));
+  const auto accepted = controller.advance(umi, {}, vision, kStart + 20 * kMs);  // 最近接受指令。
+  umi.translation().x() += 0.003;
+  umi.rotate(Eigen::AngleAxisd(0.08, Eigen::Vector3d::UnitZ()));
+  solver.jump = 0.2;
+  const int64_t now_ns = kStart + 56 * kMs;  // 模拟超过正常控制周期的间隔。
+  EXPECT_THROW(controller.advance(umi, accepted.joint_rad, vision, now_ns), MotionRejected);
+
+  const auto step = controller.input_step(umi, now_ns);  // 失败前的两个手持样本间隔与差量。
+  EXPECT_NEAR(step.interval_ms, 36.0, 1e-9);
+  EXPECT_NEAR(step.translation_mm, 3.0, 1e-9);
+  EXPECT_NEAR(step.rotation_rad, 0.08, 1e-9);
 }
 
 /** @brief 持续不动时必须拒绝越界候选，实测已越界时不得因回撤或减速跳过保护。 */
@@ -516,7 +865,7 @@ TEST(Motion, RejectsStallAndReportsTheOffendingJoint)
   bool stopped = false;  // 确认限速不会永久掩盖卡滞。
   for (int tick = 1; tick <= 25; ++tick) {
     const auto now = kStart + tick * 20 * kMs;  // 单调时间，单位纳秒。
-    umi.translation().x() = std::min(0.26, tick * 0.02);
+    umi.translation().x() = tick * 0.02;
     try {
       const auto command = controller.advance(umi, measured, {now, now, 0.2}, now);
       EXPECT_LE(command.joint_rad.front(), 0.20);

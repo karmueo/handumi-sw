@@ -25,6 +25,7 @@
 #include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -306,9 +307,9 @@ private:
   }
 
   /** @brief 从同一采样计算手持 TCP，可选同步发布 Tracker、电量和尖端位姿。 */
-  std::optional<Eigen::Isometry3d> current_umi_tcp(bool preview = false) const
+  std::optional<Eigen::Isometry3d> current_umi_tcp(
+    const std::optional<TrackerPose> &tracker, bool preview = false) const
   {
-    const auto tracker = tracker_->latest();
     if (!tracker || !fresh(monotonic_ns(), tracker->stamp_ns, tracker_timeout_ns_)) {
       return std::nullopt;
     }
@@ -463,14 +464,19 @@ private:
       return;
     }
     update_gripper();
-    const auto umi_tcp = current_umi_tcp();
+    const auto tracker = tracker_->latest();  // 与接合锚点同一份原生样本。
+    const auto umi_tcp = current_umi_tcp(tracker);
     const int64_t now_ns = monotonic_ns();
     response.message = readiness(now_ns, umi_tcp.has_value());
     if (!response.message.empty() || !umi_tcp) {
       return;
     }
     try {
-      const auto start = motion_->engage(*umi_tcp, joints_, gripper_feedback_, vision_, now_ns);
+      const BodySample body{tracker->table_from_tracker, tracker->device_time_s, tracker->sequence};
+      const auto start = motion_->engage(*umi_tcp, joints_, gripper_feedback_, vision_, now_ns, tracker->device_time_s, &body);
+      tracker_history_.clear();
+      tracker_history_.push_back(*tracker);
+      tracker_holding_ = false;
       ++engagement_id_;
       enabled_ = true;
       operator_detached_ = false;
@@ -525,6 +531,24 @@ private:
     status_pub_->publish(status);
   }
 
+  /** @brief 在故障或恢复时输出最近控制拍使用的样本，重复序号表示复用了定位。 */
+  void log_tracker_history(int64_t now_ns) const
+  {
+    for (size_t i = 1; i < tracker_history_.size(); ++i) {
+      const auto &sample = tracker_history_[i];  // 当前控制拍读取的定位。
+      const auto &previous = tracker_history_[i - 1];  // 上一控制拍读取的定位。
+      const Eigen::Quaterniond q(sample.table_from_tracker.linear());  // 本体桌面系姿态。
+      const auto pos = sample.table_from_tracker.translation();  // Tracker 本体位置，m。
+      RCLCPP_WARN(get_logger(),
+        "Tracker 序号 %llu，设备时间 %.6f s，采样间隔 %.2f ms，回调间隔 %.2f ms，"
+        "距当前 %.2f ms，本体 xyz(m) %.5f %.5f %.5f，xyzw %.5f %.5f %.5f %.5f",
+        static_cast<unsigned long long>(sample.sequence), sample.device_time_s,
+        (sample.device_time_s - previous.device_time_s) * 1000,
+        (sample.stamp_ns - previous.stamp_ns) * 1e-6, (now_ns - sample.stamp_ns) * 1e-6,
+        pos.x(), pos.y(), pos.z(), q.x(), q.y(), q.z(), q.w());
+    }
+  }
+
   /** @brief 检查所有输入和停止应答，运行单次控制及状态刷新。 */
   void tick()
   {
@@ -535,7 +559,8 @@ private:
     }
     initial_pose_->poll();
     const auto vision_gap_ns = update_gripper();  // 新旧有效识别间超限的间隔，纳秒。
-    const auto umi_tcp = current_umi_tcp(true);
+    const auto tracker = tracker_->latest();  // 同一份快照同时用于控制和时序诊断。
+    const auto umi_tcp = current_umi_tcp(tracker, true);
     const int64_t now_ns = monotonic_ns();
     auto problem = readiness(now_ns, umi_tcp.has_value(), enabled_);  // 空表明主要硬件和终端已就绪。
     if (enabled_ && vision_gap_ns > 0) {
@@ -553,10 +578,28 @@ private:
           disengage(problem, false);
           return;
         }
-        const auto command = motion_->advance(*umi_tcp, joints_, vision_, now_ns);  // 已验算的目标。
+        tracker_history_.push_back(*tracker);
+        if (tracker_history_.size() > 6) {
+          tracker_history_.pop_front();
+        }
+        const BodySample body{tracker->table_from_tracker, tracker->device_time_s, tracker->sequence};
+        const auto command = motion_->advance(*umi_tcp, joints_, vision_, now_ns, tracker->device_time_s, &body);  // 已验算的目标。
         publish_command(command);
         std::string status = "遥操已接合";  // 预览需区分主动保持与异常脱开。
-        if (command.held_joint != 0) {
+        if (command.tracker_hold != tracker_holding_) {
+          // 高频保持切换时限制日志写盘频率，故障脱开始终输出完整窗口。
+          if (command.tracker_hold && now_ns - last_tracker_dump_ns_ >= kNsPerSec) {
+            log_tracker_history(now_ns);
+            last_tracker_dump_ns_ = now_ns;
+          }
+          RCLCPP_WARN(get_logger(), "%s，保持 %.1f ms，%s", command.tracker_hold ?
+            "Tracker 输入突变，暂时保持" : "Tracker 输入恢复，继续限速跟随", command.tracker_hold ? 0.0 : (now_ns - tracker_hold_start_) * 1e-6, motion_->tracker_detail().c_str());
+          if (command.tracker_hold) {tracker_hold_start_ = now_ns;}
+          tracker_holding_ = command.tracker_hold;
+        }
+        if (command.tracker_hold) {
+          status += "，Tracker 输入突变，保持上一指令";
+        } else if (command.held_joint != 0) {
           status += "，joint" + std::to_string(std::abs(command.held_joint)) +
             " 接近运动边界，机械臂保持，请回撤";
           if (actual) {
@@ -576,11 +619,15 @@ private:
         const auto age_ms = (now().nanoseconds() - joints_stamp_ns_) / kNsPerMs;
         disengage(std::string(failure.what()) + "，关节反馈年龄 " +
           std::to_string(age_ms) + " ms", false);
+        log_tracker_history(now_ns);
         if (umi_tcp && actual) {
           const auto dz = motion_->height_changes(*umi_tcp, *actual);  // 先发停止请求，再输出诊断。
+          const auto step = motion_->input_step(*umi_tcp, now_ns);  // 距最近接受指令的时间与手持增量。
           RCLCPP_WARN(get_logger(),
-            "接合后高度变化（mm）手持 %.2f，最近接受的目标 %.2f，实测 %.2f",
-            dz.umi_mm, dz.target_mm, dz.actual_mm);
+            "接合后高度变化（mm）手持 %.2f，最近接受的目标 %.2f，实测 %.2f。"
+            "距最近接受指令 %.2f ms，手持位移 %.2f mm，转角 %.4f rad",
+            dz.umi_mm, dz.target_mm, dz.actual_mm,
+            step.interval_ms, step.translation_mm, step.rotation_rad);
         }
         return;
       }
@@ -599,6 +646,10 @@ private:
     publish_status(problem.empty() ? "已就绪，按 E 接合" : problem);
   }
 
+  std::deque<TrackerPose> tracker_history_;  ///< 最近六个控制拍的原生定位快照。
+  int64_t last_tracker_dump_ns_{0};  ///< 上次保持诊断输出的单调时刻，单位 ns。
+  int64_t tracker_hold_start_{0};  ///< 保持开始的单调时间 ns。
+  bool tracker_holding_{false};  ///< 上一拍是否因 Tracker 突变保持。
   Rm75Kinematics kinematics_;  ///< SDK 离线正逆解实例。
   std::unique_ptr<InitialPose> initial_pose_;  ///< 串行代理驱动初始位姿服务。
   Geometry geometry_;  ///< 本次运行固定使用的几何标定。
