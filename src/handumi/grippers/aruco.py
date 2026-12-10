@@ -143,6 +143,8 @@ class GripperOpennessEstimator:
         self.right_marker_id = int(right_marker_id)
         # 相对于输入图像尺寸的检测区域。
         self.roi_ratios = tuple(float(value) for value in roi_ratios)
+        # 连续遥操时优先搜索上一帧双标签附近，坐标为原始图像像素。
+        self._search_roi: tuple[int, int, int, int] | None = None
         # 上一帧有效的无量纲平滑结果。
         self._smoothed_openness: float | None = None
         # 最近一次估计中检测到的目标标签数量，供节点发布质量信息。
@@ -270,7 +272,8 @@ class GripperOpennessEstimator:
         return float(np.clip(normalized, 0.0, 1.0))
 
     def reset(self) -> None:
-        """清除平滑状态，使下一次有效估计直接采用当前帧结果。"""
+        """清除平滑与搜索区域，使下一帧从标定范围重新识别。"""
+        self._search_roi = None
         self._smoothed_openness = None
 
     @property
@@ -347,11 +350,108 @@ class GripperOpennessEstimator:
             return None
         return np.asarray(pose.translation_mm, dtype=np.float64)
 
-    def estimate(self, image: np.ndarray) -> OpennessEstimate | None:
+    def _detect_corners(
+        self, gray_image: np.ndarray, roi: tuple[int, int, int, int]
+    ) -> dict[int, np.ndarray]:
+        """在指定像素区域检测双标签，返回原图坐标系下的角点。"""
+        x_min, y_min, x_max, y_max = roi
+        # 限定在夹爪区域内检测，以降低计算量和背景误检概率。
+        roi_image = gray_image[y_min:y_max, x_min:x_max]
+        if self._detector is not None:
+            corners, marker_ids, _ = self._detector.detectMarkers(roi_image)
+        else:
+            corners, marker_ids, _ = cv2.aruco.detectMarkers(
+                roi_image, self._dictionary
+            )
+        if marker_ids is None:
+            return {}
+
+        # 目标标记的四角点和中心均恢复到原始完整图像坐标。
+        offset = np.asarray([x_min, y_min], dtype=np.float64)
+        return {
+            int(marker_id): detected_corners.reshape(4, 2).astype(np.float64) + offset
+            for detected_corners, marker_id in zip(corners, marker_ids.flatten())
+            if int(marker_id) in (self.left_marker_id, self.right_marker_id)
+        }
+
+    def _retry_tracking(
+        self, gray_image: np.ndarray, region: tuple[int, int, int, int]
+    ) -> dict[int, np.ndarray]:
+        """在同帧局部补边并变换尺度复检，仅接受原始区域内部的完整标签。"""
+        x0, y0, x1, y1 = region
+        patch = gray_image[y0:y1, x0:x1]
+        # 鱼眼画面下沿的标签容易与边界附近的暗块连成一个轮廓。
+        border = 32
+        padded = cv2.copyMakeBorder(
+            patch, border, border, border, border, cv2.BORDER_CONSTANT, value=255
+        )
+        height, width = padded.shape
+        for scale in (1, 2):
+            image = padded if scale == 1 else cv2.resize(
+                padded, (width // 2, height // 2), interpolation=cv2.INTER_AREA
+            )
+            h, w = image.shape
+            found = self._detect_corners(image, (0, 0, w, h))
+            if len(found) != 2:
+                continue
+            # 按像素中心还原到原图，补出的白边不得成为有效角点。
+            corners = {
+                key: (points + 0.5) * [width / w, height / h] - 0.5
+                + np.array([x0 - border, y0 - border])
+                for key, points in found.items()
+            }
+            if all(
+                np.all(points >= [x0 + 3, y0 + 3]) and np.all(points < [x1 - 3, y1 - 3])
+                for points in corners.values()
+            ):
+                return corners
+        return {}
+
+    def _find_marker_corners(
+        self, gray_image: np.ndarray, roi: tuple[int, int, int, int], *, track_roi: bool
+    ) -> dict[int, np.ndarray]:
+        """取出并清除上一帧的搜索窗口，检测双标签并返回原图像素角点。"""
+        search_roi = self._search_roi if track_roi else None
+        if search_roi and not (
+            roi[0] <= search_roi[0]
+            and roi[1] <= search_roi[1]
+            and search_roi[2] <= roi[2]
+            and search_roi[3] <= roi[3]
+        ):
+            # 未固定输入尺寸时，变更分辨率后旧窗口可能已越界。
+            search_roi = None
+        self._search_roi = None
+
+        corners = self._detect_corners(gray_image, search_roi or roi)
+        if not track_roi or len(corners) >= 2:
+            return corners
+
+        # 在同一帧复检，避免一次局部漏检清除平滑状态。
+        if search_roi is not None:
+            recovered = self._retry_tracking(gray_image, search_roi)
+            corners = recovered or self._detect_corners(gray_image, roi)
+        if len(corners) != 1:
+            return corners
+
+        # 首帧或重新定位时，借同一帧可见标签的高度限定横向复检带。
+        points = next(iter(corners.values()))
+        margin = max(32, int(np.ceil(np.ptp(points, axis=0).max())))
+        band = (
+            roi[0],
+            max(roi[1], int(points[:, 1].min()) - margin),
+            roi[2],
+            min(roi[3], int(points[:, 1].max()) + margin + 1),
+        )
+        return self._retry_tracking(gray_image, band) or corners
+
+    def estimate(
+        self, image: np.ndarray, *, track_roi: bool = False
+    ) -> OpennessEstimate | None:
         """估计单帧原始鱼眼图像中的无量纲夹爪距离。
 
         Args:
             image: 灰度、BGR 或 BGRA 原始鱼眼图像数组。
+            track_roi: 连续帧先搜索上次双标签附近，漏检时在同帧复检并回退至标定范围。
 
         Returns:
             两枚目标标记及其 PnP 位姿均有效时返回结果，否则返回 ``None``。
@@ -383,26 +483,7 @@ class GripperOpennessEstimator:
             int(round(image_width * x_max_ratio)),
             int(round(image_height * y_max_ratio)),
         )
-        x_min, y_min, x_max, y_max = roi
-        # 限定在夹爪区域内检测，以降低计算量和背景误检概率。
-        roi_image = gray_image[y_min:y_max, x_min:x_max]
-        if self._detector is not None:
-            corners, marker_ids, _ = self._detector.detectMarkers(roi_image)
-        else:
-            corners, marker_ids, _ = cv2.aruco.detectMarkers(
-                roi_image, self._dictionary
-            )
-        if marker_ids is None:
-            self.reset()
-            return None
-
-        # 目标标记的四角点和中心均恢复到原始完整图像坐标。
-        offset = np.asarray([x_min, y_min], dtype=np.float64)
-        marker_corners = {
-            int(marker_id): detected_corners.reshape(4, 2).astype(np.float64) + offset
-            for detected_corners, marker_id in zip(corners, marker_ids.flatten())
-            if int(marker_id) in (self.left_marker_id, self.right_marker_id)
-        }
+        marker_corners = self._find_marker_corners(gray_image, roi, track_roi=track_roi)
         self._last_detected_marker_count = min(len(marker_corners), 2)
         if (
             self.left_marker_id not in marker_corners
@@ -435,6 +516,21 @@ class GripperOpennessEstimator:
                 + (1.0 - self.smoothing_alpha) * self._smoothed_openness
             )
         self._smoothed_openness = float(np.clip(smoothed_openness, 0.0, 1.0))
+
+        if track_roi:
+            # 按标签在图像中的大小预留半枚标签的移动空间，始终限制在标定范围内。
+            points = np.stack((left_corners, right_corners))
+            margin = max(32, int(np.ceil(np.ptp(points, axis=1).max() / 2)))
+            x0, y0 = points.min(axis=(0, 1)).astype(int) - margin
+            x1, y1 = points.max(axis=(0, 1)).astype(int) + margin + 1
+            window = (
+                max(roi[0], int(x0)),
+                max(roi[1], int(y0)),
+                min(roi[2], int(x1)),
+                min(roi[3], int(y1)),
+            )
+            if window != roi:
+                self._search_roi = window
 
         left_center = tuple(float(value) for value in left_corners.mean(axis=0))
         right_center = tuple(float(value) for value in right_corners.mean(axis=0))
