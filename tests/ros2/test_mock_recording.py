@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from textwrap import dedent
 
 import numpy as np
 import pytest
@@ -89,6 +90,95 @@ def test_record_defaults(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "续录时请用 --output-dir" in result.stderr
+
+
+@pytest.mark.skipif(
+    os.environ.get("HANDUMI_ROS_INTEGRATION") != "1",
+    reason="需要已加载的 ROS 录制包和本机 DDS loopback",
+)
+def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
+    """测量 30 Hz 模拟相机进入预览进程前的节拍，并验证断流后收到空画面。"""
+    import cv2
+
+    jpeg_path = tmp_path / "wrist.jpg"
+    assert cv2.imwrite(str(jpeg_path), np.full((64, 64, 3), 80, np.uint8))
+    python = tmp_path / "probe-python"
+    python.write_text(
+        f"#!{sys.executable}\n" + dedent('''\
+        import runpy
+        import sys
+        import time
+        from pathlib import Path
+
+        sys.argv.pop(0)
+        sys.path.insert(0, str(Path(sys.argv[0]).parent))
+        import record_preview
+
+        class PreviewProbe:
+            """在写入进程收到预览消息时记录单调时刻，不启动窗口。"""
+
+            def __init__(self) -> None:
+                """让相机在写入进程发出就绪消息前有时间开始发布。"""
+                time.sleep(1)
+
+            def update(self, _header: dict, jpeg: bytes, _saved: int) -> None:
+                """保存消息到达时刻（ns）及图像有无。"""
+                with Path("preview.log").open("a", encoding="ascii") as stream:
+                    print(time.monotonic_ns(), int(bool(jpeg)), file=stream)
+                if jpeg:
+                    print("PREVIEW_IMAGE", flush=True)
+                elif Path("camera_stopped").exists():
+                    print("PREVIEW_CLEARED", flush=True)
+
+            def close(self) -> None:
+                """探针不持有外部资源。"""
+
+        record_preview.RecordPreview = PreviewProbe
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        '''),
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    env = {
+        **os.environ,
+        "ROS_DOMAIN_ID": str(120 + os.getpid() % 80),
+        "ROS_LOCALHOST_ONLY": "1",
+        "ROS_LOG_DIR": str(tmp_path / "ros-log"),
+        "HF_HUB_OFFLINE": "1",
+    }
+    env.pop("ROS_DISCOVERY_SERVER", None)
+    mock_command = [
+        "/usr/bin/python3", "-u", str(Path(__file__).with_name("mock_robot.py")),
+        str(jpeg_path), "--reliable",
+    ]
+    record_command = ["ros2", "run", "umi_record", "record", "--handumi-python", str(python)]
+    with contextlib.ExitStack() as processes:
+        mock = processes.enter_context(subprocess.Popen(
+            mock_command, cwd=tmp_path, env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        ))
+        processes.callback(_stop, mock)
+        record = processes.enter_context(subprocess.Popen(
+            record_command, cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        ))
+        processes.callback(_stop, record)
+        assert record.stdout is not None and record.stdin is not None
+        _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE")
+        time.sleep(1.5)
+        _stop(mock)
+        (tmp_path / "camera_stopped").touch()
+        _wait_for_text(record.stdout.fileno(), record, "PREVIEW_CLEARED")
+        record.stdin.write(b"\x1b")
+        record.stdin.flush()
+        assert record.wait(timeout=15) == 0
+
+    samples = [line.split() for line in (tmp_path / "preview.log").read_text().splitlines()]
+    frames = [int(stamp) for stamp, has_jpeg in samples if has_jpeg == "1"]
+    assert len(frames) >= 8
+    # 按持续到达率区分 10 Hz 和旧的 30 Hz，允许 DDS 和 IPC 唤醒抖动。
+    assert (len(frames) - 1) * 1e9 / (frames[-1] - frames[0]) <= 12
+    assert samples[-1][1] == "0"
 
 
 @pytest.mark.skipif(

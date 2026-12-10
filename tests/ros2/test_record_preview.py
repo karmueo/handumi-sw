@@ -72,12 +72,12 @@ def test_camera_centers_reference_and_fits_axes(
 
 
 def test_preview_forwards_camera_frames_without_second_throttle() -> None:
-    """ROS 已控制节拍，模拟一秒 30 帧密集到达及队列拥塞。"""
+    """预览端直接转发 ROS 已采样的消息，并在队列拥塞时丢弃新消息。"""
     cls = runpy.run_path(str(PREVIEW))["RecordPreview"]
     preview = cls.__new__(cls)
     preview._process = Mock()
     preview._updates = Queue(maxsize=1)
-    for index in range(30):
+    for index in range(10):
         preview.update({"index": index}, b"jpeg", 0)
         preview.update({}, b"overflow", 0)
         assert preview._updates.get_nowait() == ({"index": index}, b"jpeg", 0)
@@ -118,22 +118,24 @@ def test_maximize_matches_exact_window_pid(monkeypatch: pytest.MonkeyPatch) -> N
 def test_preview_writes_wrist_and_tcp_to_rerun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """验证连续视频、断流、坏帧和恢复期间的图像及 TCP 日志。"""
+    """验证画面和状态独立于时间轴，并覆盖断流、坏帧和恢复。"""
     import rerun as rr
 
     preview = runpy.run_path(str(PREVIEW))
     logged = set()
-    wrist = []
-    statuses = []
+    wrist_updates = []
+    status_updates = []
     original_log = rerun_viewer.ManagedRerunViewer.log
+    nice = Mock(side_effect=PermissionError("无法调整调度优先级"))
+    monkeypatch.setattr(os, "nice", nice)
 
     def log(viewer, path, *args, **kwargs):
         """记录实体路径，同时使用真实 SDK 序列化全部数据。"""
         logged.add(path)
         if path == "wrist":
-            wrist.append(args[0])
+            wrist_updates.append((args[0], kwargs.get("static", False)))
         elif path == "status":
-            statuses.append(args[0].text.as_arrow_array()[0].as_py())
+            status_updates.append((args[0].text.as_arrow_array()[0].as_py(), kwargs.get("static", False)))
         return original_log(viewer, path, *args, **kwargs)
 
     monkeypatch.setattr(rerun_viewer.ManagedRerunViewer, "log", log)
@@ -142,6 +144,7 @@ def test_preview_writes_wrist_and_tcp_to_rerun(
 
     def open_file(application_id: str, **kwargs) -> rerun_viewer.ManagedRerunViewer:
         """用真实 SDK 记录到文件，省去窗口和 gRPC 连接。"""
+        assert kwargs["server_memory_limit"] == "64MiB"
         viewer = open_viewer(application_id, spawn=False, **kwargs)
         viewer.stream.save(recording)
         return viewer
@@ -179,12 +182,17 @@ def test_preview_writes_wrist_and_tcp_to_rerun(
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
 
+    nice.assert_called_once_with(10)
     assert "Rerun 预览不可用" not in capsys.readouterr().err
     assert recording.stat().st_size > 1024
+    assert all(static for _, static in wrist_updates)
+    assert all(static for _, static in status_updates)
+    wrist = [item for item, _ in wrist_updates]
+    statuses = [status for status, _ in status_updates]
     assert [type(item) for item in wrist] == [rr.Image, rr.Image, rr.Clear, rr.Image, rr.Clear, rr.Image]
     assert ["末端相机 正常" in status for status in statuses] == [True, True, False, True, False, True]
     for frame, color in zip(wrist[:2], colors, strict=True):
-        pixels = np.array(frame.buffer.as_arrow_array()[0].as_py()).reshape(16, 32, 3)
+        pixels = np.array(frame.buffer.as_arrow_array()[0].as_py()).reshape(8, 16, 3)
         np.testing.assert_allclose(pixels[0, 0], color, atol=3)
     assert {
         "wrist", "status", "umi/reference/axes", "umi/tracker/axes", "umi/tcp/axes",

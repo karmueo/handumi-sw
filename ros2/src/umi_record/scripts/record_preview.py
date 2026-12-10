@@ -110,8 +110,11 @@ def _maximize_viewer(pid: int | None) -> None:
 
 
 def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
-    """在最大化的 Rerun 中同时显示末端相机、采集状态和两组 TCP。"""
+    """以较低 CPU 调度优先级显示末端相机、采集状态和两组 TCP。"""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # 降低预览子进程的优先级，随后启动的 Viewer 会继承该设置。
+    with suppress(OSError):
+        os.nice(10)
     try:
         import rerun.blueprint as rrb
 
@@ -120,7 +123,9 @@ def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
         # 仅预览子进程在有 XWayland 时使用 X11，便于按进程号操作窗口。
         if os.environ.get("DISPLAY"):
             os.environ.pop("WAYLAND_DISPLAY", None)
-        with open_managed_rerun("umi_ros2_record", use_global=False, memory_limit="512MiB") as viewer:
+        with open_managed_rerun(
+            "umi_ros2_record", use_global=False, memory_limit="512MiB", server_memory_limit="64MiB",
+        ) as viewer:
             # 窗口可能等到第一帧绘制才出现，等待窗口时继续发送预览。
             if viewer.process_id is not None:
                 threading.Thread(target=_maximize_viewer, args=(viewer.process_id,), daemon=True).start()
@@ -160,7 +165,7 @@ def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
 def _render_updates(
     viewer: ManagedRerunViewer, updates: Any, stop: Any, parent_pid: int
 ) -> None:
-    """绘制腕部图像和 TCP 位姿，清除本次消息中缺失的画面或位姿。"""
+    """实时显示腕部画面和采集状态，并按时间轴记录 TCP 位姿。"""
     import cv2
     import numpy as np
 
@@ -173,19 +178,20 @@ def _render_updates(
         except Empty:
             continue
         viewer.set_time("preview", duration=time.monotonic())
-        # 仅预览减半解码，避免 Viewer 异步解码落后于相机，原始 JPEG 仍由写盘进程保存。
+        # 解码时将预览宽高降至四分之一，减少送往 Viewer 的未压缩像素。
         frame = None
         if jpeg:
             with suppress(cv2.error):
-                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_4)
+        # 静态组件用最新值覆盖上一帧，暂停或拖动时间轴时也能监看实时画面。
         if frame is not None:
-            viewer.log("wrist", viewer.Image(frame, color_model="BGR"))
+            viewer.log("wrist", viewer.Image(frame, color_model="BGR"), static=True)
             wrist_visible = True
         elif wrist_visible:
-            viewer.log("wrist", viewer.Clear(recursive=False))
+            viewer.log("wrist", viewer.Clear(recursive=False), static=True)
             wrist_visible = False
         summary = _status_markdown(header, saved_episodes, frame is not None)
-        viewer.log("status", viewer.TextDocument(summary, media_type="text/markdown"))
+        viewer.log("status", viewer.TextDocument(summary, media_type="text/markdown"), static=True)
         for key, path, label, color, length in _POSES:
             pose = header.get(key)
             if pose is None:
@@ -206,7 +212,7 @@ def _render_updates(
 
 
 class RecordPreview:
-    """按 ROS 端的 30 FPS 节拍非阻塞投递，拥塞时仅丢弃预览帧。"""
+    """非阻塞投递 ROS 端采样的预览消息，队列满时丢弃本次预览。"""
 
     def __init__(self) -> None:
         """启动预览进程并创建一个单元素消息队列。"""

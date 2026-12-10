@@ -723,13 +723,15 @@ private:
     }
   }
 
-  /**
-   * @brief 按相机新帧投递预览，断流时继续发送状态和 TCP。
-   * @param time 当前轮询的单调时刻，用于控制预览节拍。
-   */
-  void send_preview(Steady::time_point time)
+  /** @brief 最多每 100 ms 投递一次最新预览，断流时继续发送状态和 TCP。 */
+  void send_preview()
   {
-    if (!preview_ || quit_sent_) {
+    // 写盘进程完成初始化后才接收消息，避免它启动时集中处理旧预览帧。
+    if (!preview_ || quit_sent_ || phase_ == Phase::Waiting) {
+      return;
+    }
+    const auto time = Steady::now();  // 判断本轮是否到达预览发送时间。
+    if (time < next_preview_) {
       return;
     }
     const auto time_ns = now().nanoseconds();  // 预览数据源使用同一台机器的 ROS 时钟。
@@ -738,11 +740,7 @@ private:
     {
       preview_image_.reset();
     }
-    if (preview_image_) {
-      if (time < next_preview_) {
-        return;
-      }
-    } else if (time < next_status_preview_) {
+    if (!preview_image_ && time < next_status_preview_) {
       return;
     }
     const auto * phase = "待录制";  // 预览中的录制状态。
@@ -787,14 +785,12 @@ private:
     }
     const auto jpeg = preview_image_ ?
       WorkerBridge::Jpeg(preview_image_, &preview_image_->data) : WorkerBridge::Jpeg{};  // 共享原图。
-    if (bridge_.enqueue(std::move(header), jpeg)) {
-      if (preview_image_) {
-        // 累加理想周期，避免 10 ms 轮询把每帧向上取整到 40 ms。
-        constexpr auto period = 1s / 30.0;  // 目标预览周期，单位秒。
-        next_preview_ = std::max(next_preview_ + std::chrono::duration_cast<Steady::duration>(period), time);
-        preview_image_.reset();
-      }
-      next_status_preview_ = time + (jpeg ? source_timeout_ : 100ms);
+    const bool queued = bridge_.enqueue(std::move(header), jpeg);  // 背压时本次预览可跳过。
+    const auto attempted = Steady::now();  // 本次入队尝试结束的单调时刻。
+    next_preview_ = attempted + 100ms;  // 以实际尝试时间为基准，避免停顿后补发。
+    if (queued && jpeg) {
+      preview_image_.reset();
+      next_status_preview_ = attempted + source_timeout_;
     }
   }
 
@@ -1223,7 +1219,7 @@ private:
         disable();
       }
       send_ready_frames();
-      send_preview(time);
+      send_preview();
       if (quitting_ && phase_ != Phase::Saving && !quit_sent_) {
         bridge_.enqueue(message("quit"));
         quit_sent_ = true;
@@ -1297,8 +1293,8 @@ private:
   Steady::time_point gripper_rx_{};  ///< 最新有效 Dex1-1 反馈接收时间。
   Steady::time_point command_rx_{};  ///< 最新有效目标消息的本机接收时间。
   Steady::time_point status_rx_{};  ///< 最新遥操状态接收时间。
-  Steady::time_point next_preview_{};  ///< 本机下一次预览的最早发送时间。
-  Steady::time_point next_status_preview_{};  ///< 断流时下一次发送无图状态的单调时刻。
+  Steady::time_point next_preview_{};  ///< 本机下一次可尝试投递预览的单调时刻。
+  Steady::time_point next_status_preview_{};  ///< 图像投递后最早可发送无图状态的单调时刻。
   Steady::time_point next_heartbeat_{};  ///< 本机下一次操作员心跳发送时间。
   Steady::time_point request_after_{};  ///< 服务请求的最早发送时间。
   Steady::time_point request_deadline_{};  ///< 在途服务调用截止时间。
