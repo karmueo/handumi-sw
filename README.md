@@ -2,11 +2,11 @@
 
 本指南从 Jetson（如 AGX Orin，Ubuntu ARM64）安装开始，涵盖 Vive UMI 标定、30 FPS 录制、数据检查、TCP 和 RM75B 关节数据转换、仿真回放与训练。准备 Python 3.12 或更新版、管理员权限、单台已配对的 Vive Tracker 3.0 与 Watchman 接收器、Lighthouse 基站、鱼眼 USB 相机和双 ArUco 夹爪。Vive 采集使用 libsurvive，关闭 SteamVR 即可，采集无需 ROS。RM75B 腕部与基座标定另用 ROS 2 Humble。
 
-除注明外，从 HandUMI 仓库根目录运行命令。新终端须按第 1.1.2 节激活 `.venv`，或使用 `uv run handumi`。Vive 设备映射为逻辑右侧。
+除注明外，从 HandUMI 仓库根目录运行命令。新终端须按第 1.2 节激活 `.venv`，或使用 `uv run handumi`。Vive 设备映射为逻辑右侧。
 
-## 1.1 安装与连接设备
+## 1 安装与连接设备
 
-### 1.1.1 安装系统依赖
+### 1.1 安装系统依赖
 
 先安装 `uv` 并加入 `PATH`。[uv 官方文档](https://docs.astral.sh/uv/)
 
@@ -44,9 +44,7 @@ sudo apt-get install \
 | `-y` | 自动确认安装提示 | 行为控制项 | 不传入时交互确认 |
 | 软件包列表（位置参数） | 待安装的系统构建库与 USB 工具 | 输入值 | 必填，无默认值 |
 
-<a id="12-安装项目依赖并编译原生-libsurvive-模块"></a>
-
-### 1.1.2 安装项目依赖并编译原生 libsurvive 模块
+### 1.2 安装项目依赖并编译原生 libsurvive 模块
 
 ```bash
 # 安装 Vive 和仿真依赖并编译原生模块
@@ -79,11 +77,11 @@ source \
 | --- | --- | --- | --- |
 | 脚本路径（位置参数） | 激活`.venv` 环境变量脚本 | 输入文件 | 必填，无默认值 |
 
-### 1.1.3 配置 Watchman USB 权限
+### 1.3 配置 Watchman USB 权限
 
 插入原装 Watchman（`28de:2101`）。优先安装 udev 规则。
 
-#### 1.1.3.1 永久授权
+#### 1.3.1 永久授权
 
 ```bash
 # 安装 Watchman udev 规则
@@ -124,7 +122,7 @@ sudo udevadm trigger
 | --- | --- | --- | --- |
 | 无 | 触发内核设备 udev 事件重放 | 不适用 | 不适用 |
 
-#### 1.1.3.2 临时授权
+#### 1.3.2 临时授权
 
 遇到 `LIBUSB_ERROR_ACCESS` 时，可为当前接收器节点临时授权。
 
@@ -159,7 +157,7 @@ sudo setfacl \
 | 设备路径（位置参数） | Watchman 对应的 USB 设备节点 | 输入兼输出（权限变更） | 必填，无默认值 |
 | `-un`（`id`） | 输出当前有效用户的名称 | 标准输出 | 省略时输出 UID、GID 等标识信息 |
 
-### 1.1.4 确认相机和 Tracker
+### 1.4 确认相机和 Tracker
 
 开启已配对的 Tracker 和 Lighthouse，每次只接入一个 Tracker。相机优先直连主机或接独立供电 Hub。
 
@@ -185,7 +183,7 @@ v4l2-ctl \
   --list-devices
 ```
 
-记录相机的 `...-video-index0` 稳定链接，将其写入 `configs/rig.yaml` 的 `cameras.right_wrist.index_or_path`，并按第 1.2.2 节写入 UMI 标定。无稳定链接时可填设备编号，如 `0` 对应 `/dev/video0`。[rig 模板](configs/rig.example.yaml)
+记录相机的 `...-video-index0` 稳定链接，将其写入 `configs/rig.yaml` 的 `cameras.right_wrist.index_or_path`，并按第 2.2 节写入 UMI 标定。无稳定链接时可填设备编号，如 `0` 对应 `/dev/video0`。[rig 模板](configs/rig.example.yaml)
 
 表 11 v4l2-ctl 参数
 
@@ -200,17 +198,17 @@ v4l2-ctl \
 | `cameras.right_wrist.index_or_path` | 选择 MCAP 采集相机设备 | 输入值 | 模板值为设备编号，支持非负整数或设备路径 |
 | `HANDUMI_SURVIVE_LIB`（环境变量） | 覆盖 HandUMI 原生库路径 | 输入文件 | 未设置时按默认路径查找 |
 
-## 1.2 标定
+## 2 标定
 
 先标定基站。只需纯 Vive 桌面坐标时可直接做三点法。完整 UMI 流程按几何配置、Tracker 与相机外参及时间偏移、TCP、桌面坐标的顺序执行。RM75B 手眼、法兰到 TCP 和基座标定仅在需要对应机器人部署数据时执行。
 
-### 1.2.1 Lighthouse 基站标定
+### 2.1 Lighthouse 基站标定
 
 首次安装、基站移动或增减、配置丢失或定位异常时执行。重标定前备份并移走旧的 `lighthouse_config.json`、`desk.frame` 和 `session.yaml`。旧桌面标定会锁定场景。更新基站后须重采三点，或重新验证 AprilGrid 会话并在失败时重标。[Vive 运行时](src/handumi/scripts/umi_capture.py) · [场景设置](src/handumi/tracking/vive.py)
 
 将 Tracker 静置在全部基站的共同视野内。
 
-#### 1.2.1.1 尚无 UMI 标定文件
+#### 2.1.1 尚无 UMI 标定文件
 
 接入相机并准备 `configs/rig.yaml`。下列命令进入待机后，保持静止 10–15 秒。确认基站配置已写入，抬起 Tracker 时 `+Z` 增大，再按 `q` 或 `Ctrl+C` 退出待机。
 
@@ -248,7 +246,7 @@ handumi mcap \
 | `--auto-start` | 跳过`[STANDBY]` 待机等待立即开录 | 行为控制项 | 默认等待按键（非 TTY 自动跳过） |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-#### 1.2.1.2 已有 UMI 几何配置
+#### 2.1.2 已有 UMI 几何配置
 
 有几何配置时可用预览。等待基站配置写入并确认位姿稳定。已导入时间偏移时也可用诊断，看到 `synchronized=True` 后检查配置文件。
 
@@ -286,7 +284,7 @@ handumi doctor \
 
 参数见表 14。
 
-### 1.2.2 准备 UMI 几何配置
+### 2.2 准备 UMI 几何配置
 
 首次创建以下文件。已有标定时直接编辑现有文件，避免覆盖实测数据。
 
@@ -333,7 +331,7 @@ cp \
 | `gripper.left_finger_tag_id` | 左指 ArUco 标记 ID | 输入值 | 必填，整数且与右指不同 |
 | `gripper.right_finger_tag_id` | 右指 ArUco 标记 ID | 输入值 | 必填，整数且与左指不同 |
 | `gripper.crop_reference` | 可选像素裁剪框`{left_x, top_y, right_x, bottom_y}` | 输入值 | 默认：未设置（使用全图）；设置时运行时四周外扩 50 px |
-| `time` | 时间偏移标定结果 | 输出字段 | 初始填`null`；由第 2.4.2 节导入自动写入 |
+| `time` | 时间偏移标定结果 | 输出字段 | 初始填`null`；由第 2.3.2 节导入自动写入 |
 
 已有外部鱼眼标定时，用导入命令填充 `intrinsics`、`distortion` 和 `resolution`。输入包含 `cam0.intrinsics`、`cam0.distortion_coeffs`、`cam0.resolution`，畸变模型为 `fisheye` 或 `equidistant`。
 
@@ -356,11 +354,11 @@ handumi calibrate import \
 | `--rig-config` | 指定 rig 配置文件路径 | 输入文件 | 默认：`configs/rig.yaml` |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.2.3 标定 Tracker 与相机
+### 2.3 标定 Tracker 与相机
 
-#### 1.2.3.1 录制外部标定输入
+#### 2.3.1 录制外部标定输入
 
-在视野内保留标定板，做变速平移和多轴旋转。标定录包使用世界坐标时加 `--no-survive-frame`。参数见第 1.2.1.1 节。
+在视野内保留标定板，做变速平移和多轴旋转。标定录包使用世界坐标时加 `--no-survive-frame`。参数见第 2.1.1 节。
 
 ```bash
 # 进入 MCAP 交互待机
@@ -382,7 +380,7 @@ handumi mcap \
   --duration 30
 ```
 
-#### 1.2.3.2 导入外参与时间偏移
+#### 2.3.2 导入外参与时间偏移
 
 用外部标定工具处理录包，将输出放入 `configs/calibration/umi/local/tracker_camera.yaml`。默认把 Tracker 到相机的矩阵求逆，转为项目使用的相机到 Tracker 矩阵。若文件已采用项目方向，加 `--no-invert`。时间偏移以秒计，遵循 `t_tracker = t_cam + time`。
 
@@ -399,7 +397,7 @@ handumi mcap \
 handumi calibrate umi import-tracker-camera
 ```
 
-在输入 YAML 或用 `--timestamp-source` 填写录包实际的 V4L2 取戳点 `eof` 或 `soe`。录制结束会显示该值，MCAP 图像话题也保存该值。导入更新 `calibration.yaml` 的 `tracker_camera` 和带取戳点的 `time`。外参改变后重做第 1.2.4 节。[参数定义](src/handumi/scripts/calibrate_umi.py)
+在输入 YAML 或用 `--timestamp-source` 填写录包实际的 V4L2 取戳点 `eof` 或 `soe`。录制结束会显示该值，MCAP 图像话题也保存该值。导入更新 `calibration.yaml` 的 `tracker_camera` 和带取戳点的 `time`。外参改变后重做第 2.4 节。[参数定义](src/handumi/scripts/calibrate_umi.py)
 
 表 19 Tracker 外参导入参数
 
@@ -414,7 +412,7 @@ handumi calibrate umi import-tracker-camera
 
 <a id="25-vivetracker到tcp标定"></a>
 
-### 1.2.4 标定 Vive Tracker 到 TCP
+### 2.4 标定 Vive Tracker 到 TCP
 
 先完成相机内参与 Tracker 外参。保持夹爪两标签清晰可见，实时标定只需 USB 相机。默认 `DICT_4X4_50`、16 mm、左 48、右 47。更换夹爪时核对标签定义和 `T_u_tag_tcp`。[标签定义](configs/calibration/gripper_aruco.yaml) · [抓取中心几何](configs/calibration/T_u_tag_tcp.yaml)
 
@@ -459,11 +457,11 @@ handumi calibrate umi vive-tcp \
 
 <a id="23-桌面坐标系标定"></a>
 
-### 1.2.5 标定桌面坐标系
+### 2.5 标定桌面坐标系
 
 桌面系 `+X` 向右、`+Y` 朝桌内、`+Z` 向上。选一种方法。默认目录应只有 `desk.frame` 或 `session.yaml` 其中一份。两份都存在时，录制须用 `--survive-frame` 或 `--session-calibration` 明确选择。
 
-#### 1.2.5.1 AprilGrid
+#### 2.5.1 AprilGrid
 
 完成 UMI 几何、外参与时间标定。固定 6×6 `tag36h11` 板，标签边长 55 mm，间距与边长之比为 0.3。靠操作者一行从左到右为 0–5，远端一行为 30–35。原点是标签区域中心到桌面的投影。将 `0.0082` 换成标签印刷面距桌面的实测高度（米），直接贴桌面填 `0`。
 
@@ -515,7 +513,7 @@ handumi calibrate umi verify-table \
 | `--no-preview` | 关闭 Rerun 实时预览窗口 | 行为控制项 | 默认开启预览 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-#### 1.2.5.2 Vive 三点法
+#### 2.5.2 Vive 三点法
 
 完成基站标定即可开始，无需相机和标定板。贴出不共线的 `O`、`X`、`Y`。从左前方原点向右取 `X`、朝桌内取 `Y`，例如各 40 cm。量取 Tracker 底部在 UMI 放平时距桌面的高度。当前治具示例是 178 mm，换治具后更新 rig 或传 `--frame-height`。
 
@@ -565,7 +563,7 @@ handumi calibrate umi verify-vive-table
 | `--survive-configfile` | 指定 libsurvive 基站配置文件路径 | 输入文件 | 默认：`configs/calibration/lighthouse_config.json` |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.2.6 标定 RM75B 腕相机手眼外参
+### 2.6 标定 RM75B 腕相机手眼外参
 
 本机使用同级 `hand_eye_calibration_mcap` 与其 ROS 2 Humble 环境。按该工作区的构建说明准备驱动和 Python 环境，分别启动 RM75B 控制端和腕相机，保持两端运行。[构建和设备启动](../hand_eye_calibration_mcap/README.md#构建工作区)
 
@@ -598,9 +596,9 @@ ros2 run hand_eye_calibration_solver solve_hand_eye \
 
 <a id="27-机械臂末端法兰到-tcp-标定"></a>
 
-### 1.2.7 标定 RM75B 法兰到 TCP
+### 2.7 标定 RM75B 法兰到 TCP
 
-准备第 1.2.6 节的腕相机内外参和遥操配置。保持 Dex1-1 开度固定，两枚标签完整可见。默认 `DICT_4X4_50`、16 mm、左 43、右 44。实时采集前释放腕相机。[遥操配置](ros2/src/umi_teleop/config/teleop.yaml) · [标签定义](ros2/src/umi_teleop/config/end_gripper_aruco.yaml) · [抓取中心几何](ros2/src/umi_teleop/config/T_d_tag_tcp.yaml)
+准备第 2.6 节的腕相机内外参和遥操配置。保持 Dex1-1 开度固定，两枚标签完整可见。默认 `DICT_4X4_50`、16 mm、左 43、右 44。实时采集前释放腕相机。[遥操配置](ros2/src/umi_teleop/config/teleop.yaml) · [标签定义](ros2/src/umi_teleop/config/end_gripper_aruco.yaml) · [抓取中心几何](ros2/src/umi_teleop/config/T_d_tag_tcp.yaml)
 
 ```bash
 # 实时求解 Link7 到抓取中心的外参
@@ -634,11 +632,11 @@ uv run handumi calibrate robot-tcp \
 
 <a id="28-机械臂基坐标系到桌面坐标系的标定"></a>
 
-### 1.2.8 标定 RM75B 基座到桌面
+### 2.8 标定 RM75B 基座到桌面
 
 准备本次示教使用的 `desk.frame`、手持相机与 Tracker 标定、腕相机的鱼眼内参与手眼外参。采集期间保持底座、桌面与标签固定。[摆位示意和求解说明](docs/source/physical_robots/rm75b_table_base_calibration.md)
 
-#### 1.2.8.1 布置标签和会话
+#### 2.8.1 布置标签和会话
 
 在 `configs/rig.yaml` 的 `deployment.lab` 填写非空实验室标识。沿桌面两个方向分散布置标签，选一枚作地图锚点。相邻手持视角须通过共同标签连到锚点，单锚点也可用多视角求解。
 
@@ -658,7 +656,7 @@ mkdir \
 | `session`（Shell 变量） | 指向本次求解和验收目录 | 输入兼输出目录 | 示例 `$PWD/outputs/rm75b-table-01` |
 | `deployment.lab`（rig） | 标识部署实验室 | 输入值 | 必填，非空字符串 |
 
-#### 1.2.8.2 录制手持数据
+#### 2.8.2 录制手持数据
 
 ```bash
 # 用示教桌面系录制手持相机和 Tracker
@@ -667,9 +665,9 @@ handumi mcap \
   -o "$session/umi"
 ```
 
-按空格或回车开始，在正上方及不同方向和高度的斜上方停稳采集。锚点建议覆盖约六个视角，其余标签也需从多个位置拍清。按空格或回车保存。每个含手持图像的分片须有与 `time.timestamp_source` 一致的取戳点，缺失时重录。参数见第 1.2.1.1 节。
+按空格或回车开始，在正上方及不同方向和高度的斜上方停稳采集。锚点建议覆盖约六个视角，其余标签也需从多个位置拍清。按空格或回车保存。每个含手持图像的分片须有与 `time.timestamp_source` 一致的取戳点，缺失时重录。参数见第 2.1.1 节。
 
-#### 1.2.8.3 填写求解配置
+#### 2.8.3 填写求解配置
 
 ```bash
 # 创建本次会话的求解配置
@@ -696,11 +694,11 @@ cp \
 | `image_topic` | 选择手持图像话题 | 输入标识 | 默认 `/camera/image_raw/compressed` |
 | `pose_topic` | 选择桌面系 Tracker 位姿话题 | 输入标识 | 默认 `/tracker/pose` |
 
-#### 1.2.8.4 采集腕部求解姿态
+#### 2.8.4 采集腕部求解姿态
 
-按第 1.2.6 节启动设备，使用独立工作区的桌面离散 AprilTag 流程。配置 `target_type: discrete_apriltags`，同步标签族、尺寸与 ID，选择主标签。启动时使用相同的腕相机内参、已标定的 `prior_path` 和实测围栏。示教使主标签清晰可见，停稳按 `r`、按 `a` 自动采集，使从不同方向拍清所有登记标签。空格暂停，`q` 保存。把 `dataset/table_tag/session_<时间>/` 填入 `wrist_solve_mcap`。[桌面离散 AprilTag 采集说明](../hand_eye_calibration_mcap/README.md#采集桌面离散-apriltag)
+按第 2.6 节启动设备，使用独立工作区的桌面离散 AprilTag 流程。配置 `target_type: discrete_apriltags`，同步标签族、尺寸与 ID，选择主标签。启动时使用相同的腕相机内参、已标定的 `prior_path` 和实测围栏。示教使主标签清晰可见，停稳按 `r`、按 `a` 自动采集，使从不同方向拍清所有登记标签。空格暂停，`q` 保存。把 `dataset/table_tag/session_<时间>/` 填入 `wrist_solve_mcap`。[桌面离散 AprilTag 采集说明](../hand_eye_calibration_mcap/README.md#采集桌面离散-apriltag)
 
-#### 1.2.8.5 求解基座位姿
+#### 2.8.5 求解基座位姿
 
 回到 HandUMI 的 Python 3.12 环境。若另开终端，重新选择会话目录。
 
@@ -722,7 +720,7 @@ uv run handumi calibrate robot-table solve \
 | `--rig-config` | 选取本机 rig 及部署路径 | 输入文件 | 默认 `configs/rig.yaml` |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-#### 1.2.8.6 独立验收
+#### 2.8.6 独立验收
 
 另录至少四个未用于求解的独立停稳机位，采集时用已登记标签作主标签，验收时各机位可使用任意已建图标签。沿用同一会话路径。
 
@@ -754,7 +752,7 @@ uv run handumi calibrate robot-table verify \
 
 参数见表 30。
 
-#### 1.2.8.7 发布本机部署标定
+#### 2.8.7 发布本机部署标定
 
 发布前核对验收报告与当前会话匹配，且至少有四个有效独立机位。
 
@@ -768,15 +766,15 @@ uv run handumi calibrate robot-table publish \
 
 参数见表 30。
 
-## 1.3 诊断与录制
+## 3 诊断与录制
 
 Rerun 中文显示需要系统中文字体。若提示 SDK 版本不匹配，按项目锁文件重新同步依赖。诊断、预览和录制在电量低于阈值且未充电时告警，连续运行时每 30 秒或电量下降时再次提示。
 
-### 1.3.1 设备诊断
+### 3.1 设备诊断
 
-完成几何与时间标定后，用第 1.2.1.2 节的诊断命令检查 Tracker、ArUco、同步和电量。桌面标定可稍后完成。采集就绪且收到电量后自动退出。采集超过 10 秒未就绪，或 20 秒内两项条件未同时满足时会报错。
+完成几何与时间标定后，用第 2.1.2 节的诊断命令检查 Tracker、ArUco、同步和电量。桌面标定可稍后完成。采集就绪且收到电量后自动退出。采集超过 10 秒未就绪，或 20 秒内两项条件未同时满足时会报错。
 
-### 1.3.2 实时预览
+### 3.2 实时预览
 
 ```bash
 # 查看实时画面并把低电量阈值临时调至 99%
@@ -785,9 +783,9 @@ handumi visualize \
   --low-battery-percent 99
 ```
 
-检查相机和 Tracker 的安装关系时可加 `--spatial-view`。空间轴红、绿、蓝分别对应 X、Y、Z。参数见第 1.2.1.2 节。
+检查相机和 Tracker 的安装关系时可加 `--spatial-view`。空间轴红、绿、蓝分别对应 X、Y、Z。参数见第 2.1.2 节。
 
-### 1.3.3 可选的时间偏移重标定
+### 3.3 可选的时间偏移重标定
 
 整条 Vive 录制链路使用 64 位 Linux 的 V4L2 MJPG 驱动单调时间戳。已有有效 V4L2 `time` 且硬件链路未变时可跳过。更换相机或 USB 链路后按工作流重新采集 AprilGrid 观测。[时间标定工作流](docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移)
 
@@ -811,9 +809,9 @@ handumi calibrate umi time \
 | `--no-preview` | 采集时关闭实时预览窗口 | 行为控制项 | 默认开启预览 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.3.4 录制与续录
+### 3.4 录制与续录
 
-正式录制前确认有效 `time` 和已验收的桌面标定。若多个相机节点难以区分，按第 1.1.4 节列出稳定链接，按链接指向的节点逐个核对画面。将下例 `/dev/video0` 替换为候选节点，按 `q` 退出。
+正式录制前确认有效 `time` 和已验收的桌面标定。若多个相机节点难以区分，按第 1.4 节列出稳定链接，按链接指向的节点逐个核对画面。将下例 `/dev/video0` 替换为候选节点，按 `q` 退出。
 
 ```bash
 # 预览指定 V4L2 节点的 MJPEG 画面
@@ -865,7 +863,7 @@ handumi record \
 | `--no-preview` | 关闭 Rerun 实时预览窗口 | 行为控制项 | 默认开启预览 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.3.5 离线转换原始录制
+### 3.5 离线转换原始录制
 
 退出录制后执行，使用独立且尚不存在的输出目录。
 
@@ -889,9 +887,9 @@ handumi dataset convert-umi \
 | `--workers` | 并行准备的回合数，实际不超过完整回合数 | 输入值 | 默认 `2`，正整数 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-## 1.4 检查数据
+## 4 检查数据
 
-### 1.4.1 检查录制质量
+### 4.1 检查录制质量
 
 ```bash
 # 检查跟踪、同步和设备健康
@@ -917,7 +915,7 @@ handumi validate \
 | `--help-advanced` | 显示高级选项帮助并退出 | 行为控制项 | 默认关闭 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.4.2 回放录制数据
+### 4.2 回放录制数据
 
 ```bash
 # 在 Rerun 回放全部回合
@@ -966,7 +964,7 @@ rerun \
 | --- | --- | --- | --- |
 | 路径或连接地址 | 打开回放记录或连接远程会话 | 输入文件或 URL | 可选，支持一个或多个 `.rrd` 路径或 Rerun 连接地址 |
 
-### 1.4.3 汇总 QA
+### 4.3 汇总 QA
 
 ```bash
 # 复用质量报告并跳过方向检查
@@ -990,11 +988,11 @@ handumi dataset qa \
 | `--dry-run` | 仅打印审查步骤而不执行 | 行为控制项 | 默认关闭 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-## 1.5 导出训练和回放数据
+## 5 导出训练和回放数据
 
-### 1.5.1 导出 TCP 数据
+### 5.1 导出 TCP 数据
 
-位置、轴角和夹爪开度组成 `[x,y,z,rx,ry,rz,gripper]`，分别用米、弧度和 0–1 开度。每段以该段首帧 TCP 为参考，保留末帧并跳过 `rejected` 回合。输出目录须不存在。使用第 1.2.7 节的新外参时，为导出和关节转换显式传入 `--robot-tcp-calibration` 指向生成的 YAML。
+位置、轴角和夹爪开度组成 `[x,y,z,rx,ry,rz,gripper]`，分别用米、弧度和 0–1 开度。每段以该段首帧 TCP 为参考，保留末帧并跳过 `rejected` 回合。输出目录须不存在。使用第 2.7 节的新外参时，为导出和关节转换显式传入 `--robot-tcp-calibration` 指向生成的 YAML。
 
 ```bash
 # 导出首帧相对 TCP 并附加 RM75B 元数据
@@ -1035,7 +1033,7 @@ handumi dataset export-tcp \
 
 核对 `meta/info.json` 的回合、帧数和图像尺寸，以及 `meta/handumi_tcp.json` 的回合映射、拒收原因与外参。元数据中图像尺寸按 `[高, 宽]` 记录，缩放时更新内参，刚体外参保持米制。[导出参数定义](src/handumi/scripts/export_tcp.py)
 
-### 1.5.2 对比 TCP 导出性能
+### 5.2 对比 TCP 导出性能
 
 使用已通过质量检查的本地数据。将示例 Git 引用替换成待比较的历史基准。
 
@@ -1064,7 +1062,7 @@ handumi dataset export-tcp \
 | `--resize-mode` | 测试图像缩放方式 | 行为控制项 | 默认：`stretch`；支持：`letterbox`、`center-crop`、`stretch` |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.5.3 转换为机器人关节数据
+### 5.3 转换为机器人关节数据
 
 准备目标机器人的桌面与 TCP 标定。转换逐帧检查 TCP 误差，失败的回合记入报告并跳过。输出关节角用弧度，夹爪开度归一化到 0–1。
 
@@ -1110,11 +1108,11 @@ handumi convert \
 | `--hub-token` | 上传时使用的 Hugging Face Token | 输入值 | 默认读取 `HF_TOKEN` |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-## 1.6 仿真回放与测试
+## 6 仿真回放与测试
 
-### 1.6.1 回放转换后的关节数据
+### 6.1 回放转换后的关节数据
 
-使用第 1.5.3 节的输出。数据变更后重新转换。`--approach-seconds 0` 从首帧开始，首帧仍须满足碰撞与可达检查。仿真驱动 Link7 与归一化开度，支持检查轨迹和夹爪开合。[参数定义](src/handumi/scripts/replay/replay_in_sim_joints.py)
+使用第 5.3 节的输出。数据变更后重新转换。`--approach-seconds 0` 从首帧开始，首帧仍须满足碰撞与可达检查。仿真驱动 Link7 与归一化开度，支持检查轨迹和夹爪开合。[参数定义](src/handumi/scripts/replay/replay_in_sim_joints.py)
 
 ```bash
 # 在 Viser 从首帧回放 RM75B 关节数据
@@ -1155,7 +1153,7 @@ handumi replay-joints \
 | `--help-advanced` | 显示高级选项 | 行为控制项 | 默认关闭 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
-### 1.6.2 运行 UMI 单元测试
+### 6.2 运行 UMI 单元测试
 
 同时安装 ROS 2 时可关闭第三方 pytest 插件自动加载，避免系统插件与项目 Python 环境冲突。
 
@@ -1173,11 +1171,11 @@ uv run pytest \
 | `PYTEST_DISABLE_PLUGIN_AUTOLOAD`（环境变量） | 禁止自动加载系统全局安装的第三方 pytest 插件 | 行为控制项 | 未设置时加载全部全局插件；设为`1` 关闭 |
 | 测试路径（位置参数） | 待运行的 pytest 测试目录或文件 | 输入目录/文件 | 默认：全仓测试；此处指定`tests/umi/` |
 
-## 1.7 模型训练
+## 7 模型训练
 
-### 1.7.1 TCP 扩散策略
+### 7.1 TCP 扩散策略
 
-使用支持相对回合起始 TCP 训练的外部 LeRobot 工作区。本机对照版本为该工作区的 0.6.2。准备可用的 CUDA/PyTorch、FFmpeg 和 torchcodec，以及第 1.5.1 节导出的 TCP 数据集。以下是手动单卡示例。将路径占位符换成实际路径。[外部工作区的训练说明](../lerobot/docs/umi/umi_dp_相对回合起始位_训练.md)
+使用支持相对回合起始 TCP 训练的外部 LeRobot 工作区。本机对照版本为该工作区的 0.6.2。准备可用的 CUDA/PyTorch、FFmpeg 和 torchcodec，以及第 5.1 节导出的 TCP 数据集。以下是手动单卡示例。将路径占位符换成实际路径。[外部工作区的训练说明](../lerobot/docs/umi/umi_dp_相对回合起始位_训练.md)
 
 ```bash
 # 进入外部 LeRobot 工作区

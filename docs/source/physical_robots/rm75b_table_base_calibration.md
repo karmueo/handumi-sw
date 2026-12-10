@@ -25,7 +25,7 @@ p_table = T_table_base @ p_base
 
 ## 2. 用手持 UMI 测标签在原桌面系中的位姿
 
-1. 在已加载 `desk.frame` 的环境运行 `handumi mcap`，确认 `/tracker/pose` 的 `header.frame_id` 为 `table`。保存原始图像和 Tracker 位姿。采集方法见仓库根目录 `README.md` 第 2.4.1 节。
+1. 在已加载 `desk.frame` 的环境运行 `handumi mcap`，确认 `/tracker/pose` 的 `header.frame_id` 为 `table`。保存原始图像和 Tracker 位姿。采集方法见仓库根目录 `README.md` 第 2.8.2 节。
 2. 对地图锚点取约 6 个停稳视角，例如正上方、左、右、前、后及一个不同高度的斜视角。每枚标签都应有数个四角清晰、带倾角的视图。每个视角尽量同时拍清多枚标签，相邻视角保留重叠标签，使标签通过共视关系连到锚点。
 3. 按现有时间偏移取图像曝光时刻对应的 Tracker 位姿。每台相机按自身的模型处理畸变，用实测方形的四角和检测到的像素角点估计 `T_umi_cam_tag`。两台相机都按标签编码方向排列角点，腕部转动后仍对应同一组物理角点。手持鱼眼可先按 `equidistant` 模型校正角点，再用与校正坐标匹配的内参求 PnP。[OpenCV PnP 位姿定义](https://docs.opencv.org/4.x/d5/d1f/calib3d_solvePnP.html)
 
