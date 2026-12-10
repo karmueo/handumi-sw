@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -52,8 +53,19 @@ def _camera(node, model):
                 distortion=distortion.tolist())
 
 
-def _flange_from_camera(path):
-    """读取第 2.6 节同一外参的两种保存方向，若两者共存则交叉检查。"""
+def load_wrist_intrinsics(
+    path: str | Path, *, default_model: str | None = None
+) -> dict[str, Any]:
+    """读取顶层或 cam0 内参，校验图像分辨率、焦距和对应的畸变模型。"""
+    source = _yaml(path)
+    node = source.get("cam0", source)
+    if not isinstance(node, dict):
+        raise TypeError("腕相机内参须为 cam0 或顶层光学参数映射")
+    return _camera(node, node.get("distortion_model", default_model))
+
+
+def load_flange_from_camera(path: str | Path) -> np.ndarray:
+    """读取第 2.6 节的手眼外参并返回相机光学系到 Link7 的米制变换。"""
     source = _yaml(path)
     forward = source.get("T_flange_cam")
     optical = source.get("cam0", {})

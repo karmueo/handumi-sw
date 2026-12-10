@@ -146,8 +146,9 @@ def test_open_managed_rerun_modes_idempotent_close_and_failure_cleanup(
     fail_proc.terminate.assert_called_once()
 
 
-def test_cleanup_registered_processes_and_sigint_subprocess_cleanup(tmp_path: Path) -> None:
-    """验证 atexit 清理函数与真实子进程收到 Ctrl+C (SIGINT) 时终止 Viewer。"""
+@pytest.mark.parametrize("close_window", [True, False], ids=["window-close", "ctrl-c"])
+def test_cleanup_registered_processes_and_wait_for_close(tmp_path: Path, close_window: bool) -> None:
+    """验证窗口进程先结束或终端收到 SIGINT 时，等待结束且父子进程均退出。"""
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     rerun_viewer.register_viewer_process(proc)
     rerun_viewer._cleanup_registered_processes()
@@ -174,13 +175,8 @@ def fake_spawn(**kwargs):
     return p, 19999
 
 rerun_viewer.spawn_managed_viewer = fake_spawn
-viewer = rerun_viewer.open_managed_rerun("sigint_test")
-print("READY", flush=True)
-try:
-    while True:
-        time.sleep(0.1)
-finally:
-    viewer.close()
+with rerun_viewer.open_managed_rerun("wait_test") as viewer:
+    viewer.wait_for_close()
 """
     parent = subprocess.Popen(
         [sys.executable, "-c", script],
@@ -190,10 +186,14 @@ finally:
     )
     try:
         ready_line = parent.stdout.readline().strip() if parent.stdout else ""
-        assert ready_line == "READY"
+        assert "Ctrl+C" in ready_line
         viewer_pid = int(pid_file.read_text(encoding="utf-8"))
-        parent.send_signal(signal.SIGINT)
-        parent.wait(timeout=5.0)
+        assert parent.poll() is None
+        if close_window:
+            os.kill(viewer_pid, signal.SIGTERM)
+        else:
+            parent.send_signal(signal.SIGINT)
+        assert parent.wait(timeout=5.0) == 0
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             try:
@@ -203,7 +203,7 @@ finally:
             time.sleep(0.05)
         else:
             os.kill(viewer_pid, signal.SIGKILL)
-            pytest.fail(f"父进程收到 SIGINT 退出后，Viewer 子进程 {viewer_pid} 仍未退出")
+            pytest.fail(f"父进程退出后，Viewer 子进程 {viewer_pid} 仍未退出")
     finally:
         if parent.poll() is None:
             parent.kill()

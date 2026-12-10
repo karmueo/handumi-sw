@@ -18,8 +18,9 @@ from handumi.calibration.robot_table_camera import (
     _Camera,
     _camera,
     _detect,
-    _flange_from_camera,
     _yaml,
+    load_flange_from_camera,
+    load_wrist_intrinsics,
     make_detector,
 )
 from handumi.calibration.umi import transform, v4l2_timing
@@ -511,12 +512,10 @@ def load_inputs(
     accepted = set(config["tags"])
     if phase == "solve" and wrist_mcap is None:
         wrist_mcap = config.get("wrist_solve_mcap")
-    wrist_source = _yaml(config["wrist_intrinsics"])
-    wrist_node = wrist_source.get("cam0", wrist_source)
-    if not isinstance(wrist_node, dict):
-        raise TypeError("腕相机内参须为 cam0 或顶层光学参数映射")
-    wc = _camera(wrist_node, wrist_node.get("distortion_model", "fisheye" if wrist_mcap else None))
-    wrist_mount = _flange_from_camera(config["hand_eye"])
+    wc = load_wrist_intrinsics(
+        config["wrist_intrinsics"], default_model="fisheye" if wrist_mcap else None
+    )
+    wrist_mount = load_flange_from_camera(config["hand_eye"])
     diagnostics = {"phase": phase, "wrist": []}
     umi, uc = [], {}
     try:

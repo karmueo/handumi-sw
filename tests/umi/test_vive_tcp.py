@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import cv2
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 import yaml
 from scipy.spatial.transform import Rotation
 
+from handumi.calibration.robot_tcp import load_robot_tcp_calibration
 from handumi.calibration.umi import verify
 from handumi.calibration.umi_vive_tcp import (
     DEFAULT_GRIPPER_ARUCO,
@@ -24,8 +26,10 @@ from handumi.calibration.umi_vive_tcp import (
     solve_vive_tcp,
 )
 from handumi.cameras.base import CameraSample
-from handumi.scripts import calibrate_umi
+from handumi.scripts import _umi_vive_tcp_cmd, calibrate_robot_tcp, calibrate_umi, cli
 from handumi.utils.ros2_mcap import Ros2McapBagWriter, encode_compressed_image
+from handumi.visualize import tcp_calibration
+from handumi.visualize.rerun_viewer import ManagedRerunViewer
 
 
 def _make_snapshot(
@@ -189,6 +193,190 @@ def _sample_camera_u_tag() -> np.ndarray:
     mat[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
     mat[:3, 3] = [0.005, 0.032, 0.24]
     return mat
+
+
+@pytest.fixture
+def wrist_tcp_inputs(tmp_path):
+    """生成带左右指 43、44 标签的鱼眼图像和非平凡手眼外参。"""
+    snapshot = _make_snapshot(width=640, height=480)
+    gripper = snapshot["gripper"]
+    gripper.update(marker_size_mm=16.0, left_finger_tag_id=43, right_finger_tag_id=44)
+    camera_from_tag = _sample_camera_u_tag()
+    flange_from_camera = np.asarray(snapshot["tracker_camera"])
+    tag_from_tcp = np.eye(4)
+    tag_from_tcp[:3, 3] = [0.0, 0.12, -0.018]
+    config = tmp_path / "ros2/src/umi_teleop/config/teleop.yaml"
+    config.parent.mkdir(parents=True)
+    output = config.with_name("T_end_tcp.local.yaml")
+    files = {
+        config.name: {"umi_teleop": {"ros__parameters": {
+            "end_camera_intrinsics": "intrinsics.yaml",
+            "end_camera_hand_eye": "hand_eye.yaml",
+            "robot_tcp_calibration": output.name,
+        }}},
+        "intrinsics.yaml": {"cam0": {
+            "distortion_model": "fisheye",
+            "distortion_coeffs": snapshot["distortion"],
+            "intrinsics": snapshot["intrinsics"],
+            "resolution": snapshot["resolution"],
+        }},
+        "hand_eye.yaml": {"cam0": {"T_cam_hand": np.linalg.inv(flange_from_camera).tolist()}},
+        "end_gripper_aruco.yaml": gripper,
+        "T_d_tag_tcp.yaml": {"T_d_tag_tcp": tag_from_tcp.tolist()},
+    }
+    for name, data in files.items():
+        config.with_name(name).write_text(yaml.safe_dump(data), encoding="utf-8")
+    image = _render_dual_aruco_fisheye(snapshot, camera_from_tag)
+    expected = flange_from_camera @ camera_from_tag @ tag_from_tcp
+    return config, output, image, expected, flange_from_camera
+
+
+@pytest.mark.parametrize("mode", ["mcap", "video"])
+def test_robot_tcp_cli_writes_link7_transform(mode, wrist_tcp_inputs, tmp_path, capsys, monkeypatch):
+    """覆盖默认与显式配置路径，并用部署加载器读取离线求解结果。"""
+    config, output, image, expected, flange_from_camera = wrist_tcp_inputs
+    bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    args = ["calibrate", "robot-tcp"]
+    if mode == "mcap":
+        monkeypatch.chdir(tmp_path)
+        source = tmp_path / "wrist_bag"
+        ok, jpeg = cv2.imencode(".jpg", bgr)
+        assert ok
+        with Ros2McapBagWriter(source) as bag:
+            for index in range(12):
+                bag.write_compressed_image(1_000_000_000 + index * 33_333_333, "wrist", jpeg.tobytes())
+        args.extend(["--image-topic", "/camera/image_raw/compressed"])
+    else:
+        source = tmp_path / "wrist.avi"
+        args.extend(["--teleop-config", str(config)])
+        config.with_name("hand_eye.yaml").write_text(
+            yaml.safe_dump({"T_flange_cam": flange_from_camera.tolist()}), encoding="utf-8"
+        )
+        video = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
+        assert video.isOpened()
+        try:
+            for _ in range(12):
+                video.write(bgr)
+        finally:
+            video.release()
+
+    cli.main([*args, "--input", str(source)])
+    assert "内点 12" in capsys.readouterr().out
+    assert list(yaml.safe_load(output.read_text(encoding="utf-8"))) == ["T_end_tcp"]
+    calibration = load_robot_tcp_calibration(
+        "rm75b", {"right": SimpleNamespace(ee_link="Link7")}, explicit_path=output
+    )
+    actual = calibration.matrices["right"]
+    assert np.linalg.norm(actual[:3, 3] - expected[:3, 3]) < 0.008
+    assert Rotation.from_matrix(actual[:3, :3].T @ expected[:3, :3]).magnitude() < np.deg2rad(4)
+
+
+@pytest.fixture
+def tcp_preview_recording(tmp_path, monkeypatch):
+    """将两种标定命令的预览写入临时 RRD，保留调用记录以核对帧、布局和坐标。"""
+    import rerun as rr
+
+    streams = {}
+
+    def open_file(application_id):
+        """将真实 SDK 的蓝图和数据记录到文件，供无窗口测试使用。"""
+        recording = rr.RecordingStream(application_id)
+        recording.save(tmp_path / f"{application_id}.rrd")
+        streams[application_id] = Mock(wraps=recording)
+        return ManagedRerunViewer(rr, stream=streams[application_id])
+
+    monkeypatch.setattr(tcp_calibration, "open_managed_rerun", open_file)
+    return streams
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_robot_tcp_live_preview(wrist_tcp_inputs, monkeypatch, tcp_preview_recording, preview):
+    """实时双栏同步显示法兰系位姿，漏检时清除动态项，最终帧与输出标定一致。"""
+    import rerun as rr
+    import rerun.blueprint as rrb
+
+    config, output, image, _, flange_from_camera = wrist_tcp_inputs
+    params = yaml.safe_load(config.read_text(encoding="utf-8"))
+    params["umi_teleop"]["ros__parameters"].update(end_camera_device="/dev/mock", end_camera_fps=30)
+    config.write_text(yaml.safe_dump(params), encoding="utf-8")
+    monkeypatch.setattr(
+        calibrate_robot_tcp, "_camera_frames",
+        lambda *args: (frame for frame in (image, np.zeros_like(image))),
+    )
+    def check_saved():
+        """等待关窗时应能读取最终外参并继续查看记录流。"""
+        assert "T_end_tcp" in yaml.safe_load(output.read_text(encoding="utf-8"))
+        tcp_preview_recording["handumi_robot_tcp_calibration"].disconnect.assert_not_called()
+
+    wait = Mock(side_effect=check_saved)
+    monkeypatch.setattr(ManagedRerunViewer, "wait_for_close", wait)
+    args = ["calibrate", "robot-tcp", "--teleop-config", str(config), "--min-frames", "1"]
+    if not preview:
+        args.append("--no-preview")
+    cli.main(args)
+    saved_tcp = np.asarray(yaml.safe_load(output.read_text(encoding="utf-8"))["T_end_tcp"])
+    if not preview:
+        wait.assert_not_called()
+        assert not tcp_preview_recording
+        return
+
+    wait.assert_called_once_with()
+    stream = tcp_preview_recording["handumi_robot_tcp_calibration"]
+    blueprint = stream.send_blueprint.call_args.args[0]
+    image_view, frames_view = blueprint.root_container.contents
+    assert isinstance(image_view, rrb.Spatial2DView) and image_view.origin == "/calibration/wrist"
+    assert isinstance(frames_view, rrb.Spatial3DView) and frames_view.origin == "/calibration/frames"
+    assert stream.set_time.call_args_list == [call("frame", sequence=n) for n in (1, 2, 3)]
+
+    def entries(path):
+        """按记录顺序读取同一实体的 Rerun 数据。"""
+        return [c.args[1] for c in stream.log.call_args_list if c.args[0] == path]
+
+    def assert_pose(entity, pose):
+        """按 Rerun 的列优先存储约定核对记录的米制平移和旋转。"""
+        np.testing.assert_allclose(entity.translation.as_arrow_array()[0].as_py(), pose[:3, 3])
+        np.testing.assert_allclose(entity.mat3x3.as_arrow_array()[0].as_py(), pose[:3, :3].ravel("F"))
+
+    root = "calibration/frames"
+    assert_pose(entries(f"{root}/flange")[0], np.eye(4))
+    assert_pose(entries(f"{root}/camera")[0], flange_from_camera)
+    tcp, missing_tcp, final_tcp = entries(f"{root}/tcp")
+    assert_pose(tcp, saved_tcp)
+    assert_pose(final_tcp, saved_tcp)
+    assert isinstance(missing_tcp, rr.Clear)
+    assert isinstance(entries(f"{root}/d_tag")[1], rr.Clear)
+    assert isinstance(entries(f"{root}/chain")[1], rr.Clear)
+    assert entries(f"{root}/tcp/origin")[-1].labels.as_arrow_array().to_pylist() == ["TCP (Final)"]
+    assert len(entries("calibration/wrist")) == 3
+    stream.disconnect.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["missing_target_tag", "分辨率"])
+def test_robot_tcp_preserves_previous_output(failure, wrist_tcp_inputs, tmp_path, capsys):
+    """有效观测不足或分辨率不符时，命令保留上一份结果。"""
+    config, output, image, _, _ = wrist_tcp_inputs
+    output.write_text("existing TCP", encoding="utf-8")
+    if failure == "missing_target_tag":
+        tag_path = config.with_name("end_gripper_aruco.yaml")
+        tags = yaml.safe_load(tag_path.read_text(encoding="utf-8"))
+        tags["right_finger_tag_id"] = 45
+        tag_path.write_text(yaml.safe_dump(tags), encoding="utf-8")
+    else:
+        image = image[::2, ::2]
+    source = tmp_path / "wrist_bag"
+    ok, jpeg = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    assert ok
+    with Ros2McapBagWriter(source) as bag:
+        bag.write_compressed_image(1_000_000_000, "wrist", jpeg.tobytes())
+
+    with pytest.raises(SystemExit) as error:
+        calibrate_robot_tcp.main([
+            "--teleop-config", str(config), "--input", str(source),
+            "--image-topic", "/camera/image_raw/compressed",
+        ])
+    assert error.value.code == 1
+    assert failure in capsys.readouterr().err
+    assert output.read_text(encoding="utf-8") == "existing TCP"
 
 
 def test_dual_tag_estimator_and_solver_accuracy_with_fisheye_and_inplane_rotations():
@@ -452,8 +640,12 @@ def test_cli_vive_tcp_from_offline_mcap_and_video(tmp_path, capsys):
     )
 
 
-def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsys):
-    """实时相机采集模式结合 --apply-calibration 更新 tracker_tcp 并保留原有有效时间标定。"""
+def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(
+    tmp_path, capsys, monkeypatch, tcp_preview_recording,
+):
+    """实时标定应用外参并更新绑定，Rerun 的最终位姿排在末尾漏检帧之后。"""
+    import rerun as rr
+
     snapshot = _make_snapshot(width=640, height=480, distortion=[0.0, 0.0, 0.0, 0.0])
     snapshot["time"] = {
         "acceptance": "external",
@@ -489,7 +681,7 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         def sample_at(self) -> CameraSample:
             self._seq += 1
             return CameraSample(
-                image=self._image,
+                image=self._image if self._seq <= 6 else np.zeros_like(self._image),
                 capture_time_ns=self._seq * 33_000_000,
                 sequence=self._seq,
             )
@@ -528,6 +720,7 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
     saved = calibrate_umi.vive_tcp_command(args, camera=fake_camera)
     assert saved == output_path
     assert fake_camera.connected and fake_camera.disconnected
+    assert not tcp_preview_recording
 
     out_text = capsys.readouterr().out
     assert "已保留原有时间标定" in out_text
@@ -564,6 +757,10 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         encoding="utf-8",
     )
     fake_camera_2 = FakeCamera(frame_rgb)
+    monkeypatch.setattr(
+        _umi_vive_tcp_cmd, "time",
+        SimpleNamespace(monotonic=lambda: fake_camera_2._seq * 0.033 + 0.001),
+    )
     args_alt = SimpleNamespace(
         calibration=calibration_path,
         output=tmp_path / "tracker_tcp_alt.yaml",
@@ -572,14 +769,36 @@ def test_vive_tcp_live_camera_and_apply_calibration_rebinds_time(tmp_path, capsy
         aruco_config=aruco_config_path,
         tracker_camera=alt_tc_path,
         min_frames=5,
-        max_frames=6,
+        max_frames=None,
         frame_stride=None,
         image_topic=None,
-        duration=2.0,
-        no_preview=True,
+        duration=0.3,
+        no_preview=False,
         apply_calibration=True,
     )
+    def check_applied():
+        """等待开始前，相机应已释放，外参和标定配置应已写盘。"""
+        assert fake_camera_2.disconnected
+        saved = yaml.safe_load(args_alt.output.read_text(encoding="utf-8"))
+        applied = yaml.safe_load(calibration_path.read_text(encoding="utf-8"))
+        assert applied["tracker_tcp"] == saved["tracker_tcp"]
+        assert applied["time"] is None
+        tcp_preview_recording["handumi_umi_vive_tcp_calibration"].disconnect.assert_not_called()
+
+    wait = Mock(side_effect=check_applied)
+    monkeypatch.setattr(ManagedRerunViewer, "wait_for_close", wait)
     calibrate_umi.vive_tcp_command(args_alt, camera=fake_camera_2)
+    wait.assert_called_once_with()
+    stream = tcp_preview_recording["handumi_umi_vive_tcp_calibration"]
+    image_view, frames_view = stream.send_blueprint.call_args.args[0].root_container.contents
+    assert image_view.origin == "/calibration/vive_tcp_camera"
+    assert frames_view.origin == "/calibration/frames"
+    stamps = [c.kwargs["duration"] for c in stream.set_time.call_args_list]
+    assert stamps[-1] > max(stamps[:-1])
+    tcp_logs = [c.args[1] for c in stream.log.call_args_list if c.args[0] == "calibration/frames/tcp"]
+    assert isinstance(tcp_logs[-2], rr.Clear)
+    saved_tcp = np.asarray(yaml.safe_load(args_alt.output.read_text(encoding="utf-8"))["tracker_tcp"])
+    np.testing.assert_allclose(tcp_logs[-1].translation.as_arrow_array()[0].as_py(), saved_tcp[:3, 3])
     reloaded = yaml.safe_load(calibration_path.read_text(encoding="utf-8"))
     assert reloaded["time"] is None
     assert np.allclose(reloaded["tracker_camera"], np.linalg.inv(alt_tracker_camera))
@@ -760,8 +979,6 @@ def test_vive_tcp_early_validation_and_viewer_cleanup_on_connect_error(tmp_path,
         def disconnect(self) -> None:
             disconnected["camera"] = True
 
-    from handumi.scripts import _umi_vive_tcp_cmd
-
     monkeypatch.setattr(_umi_vive_tcp_cmd, "_init_vive_tcp_preview", lambda _tc: _FakeViewer())
     with pytest.raises(RuntimeError, match="camera open failed"):
         calibrate_umi.collect_vive_tcp_camera(
@@ -808,7 +1025,7 @@ def test_vive_tcp_rerun_3d_frames_logging_includes_calibrated_tcp():
             return ("Clear", kwargs)
 
         @staticmethod
-        def log(path: str, entity: object) -> None:
+        def log(path: str, entity: object, *, static: bool = False) -> None:
             logged.append((path, entity))
 
     tracker_camera = np.asarray(_make_snapshot()["tracker_camera"], dtype=np.float64)

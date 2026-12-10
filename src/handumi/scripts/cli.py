@@ -19,6 +19,9 @@ class Command:
 
 COMMANDS = {
     ("calibrate", "umi"): Command("handumi.scripts.calibrate_umi", "执行原生 UMI 标定"),
+    ("calibrate", "robot-tcp"): Command(
+        "handumi.scripts.calibrate_robot_tcp", "用腕相机标定 RM75B 法兰到工具 TCP"
+    ),
     ("calibrate", "robot-table"): Command(
         "handumi.scripts.calibrate_robot_table", "标定并验收 RM75B 基座到示教桌面的变换"
     ),

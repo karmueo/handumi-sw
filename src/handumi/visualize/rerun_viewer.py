@@ -210,6 +210,12 @@ class ManagedRerunViewer:
         self._closed = False
 
     @property
+    def process_id(self) -> int | None:
+        """返回当前受管窗口的进程号，未启动或已退出时返回 None。"""
+        proc = self._process
+        return proc.pid if proc is not None and proc.poll() is None else None
+
+    @property
     def stream(self) -> Any:
         """返回底层显式 RecordingStream（全局模式时为 None）。"""
         return self._stream
@@ -236,6 +242,17 @@ class ManagedRerunViewer:
     def flush(self, *args: Any, **kwargs: Any) -> Any:
         """刷新待发送的 Rerun 消息。"""
         return self._target().flush(*args, **kwargs)
+
+    def wait_for_close(self) -> None:
+        """等待用户关窗或按 Ctrl+C，随后由调用方关闭会话。无活动窗口时立即返回。"""
+        proc = self._process
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            print("关闭 Rerun 窗口或在终端按 Ctrl+C 退出。", flush=True)
+            proc.wait()
+        except KeyboardInterrupt:
+            pass
 
     def close(self) -> None:
         """幂等地关闭 Rerun 连接并终止由本会话拉起的 Viewer 子进程。"""

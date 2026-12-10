@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -287,32 +287,58 @@ class DualTagPoseEstimator:
             max_reproj_error_px: 单帧允许的最大平均鱼眼重投影误差（像素）。
         """
         checked = verify(snapshot, require_time=False)
-        fx, fy, cx, cy = checked["intrinsics"]
+        gripper = checked["gripper"]
+        if aruco_config is None:
+            aruco_config = GripperArucoConfig(
+                gripper["dictionary_name"], gripper["marker_size_mm"],
+                gripper["left_finger_tag_id"], gripper["right_finger_tag_id"],
+            )
+        self._configure(
+            checked, aruco_config, crop=gripper.get("crop_reference"),
+            max_normal_angle_deg=max_normal_angle_deg,
+            max_coplanar_angle_deg=max_coplanar_angle_deg,
+            max_reproj_error_px=max_reproj_error_px,
+        )
+
+    @classmethod
+    def from_camera(
+        cls, camera: dict[str, Any], aruco_config: GripperArucoConfig
+    ) -> DualTagPoseEstimator:
+        """用已校验的鱼眼内参和标签定义，在完整图像上估计双标签位姿。"""
+        estimator = cls.__new__(cls)
+        estimator._configure(camera, aruco_config)
+        return estimator
+
+    def _configure(
+        self,
+        camera: dict[str, Any],
+        aruco_config: GripperArucoConfig,
+        *,
+        crop: dict[str, float] | None = None,
+        max_normal_angle_deg: float = MAX_NORMAL_ANGLE_DEG,
+        max_coplanar_angle_deg: float = MAX_COPLANAR_ANGLE_DEG,
+        max_reproj_error_px: float = MAX_REPROJ_ERROR_PX,
+    ) -> None:
+        """配置光学模型、像素裁剪范围和单帧质量阈值。"""
+        fx, fy, cx, cy = camera["intrinsics"]
         # 相机内参矩阵与 equidistant 四畸变系数。
         self.camera_matrix = np.array(
             [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64
         )
-        self.distortion = np.asarray(checked["distortion"], dtype=np.float64).reshape(4, 1)
+        self.distortion = np.asarray(camera["distortion"], dtype=np.float64).reshape(4, 1)
         self._zero_distortion = np.zeros((4, 1), dtype=np.float64)
         # 期望输入图像分辨率 (width, height)。
-        self.resolution = (int(checked["resolution"][0]), int(checked["resolution"][1]))
+        width, height = camera["resolution"]
+        self.resolution = (int(width), int(height))
 
-        gripper = checked["gripper"]
-        # 标记边长（米）及左右指目标 ID（优先采用外部 ArUco 配置）。
-        if aruco_config is not None:
-            self.marker_size_m = float(aruco_config.marker_size_mm) / 1000.0
-            self.left_marker_id = int(aruco_config.left_finger_tag_id)
-            self.right_marker_id = int(aruco_config.right_finger_tag_id)
-            self.dictionary_name = str(aruco_config.dictionary_name)
-        else:
-            self.marker_size_m = float(gripper["marker_size_mm"]) / 1000.0
-            self.left_marker_id = int(gripper["left_finger_tag_id"])
-            self.right_marker_id = int(gripper["right_finger_tag_id"])
-            self.dictionary_name = str(gripper["dictionary_name"])
+        # 标签定义采用毫米，PnP 使用米。
+        self.marker_size_m = float(aruco_config.marker_size_mm) / 1000.0
+        self.left_marker_id = int(aruco_config.left_finger_tag_id)
+        self.right_marker_id = int(aruco_config.right_finger_tag_id)
+        self.dictionary_name = str(aruco_config.dictionary_name)
 
         # 与 umi.estimator 一致的 ROI 逻辑：存在 crop_reference 时四周外扩 50 px。
         width, height = self.resolution
-        crop = gripper.get("crop_reference")
         if crop is None:
             self.roi = (0, 0, width, height)
         else:
@@ -440,7 +466,7 @@ class DualTagPoseEstimator:
         if (width, height) != self.resolution:
             expected_w, expected_h = self.resolution
             raise ValueError(
-                f"输入图像分辨率 {width}x{height} 与 calibration.yaml 标定分辨率 "
+                f"输入图像分辨率 {width}x{height} 与相机标定分辨率 "
                 f"{expected_w}x{expected_h} 不一致"
             )
 
@@ -653,6 +679,7 @@ class DualTagPoseEstimator:
         camera_tcp: np.ndarray | None = None,
         camera_u_tag_override: np.ndarray | None = None,
         final_result: bool = False,
+        tag_frame_label: str = "u_tag",
     ) -> np.ndarray:
         """在 RGB 图像副本上绘制双 ArUco 框、``u_tag`` 与 ``TCP`` 坐标轴及采集状态。"""
         canvas = rgb.copy()
@@ -706,7 +733,7 @@ class DualTagPoseEstimator:
             self._draw_projected_axes(
                 canvas,
                 u_tag_pts,
-                frame_label="u_tag",
+                frame_label=tag_frame_label,
                 origin_color=(255, 220, 60),
                 thickness=3,
             )
@@ -720,15 +747,15 @@ class DualTagPoseEstimator:
             )
 
         if final_result:
-            status_line = "FINAL CALIBRATED u_tag & TCP"
+            status_line = f"FINAL CALIBRATED {tag_frame_label} & TCP"
         elif observation is not None:
             status_line = (
-                f"u_tag + TCP OK | Dist: {observation.distance_mm:.1f}mm  "
+                f"{tag_frame_label} + TCP OK | Dist: {observation.distance_mm:.1f}mm  "
                 f"NormalDiff: {observation.normal_angle_deg:.1f}deg  "
                 f"Reproj: {observation.reproj_error_px:.2f}px"
             )
         else:
-            status_line = f"u_tag WAIT ({reason or 'no_observation'})"
+            status_line = f"{tag_frame_label} WAIT ({reason or 'no_observation'})"
 
         remaining_text = (
             "Calibrated"
@@ -778,11 +805,47 @@ def solve_vive_tcp(
     Raises:
         ValueError: 有效帧或内点帧数不足、或输入矩阵非法时抛出。
     """
-    if isinstance(min_frames, bool) or not isinstance(min_frames, int) or min_frames < 1:
-        raise ValueError("min_frames 必须为正整数")
     t_tracker_cam = transform(tracker_camera)
     t_u_tag_tcp = transform(u_tag_tcp)
+    camera_u_tag, metrics = aggregate_dual_tag_observations(
+        observations, min_frames=min_frames, total_frames=total_frames
+    )
+    camera_tcp = transform(camera_u_tag @ t_u_tag_tcp)
+    return ViveTcpSolution(
+        tracker_tcp=transform(t_tracker_cam @ camera_tcp),
+        camera_tcp=camera_tcp,
+        camera_u_tag=camera_u_tag,
+        u_tag_tcp=t_u_tag_tcp,
+        tracker_camera=t_tracker_cam,
+        metrics=metrics,
+    )
 
+
+def _pose_deviations(
+    camera_from_tags: Sequence[np.ndarray], camera_from_reference: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """逐帧计算相对参考位姿的平移距离（米）和旋转角（度）。"""
+    translation_m = np.empty(len(camera_from_tags), dtype=np.float64)
+    rotation_deg = np.empty(len(camera_from_tags), dtype=np.float64)
+    reference_from_camera = np.linalg.inv(camera_from_reference)
+    for index, camera_from_tag in enumerate(camera_from_tags):
+        delta = reference_from_camera @ camera_from_tag
+        translation_m[index] = float(np.linalg.norm(delta[:3, 3]))
+        rotation_deg[index] = float(
+            np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude())
+        )
+    return translation_m, rotation_deg
+
+
+def aggregate_dual_tag_observations(
+    observations: Sequence[DualTagObservation],
+    *,
+    min_frames: int = DEFAULT_MIN_FRAMES,
+    total_frames: int | None = None,
+) -> tuple[np.ndarray, dict[str, float | int]]:
+    """剔除双标签离群帧，返回相机系下的米制双标签位姿和质量统计。"""
+    if isinstance(min_frames, bool) or not isinstance(min_frames, int) or min_frames < 1:
+        raise ValueError("min_frames 必须为正整数")
     if len(observations) < min_frames:
         raise ValueError(
             f"有效双 ArUco 观测帧不足：仅采集到 {len(observations)} 帧，至少需要 {min_frames} 帧；"
@@ -792,16 +855,8 @@ def solve_vive_tcp(
     matrices = [transform(obs.camera_u_tag) for obs in observations]
     initial_mean = mean_transform(matrices)
 
-    # 计算每帧相对稳健初始中心的平移与旋转偏差，使用 MAD + 下限地板剔除离群帧。
-    t_errors_m = np.empty(len(matrices), dtype=np.float64)
-    r_errors_deg = np.empty(len(matrices), dtype=np.float64)
-    inv_initial = np.linalg.inv(initial_mean)
-    for idx, mat in enumerate(matrices):
-        delta = inv_initial @ mat
-        t_errors_m[idx] = float(np.linalg.norm(delta[:3, 3]))
-        r_errors_deg[idx] = float(
-            np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude())
-        )
+    # 用相对稳健初始位姿的偏差计算 MAD 离群阈值，阈值设有下限。
+    t_errors_m, r_errors_deg = _pose_deviations(matrices, initial_mean)
 
     t_median = float(np.median(t_errors_m))
     r_median = float(np.median(r_errors_deg))
@@ -834,20 +889,9 @@ def solve_vive_tcp(
     camera_u_tag[:3, 3] = mean_translation
     camera_u_tag = transform(camera_u_tag)
 
-    # 刚体链乘法：T_cam_tcp = T_cam_u_tag @ T_u_tag_tcp，T_tracker_tcp = T_tracker_cam @ T_cam_tcp。
-    camera_tcp = transform(camera_u_tag @ t_u_tag_tcp)
-    tracker_tcp = transform(t_tracker_cam @ camera_tcp)
-
-    # 计算内点相对最终聚合结果的一致性统计。
-    inv_final = np.linalg.inv(camera_u_tag)
-    final_t_mm = []
-    final_r_deg = []
-    for mat in inlier_mats:
-        delta = inv_final @ mat
-        final_t_mm.append(float(np.linalg.norm(delta[:3, 3])) * 1000.0)
-        final_r_deg.append(
-            float(np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude()))
-        )
+    # 计算内点相对最终聚合结果的偏差，平移以毫米汇报。
+    final_t_m, final_r_deg = _pose_deviations(inlier_mats, camera_u_tag)
+    final_t_mm = [float(error_m) * 1000.0 for error_m in final_t_m]
 
     distances_mm = np.asarray([obs.distance_mm for obs in inlier_obs], dtype=np.float64)
     normal_angles = np.asarray([obs.normal_angle_deg for obs in inlier_obs], dtype=np.float64)
@@ -873,14 +917,7 @@ def solve_vive_tcp(
         "reproj_error_median_px": float(np.median(reproj_errors)),
         "reproj_error_p95_px": float(np.percentile(reproj_errors, 95)),
     }
-    return ViveTcpSolution(
-        tracker_tcp=tracker_tcp,
-        camera_tcp=camera_tcp,
-        camera_u_tag=camera_u_tag,
-        u_tag_tcp=t_u_tag_tcp,
-        tracker_camera=t_tracker_cam,
-        metrics=metrics,
-    )
+    return camera_u_tag, metrics
 
 
 def decode_compressed_image_cdr(payload: bytes) -> np.ndarray:
@@ -909,7 +946,7 @@ def _iter_mcap_frames(
     *,
     image_topic: str,
     frame_stride: int,
-) -> Iterator[np.ndarray]:
+) -> Generator[np.ndarray, None, None]:
     """顺序遍历一个或多个 MCAP 文件中的压缩图像消息并解码为 RGB 帧。"""
     matched_messages = 0
     for mcap_file in mcap_files:
@@ -926,7 +963,9 @@ def _iter_mcap_frames(
         )
 
 
-def _iter_video_frames(video_path: Path, *, frame_stride: int) -> Iterator[np.ndarray]:
+def _iter_video_frames(
+    video_path: Path, *, frame_stride: int
+) -> Generator[np.ndarray, None, None]:
     """通过 OpenCV 读取常规视频文件并按步长产出 RGB 图像帧。"""
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
@@ -951,7 +990,7 @@ def iter_video_or_mcap_frames(
     *,
     image_topic: str = DEFAULT_IMAGE_TOPIC,
     frame_stride: int = 1,
-) -> tuple[str, Iterator[np.ndarray]]:
+) -> tuple[str, Generator[np.ndarray, None, None]]:
     """自动识别视频文件、单个 ``.mcap`` 文件或 rosbag2 目录并返回帧迭代器。
 
     Args:

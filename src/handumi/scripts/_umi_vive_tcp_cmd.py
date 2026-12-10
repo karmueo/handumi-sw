@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from argparse import Namespace
 from copy import deepcopy
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from handumi.calibration.umi_vive_tcp import (
     save_vive_tcp_yaml,
     solve_vive_tcp,
 )
+from handumi.cameras.base import CameraDevice
 from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
 from handumi.scripts._umi_session import (
     DEFAULT_GRIPPER_ARUCO,
@@ -29,160 +31,33 @@ from handumi.scripts._umi_session import (
     DEFAULT_U_TAG_TCP,
     atomic_write_yaml,
 )
-from handumi.visualize.rerun_viewer import open_managed_rerun
+from handumi.visualize.rerun_viewer import ManagedRerunViewer
+from handumi.visualize.tcp_calibration import log_tcp_frames, open_tcp_preview
 
 
-def _vive_tcp_axes_3d(viewer, length_m: float):
-    """生成 Rerun 局部 3D 三轴箭头（红=X、深绿=Y、深蓝=Z）。"""
-    return viewer.Arrows3D(
-        origins=np.zeros((3, 3)),
-        vectors=np.eye(3) * float(length_m),
-        radii=viewer.Radius.ui_points(1.5),
-        colors=[[255, 0, 0], [0, 128, 0], [0, 0, 139]],
-        show_labels=False,
+def _init_vive_tcp_preview(tracker_camera: np.ndarray) -> ManagedRerunViewer:
+    """打开 Tracker 参考系下的双标签 TCP 标定预览。"""
+    return open_tcp_preview(
+        "handumi_umi_vive_tcp_calibration",
+        image_path="calibration/vive_tcp_camera",
+        reference_name="Tracker",
+        reference_from_camera=tracker_camera,
+        tag_name="u_tag",
     )
 
 
-def _init_vive_tcp_preview(tracker_camera: np.ndarray):
-    """启动 Rerun 左右双栏视图（2D 相机重投影 + 3D Tracker/Camera/u_tag/TCP 刚体链）。"""
-    import rerun.blueprint as rrb
-
-    rr = open_managed_rerun("handumi_umi_vive_tcp_calibration")
-    try:
-        rr.send_blueprint(
-            rrb.Blueprint(
-                rrb.Horizontal(
-                    rrb.Spatial2DView(
-                        origin="/calibration/vive_tcp_camera",
-                        name="Camera (u_tag & TCP)",
-                    ),
-                    rrb.Spatial3DView(
-                        origin="/calibration/frames",
-                        name="3D Frames (Tracker, Camera, u_tag, TCP)",
-                    ),
-                    column_shares=[3, 2],
-                )
-            ),
-            make_active=True,
-            make_default=True,
-        )
-        rr.log("calibration/frames", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-        # 静态记录参考系原点 Tracker 与固定外参 Camera。
-        rr.log(
-            "calibration/frames/tracker",
-            rr.Transform3D(translation=[0.0, 0.0, 0.0], mat3x3=np.eye(3)),
-            static=True,
-        )
-        rr.log("calibration/frames/tracker/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
-        rr.log(
-            "calibration/frames/tracker/origin",
-            rr.Points3D(
-                [[0.0, 0.0, 0.0]],
-                radii=0.005,
-                colors=[[255, 190, 50]],
-                labels=["Tracker"],
-                show_labels=True,
-            ),
-            static=True,
-        )
-        t_tc = transform(tracker_camera)
-        rr.log(
-            "calibration/frames/camera",
-            rr.Transform3D(translation=t_tc[:3, 3], mat3x3=t_tc[:3, :3]),
-            static=True,
-        )
-        rr.log("calibration/frames/camera/axes", _vive_tcp_axes_3d(rr, 0.06), static=True)
-        rr.log(
-            "calibration/frames/camera/origin",
-            rr.Points3D(
-                [[0.0, 0.0, 0.0]],
-                radii=0.005,
-                colors=[[110, 180, 255]],
-                labels=["Camera"],
-                show_labels=True,
-            ),
-            static=True,
-        )
-        return rr
-    except BaseException:
-        rr.close()
-        raise
-
-
 def _log_vive_tcp_frames_3d(
-    viewer,
+    viewer: ManagedRerunViewer,
     *,
     tracker_camera: np.ndarray,
     camera_u_tag: np.ndarray | None = None,
     camera_tcp: np.ndarray | None = None,
     final: bool = False,
 ) -> None:
-    """在 Rerun 3D 视图（Tracker 坐标系）中更新 ``u_tag`` 与标定 ``TCP`` 坐标系及刚体链连线。"""
-    if camera_u_tag is None and camera_tcp is None:
-        viewer.log("calibration/frames/u_tag", viewer.Clear(recursive=True))
-        viewer.log("calibration/frames/tcp", viewer.Clear(recursive=True))
-        viewer.log("calibration/frames/chain", viewer.Clear(recursive=True))
-        return
-
-    t_tc = transform(tracker_camera)
-    chain_points = [np.zeros(3, dtype=np.float64), t_tc[:3, 3].copy()]
-
-    if camera_u_tag is not None:
-        t_tracker_u_tag = transform(t_tc @ transform(camera_u_tag))
-        viewer.log(
-            "calibration/frames/u_tag",
-            viewer.Transform3D(
-                translation=t_tracker_u_tag[:3, 3],
-                mat3x3=t_tracker_u_tag[:3, :3],
-            ),
-        )
-        viewer.log("calibration/frames/u_tag/axes", _vive_tcp_axes_3d(viewer, 0.04))
-        viewer.log(
-            "calibration/frames/u_tag/origin",
-            viewer.Points3D(
-                [[0.0, 0.0, 0.0]],
-                radii=0.005,
-                colors=[[255, 220, 60]],
-                labels=["u_tag (Final)" if final else "u_tag"],
-                show_labels=True,
-            ),
-        )
-        chain_points.append(t_tracker_u_tag[:3, 3].copy())
-    else:
-        viewer.log("calibration/frames/u_tag", viewer.Clear(recursive=True))
-
-    if camera_tcp is not None:
-        t_tracker_tcp = transform(t_tc @ transform(camera_tcp))
-        viewer.log(
-            "calibration/frames/tcp",
-            viewer.Transform3D(
-                translation=t_tracker_tcp[:3, 3],
-                mat3x3=t_tracker_tcp[:3, :3],
-            ),
-        )
-        viewer.log("calibration/frames/tcp/axes", _vive_tcp_axes_3d(viewer, 0.08))
-        viewer.log(
-            "calibration/frames/tcp/origin",
-            viewer.Points3D(
-                [[0.0, 0.0, 0.0]],
-                radii=0.006,
-                colors=[[80, 220, 255]],
-                labels=["TCP (Final)" if final else "TCP"],
-                show_labels=True,
-            ),
-        )
-        chain_points.append(t_tracker_tcp[:3, 3].copy())
-    else:
-        viewer.log("calibration/frames/tcp", viewer.Clear(recursive=True))
-
-    viewer.log(
-        "calibration/frames/chain",
-        viewer.LineStrips3D(
-            [chain_points],
-            colors=[[180, 220, 255]],
-            radii=0.0015,
-            show_labels=False,
-        ),
+    """在 Tracker 坐标系中更新 u_tag 与 TCP 的米制位姿。"""
+    log_tcp_frames(
+        viewer, reference_from_camera=tracker_camera, tag_name="u_tag",
+        camera_from_tag=camera_u_tag, camera_from_tcp=camera_tcp, final=final,
     )
 
 
@@ -320,7 +195,41 @@ def _validate_positive_int(value: object, flag_name: str) -> int:
     return value
 
 
-def vive_tcp_command(args, *, camera=None) -> Path:
+def _apply_vive_tcp_calibration(
+    path: Path,
+    raw_snapshot: dict,
+    tracker_tcp: np.ndarray,
+    tracker_camera_override: np.ndarray | None,
+) -> None:
+    """将米制外参写回标定文件，相机外参变更时清除绑定的时间标定。"""
+    updated = deepcopy(raw_snapshot)
+    updated["tracker_tcp"] = tracker_tcp.tolist()
+    if tracker_camera_override is not None:
+        if not np.allclose(tracker_camera_override, updated["tracker_camera"], atol=1e-9):
+            updated["time"] = None
+        updated["tracker_camera"] = tracker_camera_override.tolist()
+
+    timing = updated.get("time")
+    offset = timing.get("offset_s") if isinstance(timing, dict) else None
+    preserve_time = (
+        isinstance(offset, (int, float)) and not isinstance(offset, bool) and np.isfinite(offset)
+    )
+    if preserve_time:
+        # 时间字段可能与其他 YAML 字段共用锚点，单独复制后再规范化。
+        updated["time"] = deepcopy(timing)
+    checked = verify(updated, require_time=preserve_time)
+    atomic_write_yaml(path, checked)
+    print(f"已同步更新 {path} 中的 tracker_tcp")
+    if preserve_time:
+        print("已保留原有时间标定，完整 UMI 标定配置校验通过。")
+    else:
+        print(
+            "注意：当前 calibration.yaml 尚未包含有效时间偏移（或 tracker_camera 已变更），"
+            "请执行 handumi calibrate umi import-tracker-camera 完成时间标定或导入。"
+        )
+
+
+def vive_tcp_command(args: Namespace, *, camera: CameraDevice | None = None) -> Path:
     """标定 Vive Tracker 到 UMI 夹爪 TCP 外参并写出 YAML，可选同步更新 calibration.yaml。
 
     Args:
@@ -487,10 +396,8 @@ def vive_tcp_command(args, *, camera=None) -> Path:
 
         # 求解完成后在 Rerun 中追加最终聚合标定得到的 u_tag 与 TCP 坐标系（2D + 3D）。
         if preview_viewer is not None:
-            final_stamp_s = (
-                last_valid_snapshot[3] + 0.05 if last_valid_snapshot is not None else 0.0
-            )
-            preview_viewer.set_time("capture", duration=final_stamp_s)
+            # 与相机采集时间共用单调时钟，使最终结果排在末尾的漏检帧之后。
+            preview_viewer.set_time("capture", duration=time.monotonic())
             if last_valid_snapshot is not None:
                 last_rgb, last_obs, last_markers, _ = last_valid_snapshot
                 final_image = estimator.draw_preview(
@@ -514,71 +421,43 @@ def vive_tcp_command(args, *, camera=None) -> Path:
                 camera_tcp=solution.camera_tcp,
                 final=True,
             )
+
+        output_path = (
+            Path(args.output).expanduser()
+            if getattr(args, "output", None) is not None
+            else DEFAULT_TRACKER_TCP
+        )
+        payload = build_vive_tcp_payload(solution, source_info=source_info)
+        saved_path = save_vive_tcp_yaml(output_path, payload)
+
+        metrics = solution.metrics
+        print(f"Vive Tracker 到 TCP 外参已保存：{saved_path}")
+        print(
+            f"观测统计：总帧数={metrics['total_frames']}，有效帧={metrics['valid_frames']}，"
+            f"内点帧={metrics['inlier_frames']}（剔除离群={metrics['rejected_outliers']}）"
+        )
+        print(
+            f"一致性：平移 RMS={metrics['translation_rms_mm']:.3f} mm（最大 {metrics['translation_max_mm']:.3f} mm），"
+            f"旋转 RMS={metrics['rotation_rms_deg']:.3f}°（最大 {metrics['rotation_max_deg']:.3f}°）"
+        )
+        print(
+            f"双标签质量：间距={metrics['tag_distance_mean_mm']:.2f} ± {metrics['tag_distance_std_mm']:.2f} mm，"
+            f"法向夹角中位数={metrics['normal_angle_median_deg']:.2f}°，"
+            f"重投影中位数={metrics['reproj_error_median_px']:.2f} px（P95={metrics['reproj_error_p95_px']:.2f} px）"
+        )
+
+        if getattr(args, "apply_calibration", False):
+            _apply_vive_tcp_calibration(
+                args.calibration, raw_snapshot, solution.tracker_tcp,
+                tracker_camera if tracker_camera_arg is not None else None,
+            )
+        else:
+            print(
+                "未修改 calibration.yaml；如需同步写入，请附加 --apply-calibration。"
+            )
+        if preview_viewer is not None:
+            preview_viewer.wait_for_close()
+        return saved_path
     finally:
         if preview_viewer is not None:
             preview_viewer.disconnect()
-
-    output_path = (
-        Path(args.output).expanduser()
-        if getattr(args, "output", None) is not None
-        else DEFAULT_TRACKER_TCP
-    )
-    payload = build_vive_tcp_payload(solution, source_info=source_info)
-    saved_path = save_vive_tcp_yaml(output_path, payload)
-
-    metrics = solution.metrics
-    print(f"Vive Tracker 到 TCP 外参已保存：{saved_path}")
-    print(
-        f"观测统计：总帧数={metrics['total_frames']}，有效帧={metrics['valid_frames']}，"
-        f"内点帧={metrics['inlier_frames']}（剔除离群={metrics['rejected_outliers']}）"
-    )
-    print(
-        f"一致性：平移 RMS={metrics['translation_rms_mm']:.3f} mm（最大 {metrics['translation_max_mm']:.3f} mm），"
-        f"旋转 RMS={metrics['rotation_rms_deg']:.3f}°（最大 {metrics['rotation_max_deg']:.3f}°）"
-    )
-    print(
-        f"双标签质量：间距={metrics['tag_distance_mean_mm']:.2f} ± {metrics['tag_distance_std_mm']:.2f} mm，"
-        f"法向夹角中位数={metrics['normal_angle_median_deg']:.2f}°，"
-        f"重投影中位数={metrics['reproj_error_median_px']:.2f} px（P95={metrics['reproj_error_p95_px']:.2f} px）"
-    )
-
-    if getattr(args, "apply_calibration", False):
-        old_time = raw_snapshot.get("time")
-        updated = deepcopy(raw_snapshot)
-        updated["tracker_tcp"] = solution.tracker_tcp.tolist()
-        tracker_camera_changed = tracker_camera_arg is not None and not np.allclose(
-            tracker_camera, snapshot["tracker_camera"], atol=1e-9
-        )
-        if tracker_camera_arg is not None:
-            updated["tracker_camera"] = tracker_camera.tolist()
-
-        time_preserved = False
-        old_offset = old_time.get("offset_s") if isinstance(old_time, dict) else None
-        if (
-            not tracker_camera_changed
-            and isinstance(old_offset, (int, float))
-            and not isinstance(old_offset, bool)
-            and np.isfinite(old_offset)
-        ):
-            updated["time"] = deepcopy(old_time)
-            checked = verify(updated, require_time=True)
-            time_preserved = True
-        else:
-            if tracker_camera_changed:
-                updated["time"] = None
-            checked = verify(updated, require_time=False)
-
-        atomic_write_yaml(args.calibration, checked)
-        print(f"已同步更新 {args.calibration} 中的 tracker_tcp")
-        if time_preserved:
-            print("已保留原有时间标定，完整 UMI 标定配置校验通过。")
-        else:
-            print(
-                "注意：当前 calibration.yaml 尚未包含有效时间偏移（或 tracker_camera 已变更），"
-                "请执行 handumi calibrate umi import-tracker-camera 完成时间标定或导入。"
-            )
-    else:
-        print(
-            "未修改 calibration.yaml；如需同步写入，请附加 --apply-calibration。"
-        )
-    return saved_path
