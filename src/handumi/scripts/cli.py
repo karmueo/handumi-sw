@@ -75,6 +75,10 @@ COMMANDS = {
         "handumi.scripts.merge_datasets",
         "Join recording sessions into one dataset",
     ),
+    ("dataset", "prepare-act-mix"): Command(
+        "handumi.scripts.prepare_act_mix",
+        "生成混合 UMI 与 ROS2 遥操回合的 ACT 训练集",
+    ),
     ("dataset", "direction"): Command(
         "handumi.scripts.direction_dataset",
         "Flag episodes that demonstrate the task backwards",
