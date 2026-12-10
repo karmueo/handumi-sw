@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 使用与录制端一致的 Python 环境运行离线转换。
+set -eu
+exec "${HANDUMI_PYTHON:-$PWD/.venv/bin/python}" "$(dirname "$0")/convert_record.py" "$@"
