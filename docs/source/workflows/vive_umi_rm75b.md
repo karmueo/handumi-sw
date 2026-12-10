@@ -200,9 +200,10 @@ handumi dataset convert-umi outputs/umi-demo-raw \
 会被跳过，原因写入 `outputs/umi-demo.report.json`。成功片段保留相机时间戳、
 桌面系 TCP 和逐帧插值标记，可供后续校验、回放和 IK 使用。
 
-H.264 编码在转换时执行。默认 `--encoder auto` 优先探测硬件，可用 `cpu` 强制
-软件编码，或用 `gpu` 要求硬件编码。原始视频仍可单独查看。检查实时夹爪识别
-或相机空间关系时，可在开录前使用 `handumi visualize --device vive --spatial-view`。
+转换从 AVI 提取原始 JPEG 字节，按源分辨率与 30 FPS 的帧序内嵌到 Parquet 的
+`observation.images.right_wrist` 图像列。`--workers` 控制并行准备回合数，默认 2。
+检查实时夹爪识别或相机空间关系时，可在开录前使用
+`handumi visualize --device vive --spatial-view`。
 
 ### 5.2 实机验收
 
@@ -339,7 +340,7 @@ GPU 单进程及四进程。每种方案默认预热一次、测量三次；
 handumi convert outputs/umi-demo --robot rm75b --output outputs/umi-joints-passed
 ```
 
-用 `--episodes 0,2,5` 指定源回合。转换输出的 `observation.state` 与 `action` 均为八维（七轴关节弧度 `joint1.pos`～`joint7.pos` + 第八维右侧归一化夹爪开度 `right_gripper.normalized`，范围 `0`～`1`），同时保留独立的 `observation.gripper.<side>.normalized` / `action.gripper.<side>.normalized` 辅助列。读取、录制质量检查或 IK 转换失败时跳过该回合并继续。结束时终端统一列出失败的源回合编号、阶段和原因，完整报告保存于输出目录的 `meta/conversion_report.json`，包含成功回合的编号映射及质量拒绝指标。部分成功退出码为 `0`；全部失败仅保存报告并以 `1` 退出。`--dry-run` 不写报告。
+用 `--episodes 0,2,5` 指定源回合。转换输出的 `observation.state` 与 `action` 均为八维（七轴关节弧度 `joint1.pos`～`joint7.pos` + 第八维右侧归一化夹爪开度 `right_gripper.normalized`，范围 `0`～`1`），同时保留独立的 `observation.gripper.<side>.normalized` / `action.gripper.<side>.normalized` 辅助列。每条关节样本复制对应的原始 JPEG，末帧提供上一帧的动作标签。读取、录制质量检查或 IK 转换失败时跳过该回合并继续。结束时终端统一列出失败的源回合编号、阶段和原因，完整报告保存于输出目录的 `meta/conversion_report.json`，包含成功回合的编号映射及质量拒绝指标。部分成功退出码为 `0`；全部失败仅保存报告并以 `1` 退出。`--dry-run` 不写报告。
 
 #### 在仿真中检查 IK 超差
 

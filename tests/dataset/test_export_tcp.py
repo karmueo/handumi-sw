@@ -604,41 +604,49 @@ def test_export_cleans_partial_dataset_on_short_video(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("image_size", "resize_mode", "preprocessing"),
+    ("image_size", "resize_mode", "preprocessing", "camera_type"),
     [
-        ((224, 224), "letterbox", "letterbox_inter_area_black_border"),
-        ((80, 40), "letterbox", "letterbox_inter_area_black_border"),
-        ((80, 40), "center-crop", "center_crop_inter_area"),
-        ((80, 40), "stretch", "stretch_inter_area"),
+        ((224, 224), "letterbox", "letterbox_inter_area_black_border", "video"),
+        ((80, 40), "letterbox", "letterbox_inter_area_black_border", "video"),
+        ((80, 40), "center-crop", "center_crop_inter_area", "video"),
+        ((80, 40), "stretch", "stretch_inter_area", "video"),
+        ((224, 224), "letterbox", "letterbox_inter_area_black_border", "image"),
     ],
 )
 def test_export_shared_video_and_skipped_episode(
-    tmp_path, monkeypatch, image_size, resize_mode, preprocessing
+    tmp_path, monkeypatch, image_size, resize_mode, preprocessing, camera_type
 ):
-    """真实写入器保留两个回合末帧，视频读取跨过被拒绝回合。"""
+    """真实写入器从视频或原始 JPEG 读取图像，跳过被拒绝回合。"""
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     source = tmp_path / "source"
     source.mkdir()
-    video_dir = source / "videos" / "observation.images.right_wrist" / "chunk-000"
-    video_dir.mkdir(parents=True)
-    path = video_dir / "file-000.mp4"
-    video = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 48))
-    assert video.isOpened()
+    camera = "observation.images.right_wrist"
+    frames = []
     for intensity in [20, 40, 60, 80, 120, 160]:
         frame = np.full(
             (48, 64, 3), (intensity // 4, intensity // 2, intensity), dtype=np.uint8
         )
         frame[:6, :] = (0, 220, 0)
         frame[-6:, :] = (220, 0, 0)
-        video.write(frame)
-    video.release()
-    prefix = "videos/observation.images.right_wrist/"
+        frames.append(frame)
+    if camera_type == "video":
+        video_dir = source / "videos" / camera / "chunk-000"
+        video_dir.mkdir(parents=True)
+        video = cv2.VideoWriter(str(video_dir / "file-000.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 48))
+        assert video.isOpened()
+        for frame in frames:
+            video.write(frame)
+        video.release()
+    prefix = f"videos/{camera}/"
     rows = [
         {
             "episode_index": i,
             "length": 2,
             "tasks": ["pick place"],
+            "data/chunk_index": 0,
+            "data/file_index": 0,
             prefix + "chunk_index": 0,
             prefix + "file_index": 0,
             prefix + "from_timestamp": i * 2 / 30,
@@ -649,6 +657,7 @@ def test_export_shared_video_and_skipped_episode(
     info = {
         "fps": 30,
         "total_episodes": 3,
+        "features": {camera: {"dtype": camera_type, "shape": [48, 64, 3]}},
         "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
         "handumi": {
             "recording_device": "vive",
@@ -669,6 +678,19 @@ def test_export_shared_video_and_skipped_episode(
             },
         },
     }
+    if camera_type == "image":
+        episode_file = source / "meta/episodes/chunk-000/file-000.parquet"
+        episode_file.parent.mkdir(parents=True)
+        image_rows = [{key: value for key, value in row.items() if not key.startswith(prefix)} for row in rows]
+        pq.write_table(pa.Table.from_pylist(image_rows), episode_file)
+        (source / "meta/info.json").write_text(json.dumps(info))
+        data_file = source / "data/chunk-000/file-000.parquet"
+        data_file.parent.mkdir(parents=True)
+        pq.write_table(pa.table({
+            "episode_index": [0, 0, 1, 1, 2, 2],
+            "frame_index": [0, 1] * 3,
+            camera: [{"bytes": cv2.imencode(".jpg", frame)[1].tobytes(), "path": None} for frame in frames],
+        }), data_file)
     monkeypatch.setattr(export_tcp, "load_info", lambda _: info)
     original_read = pq.read_table
 
@@ -676,7 +698,8 @@ def test_export_shared_video_and_skipped_episode(
         monkeypatch.setattr(export_tcp.pq, "read_table", original_read)
         return SimpleNamespace(to_pylist=lambda: rows)
 
-    monkeypatch.setattr(export_tcp.pq, "read_table", read_once)
+    if camera_type == "video":
+        monkeypatch.setattr(export_tcp.pq, "read_table", read_once)
     monkeypatch.setattr(
         export_tcp,
         "quality_selection",

@@ -9,9 +9,7 @@ import select
 import socket
 import subprocess
 import sys
-from collections.abc import Callable
 from hashlib import sha256
-from itertools import islice
 from pathlib import Path
 from threading import Event
 from types import ModuleType
@@ -23,6 +21,8 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+from handumi.dataset.jpeg import RIGHT_WRIST, read_episode_jpegs
 
 
 @pytest.fixture
@@ -61,17 +61,20 @@ def _snapshot(path: Path) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("custom_output", [False, True])
+@pytest.mark.parametrize("inference_session", [False, True])
 def test_convert_cli_output(
     writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], custom_output: bool,
+    capsys: pytest.CaptureFixture[str], custom_output: bool, inference_session: bool,
 ) -> None:
-    """验证默认同级目录、显式输出路径、逐帧进度和防覆盖检查。"""
+    """验证原始目录和推理会话的默认路径、显式输出、进度及防覆盖检查。"""
     monkeypatch.chdir(tmp_path)
-    source = Path("outputs/umi_teleop_record_20261209162047")
-    with writer.RecordDataset(source, "local/test", "pick") as session:
+    name = "infer_record_20261210_160046" if inference_session else "umi_teleop_record_20261209162047"
+    source = Path("outputs") / name
+    raw_source = source / "raw" if inference_session else source
+    with writer.RecordDataset(raw_source, "local/test", "pick") as session:
         _write_episode(session)
-    output = Path("custom") if custom_output else Path("outputs/lerobot_umi_teleop_record_20261209162047")
-    argv = ["convert", str(source), "--encoder", "cpu"]
+    output = Path("custom") if custom_output else Path("outputs") / f"lerobot_{name}"
+    argv = ["convert", str(source)]
     if custom_output:
         argv.extend(["--output", str(output)])
     monkeypatch.setattr(sys, "argv", argv)
@@ -87,11 +90,10 @@ def test_convert_cli_output(
     assert "尚不存在" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("encoder", ["cpu", "gpu"])
 def test_next_frame_labels_and_resume(
-    writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoder: str,
+    writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证两种后端按回合顺序写入下一拍关节指令和实测夹爪开度。"""
+    """验证回合顺序、原始 JPEG、下一拍关节指令和实测夹爪开度。"""
     converter = importlib.import_module("convert_record")
     second_ready = Event()
     prepare = converter._prepare_episode
@@ -106,39 +108,6 @@ def test_next_frame_labels_and_resume(
         return result
 
     monkeypatch.setattr(converter, "_prepare_episode", prepare_out_of_order)
-    if encoder == "gpu":
-        from lerobot.configs.video import RGBEncoderConfig
-
-        from handumi.scripts import _umi_jetson
-        from handumi.scripts._umi_offline_encoding import _UmiOfflineEncoder
-
-        def transcode(
-            self: _umi_jetson._JetsonUmiEncoder, video: Path, output: Path, *,
-            frame_limit: int, advance: Callable[[int], None],
-        ) -> None:
-            """以软件编码模拟 Jetson 生成 MP4 和汇报转码进度。"""
-            assert frame_limit == 3
-            offline = _UmiOfflineEncoder(
-                fps=30, config=RGBEncoderConfig(vcodec="h264", pix_fmt="yuvj420p"),
-                threads=2, width=self.width, height=self.height,
-            )
-            offline.set_episode_length(frame_limit)
-            try:
-                offline.start_episode(["wrist"], output.parent)
-                with av.open(str(video)) as source:
-                    for frame in islice(source.decode(video=0), frame_limit):
-                        bgr = frame.to_ndarray(format="bgr24")
-                        offline.feed_frame("wrist", cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                        advance(1)
-                offline.finish_episode()["wrist"][0].replace(output)
-            finally:
-                offline.close()
-
-        monkeypatch.setattr(_umi_jetson, "_is_jetson_orin", lambda: True)
-        monkeypatch.setattr(_umi_jetson, "which", lambda name: name)
-        monkeypatch.setattr(_umi_jetson._JetsonUmiEncoder, "probe", lambda *args, **kwargs: None)
-        monkeypatch.setattr(_umi_jetson._JetsonUmiEncoder, "transcode", transcode)
-
     output = tmp_path / "recording"
     with writer.RecordDataset(output, "local/test", "pick") as session:
         _write_episode(session)
@@ -161,7 +130,7 @@ def test_next_frame_labels_and_resume(
 
     converted = tmp_path / "converted"
     before = _snapshot(output)
-    converter.convert(output, converted, encoder=encoder)
+    converter.convert(output, converted)
     assert _snapshot(output) == before
     with pytest.raises(ValueError, match="尚不存在"):
         converter.convert(output, converted)
@@ -171,15 +140,10 @@ def test_next_frame_labels_and_resume(
     assert (dataset.num_episodes, dataset.num_frames, dataset.fps) == (2, 6, 30)
     assert dataset.features["observation.state"]["names"] == writer.JOINT_NAMES
     assert dataset.features["action"]["names"] == writer.JOINT_NAMES
-    assert dataset.features[converter.WRIST_KEY]["info"]["video.codec"] == "h264"
-    if encoder == "gpu":
-        with av.open(str(next((converted / "videos").rglob("*.mp4")))) as merged:
-            frames = list(merged.decode(video=0))
-            assert len(frames) == 6
-            assert all(frame.color_range == 2 and frame.colorspace == 6 for frame in frames)
-            rgb = np.stack([frame.to_ndarray(format="rgb24") for frame in frames])
-        stats = json.loads((converted / "meta/stats.json").read_text())[converter.WRIST_KEY]
-        np.testing.assert_allclose(np.ravel(stats["mean"]), rgb.mean(axis=(0, 1, 2)) / 255, atol=1e-5)
+    assert dataset.features[RIGHT_WRIST]["dtype"] == "image"
+    assert not (converted / "videos").exists()
+    for episode in range(2):
+        assert read_episode_jpegs(converted, episode) == [_sample(i)[3] for i in range(3)]
     for start, offset in ((0, 0.0), (3, 1.0)):
         for index in range(3):
             frame = dataset[start + index]
@@ -189,41 +153,10 @@ def test_next_frame_labels_and_resume(
             _, next_state, next_command, _ = _sample(index + 1, offset)
             np.testing.assert_allclose(frame["action"][:7], next_command[:7])
             assert float(frame["action"][-1]) == pytest.approx(next_state[-1])
-            assert frame[converter.WRIST_KEY].shape == (3, 64, 96)
-            assert frame[converter.WRIST_KEY][0].mean() > 0.6
-
-
-def test_convert_encoder_probe_failure(
-    writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """硬件探测失败时，gpu 报错且清理暂存目录，默认策略回退到软件。"""
-    from handumi.scripts import _record_encoding, _umi_jetson
-
-    def fail_probe(*args: object, **kwargs: object) -> None:
-        """模拟 Jetson 编码器初始化失败。"""
-        raise RuntimeError("模拟编码设备不可用")
-
-    monkeypatch.setattr(_umi_jetson, "_is_jetson_orin", lambda: True)
-    monkeypatch.setattr(_umi_jetson, "which", lambda name: name)
-    monkeypatch.setattr(_umi_jetson._JetsonUmiEncoder, "probe", fail_probe)
-    monkeypatch.setattr(_record_encoding, "_available_hardware_vcodecs", lambda: [])
-    source, output = tmp_path / "raw", tmp_path / "out"
-    with writer.RecordDataset(source, "local/test", "pick") as session:
-        _write_episode(session)
-
-    converter = importlib.import_module("convert_record")
-    monkeypatch.setattr(sys, "argv", ["convert", str(source), "--output", str(output), "--encoder", "gpu"])
-    with pytest.raises(SystemExit) as error:
-        converter.main()
-    assert error.value.code == 2
-    assert "模拟编码设备不可用" in capsys.readouterr().err
-    assert not output.exists()
-    assert not list(tmp_path.glob(".out.convert-*"))
-
-    monkeypatch.setattr(sys, "argv", ["convert", str(source), "--output", str(output)])
-    converter.main()
-    assert "PyAV h264（软件编码）" in capsys.readouterr().out
-    assert (output / "meta/info.json").is_file()
+            jpeg = _sample(index)[3]
+            bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+            expected = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255
+            np.testing.assert_array_equal(frame[RIGHT_WRIST], expected)
 
 
 def test_parallel_convert_failure_can_be_retried(
@@ -240,10 +173,10 @@ def test_parallel_convert_failure_can_be_retried(
     first_saved = Event()
 
     def prepare_with_failure(path: Path, *args: object) -> object:
-        """模拟另一工作线程在首回合暂存后报告转码故障。"""
+        """模拟另一工作线程在首回合暂存后报告写入故障。"""
         if path.name == "000001":
             assert first_saved.wait(timeout=10)
-            raise RuntimeError("模拟并行转码失败")
+            raise RuntimeError("模拟并行暂存失败")
         return prepare(path, *args)
 
     def save_first(*args: object) -> None:
@@ -252,17 +185,17 @@ def test_parallel_convert_failure_can_be_retried(
         first_saved.set()
 
     with pytest.raises(ValueError, match="正整数"):
-        converter.convert(source, output, encoder="cpu", workers=0)
+        converter.convert(source, output, workers=0)
     with monkeypatch.context() as patch:
         patch.setattr(converter, "_prepare_episode", prepare_with_failure)
         patch.setattr(converter, "_save_episode", save_first)
-        with pytest.raises(RuntimeError, match="模拟并行转码失败"):
-            converter.convert(source, output, encoder="cpu", workers=2)
+        with pytest.raises(RuntimeError, match="模拟并行暂存失败"):
+            converter.convert(source, output, workers=2)
 
     assert not output.exists()
     assert not list(tmp_path.glob(".derived.convert-*"))
     assert _snapshot(source) == original
-    converter.convert(source, output, encoder="cpu", workers=1)
+    converter.convert(source, output, workers=1)
     assert (output / "meta/info.json").is_file()
 
 
@@ -293,8 +226,9 @@ def test_failed_save_preserves_existing_generation(
     assert rows[-1]["state"][0] == pytest.approx(2.3)
 
 
-def test_fill_origin_and_corrupt_input(writer: ModuleType, tmp_path: Path) -> None:
-    """补图保留两种时间，损坏的采样表不能发布半成品。"""
+@pytest.mark.parametrize("fault", ["rows", "jpeg"])
+def test_fill_origin_and_corrupt_input(writer: ModuleType, tmp_path: Path, fault: str) -> None:
+    """补图保留原字节和实际取戳，损坏的采样表或 JPEG 拒绝发布。"""
     root = tmp_path / "raw"
     with writer.RecordDataset(root, "local/test", "pick") as session:
         episode = session.episode()
@@ -306,9 +240,19 @@ def test_fill_origin_and_corrupt_input(writer: ModuleType, tmp_path: Path) -> No
     rows = pq.read_table(table)
     assert rows["image_stamp_ns"].to_pylist() == [1, 1, _sample(2)[0]]
     assert rows["stamp_ns"].to_pylist() == [_sample(i)[0] for i in range(3)]
-    pq.write_table(rows.slice(0, 2), table)
-    with pytest.raises(ValueError, match="不匹配"):
-        importlib.import_module("convert_record").convert(root, tmp_path / "out")
+    converter = importlib.import_module("convert_record")
+    converter.convert(root, tmp_path / "filled")
+    assert read_episode_jpegs(tmp_path / "filled", 0) == [_sample(0)[3]] * 2
+    if fault == "rows":
+        pq.write_table(rows.slice(0, 2), table)
+        expected = "不匹配"
+    else:
+        with writer.MjpegAvi(table.with_name("right_wrist.avi"), width=96, height=64) as avi:
+            for jpeg in (_sample(0)[3], _sample(0)[3][:-2], _sample(2)[3]):
+                avi.append(jpeg)
+        expected = "JPEG 帧不完整"
+    with pytest.raises(ValueError, match=expected):
+        converter.convert(root, tmp_path / "out")
     assert not (tmp_path / "out").exists()
 
 

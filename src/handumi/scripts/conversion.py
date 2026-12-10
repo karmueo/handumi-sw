@@ -45,6 +45,7 @@ from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOT
 if TYPE_CHECKING:
     from handumi.dataset import EpisodeResult
     from handumi.dataset.quality import EpisodeQualityConfig, EpisodeQualityReport
+    from handumi.dataset.writer import DatasetWriteResult
     from handumi.scripts.replay.replay_in_sim import TcpCalibrationSelection
 
 load_dotenv()
@@ -1316,7 +1317,7 @@ def main() -> None:
         })
         results.append(result)
         print(
-            f"  Done: {len(result.states)} frames, "
+            f"  IK solved: {len(result.states)} frames, "
             f"task={result.task!r}"
         )
 
@@ -1324,10 +1325,20 @@ def main() -> None:
 
     with _conversion_destination(output_root, debug=args.debug) as destination:
         if results:
-            _write_conversion(
+            written = _write_conversion(
                 destination, output_repo_id, args=args, source_info=source_info,
                 results=results, quality_config=quality_config, quality_reports=quality_reports,
             )
+            for item in episode_reports:
+                if item["status"] != "success":
+                    continue
+                requested_index = item["output_episode_index"]
+                error = written.image_errors.get(requested_index)
+                if error is None:
+                    item["output_episode_index"] = written.output_episode_indices[requested_index]
+                else:
+                    item.pop("output_episode_index")
+                    item.update(status="failed", stage="load", reason=error)
         try:
             report = write_report(
                 destination, source=args.repo_id, robot=args.embodiment,
@@ -1336,7 +1347,7 @@ def main() -> None:
         except OSError as exc:
             raise SystemExit(f"Could not write conversion report: {exc}") from exc
     print_report(report, output_root / "meta" / "conversion_report.json")
-    if not results:
+    if report["summary"]["succeeded"] == 0:
         raise SystemExit(1)
     print(f"Wrote {output_repo_id} to {output_root}")
 
@@ -1353,23 +1364,24 @@ def _write_conversion(
     results: list[EpisodeResult],
     quality_config: EpisodeQualityConfig | None,
     quality_reports: list[EpisodeQualityReport],
-) -> None:
-    """写入转换数据、标定快照、质量报告和逐段诊断。"""
+) -> DatasetWriteResult:
+    """写入成功回合及其标定与诊断，返回实际编号和 JPEG 读取失败原因。"""
     from handumi.dataset import write_dataset
 
     runtime = getattr(args, "_runtime", None) or load_embodiment(args.embodiment)
     robot_type = runtime.config.kind
     joint_names = _output_joint_names(args, runtime)
 
-    write_dataset(
-        output_root=output_root,
-        source_root=args.root,
-        source_info=source_info,
-        episodes=results,
-        robot_type=robot_type,
-        joint_names=joint_names,
-        fps=int(source_info.get("fps", 30)),
-        handumi_metadata={
+    def metadata_for_written_episodes(written: DatasetWriteResult) -> dict[str, Any]:
+        """根据实际写入的回合生成关节布局、标定和求解结果元数据。"""
+        written_sources = {
+            ep.source_episode_index for ep in results
+            if ep.episode_index in written.output_episode_indices
+        }
+        ik_reports = [
+            report for report in args.ik_reports if report["source_episode_index"] in written_sources
+        ]
+        return {
             # The capture's target_robot is the HandUMI tool used to record;
             # a converted dataset must name the embodiment it was solved for.
             "target_robot": robot_config_metadata(args.embodiment),
@@ -1383,11 +1395,11 @@ def _write_conversion(
             "translation_scale": float(args.translation_scale),
             "replay_qpos_parity": False,
             "replay_arm_qpos_parity": not any(
-                report.get("joint_smoothing_accepted_frames") for report in args.ik_reports
+                report.get("joint_smoothing_accepted_frames") for report in ik_reports
             ),
             **(
                 {"joint_smoothing": JOINT_SMOOTHING_VERSION}
-                if any("joint_smoothing_accepted_frames" in report for report in args.ik_reports)
+                if any("joint_smoothing_accepted_frames" in report for report in ik_reports)
                 else {}
             ),
             "state_layout": canonical_state_layout_name(runtime),
@@ -1420,7 +1432,7 @@ def _write_conversion(
             ),
             "max_ik_position_error_m": float(args.max_ik_position_error_m),
             "max_ik_rotation_error_deg": float(args.max_ik_rotation_error_deg),
-            "ik_fidelity": args.ik_reports,
+            "ik_fidelity": ik_reports,
             **({ik_debug.METADATA_KEY: True} if args.debug else {}),
             "controller_device": args.controller_device,
             "raw_controller_debug": False,
@@ -1436,11 +1448,27 @@ def _write_conversion(
             "quality_source_rejected": sum(
                 not report.accepted for report in quality_reports
             ),
-            "converted_source_episodes": len(results),
-        },
+            "converted_source_episodes": len(written.output_episode_indices),
+        }
+
+    written = write_dataset(
+        output_root=output_root,
+        source_root=args.root,
+        source_info=source_info,
+        episodes=results,
+        robot_type=robot_type,
+        joint_names=joint_names,
+        fps=int(source_info.get("fps", 30)),
+        handumi_metadata=metadata_for_written_episodes,
+        skip_invalid_jpegs=True,
     )
-    for episode, data in args.debug_diagnostics.items():
-        ik_debug.write_diagnostics(output_root, episode, data)
+    if not written.output_episode_indices:
+        return written
+
+    for requested_index, output_index in written.output_episode_indices.items():
+        data = args.debug_diagnostics.get(requested_index)
+        if data is not None:
+            ik_debug.write_diagnostics(output_root, output_index, data)
     _write_calibration_catalog(output_root, args)
     if quality_config is not None:
         from handumi.dataset.quality import write_quality_report
@@ -1458,6 +1486,7 @@ def _write_conversion(
         source_repo_id=args.repo_id,
         embodiment=args.embodiment,
     )
+    return written
 
 
 if __name__ == "__main__":

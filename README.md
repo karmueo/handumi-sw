@@ -877,7 +877,7 @@ handumi dataset convert-umi \
   --gripper-max-gap-ms 500
 ```
 
-输出为 30 FPS H.264 数据集，报告写入 `outputs/umi-demo.report.json`。有前后实测值且间隔在上限内的漏检按时间插值，无法补全的回合跳过。进度达到 100% 后须等待数据集校验和发布。Jetson 的 `auto` 先探测 GStreamer 硬解和 NVENC，失败回退到 PyAV 选择。资源紧张时用 `--workers 1`。[Vive UMI 工作流](docs/source/workflows/vive_umi_rm75b.md#5-原始录制与离线转换) · [转换参数定义](src/handumi/scripts/convert_umi.py)
+输出为 30 FPS 的 LeRobot v3 数据集。右腕原始 JPEG 字节写入 `observation.images.right_wrist` 图像列，关节转换和 ACT 混合训练可沿用这些帧。报告写入 `outputs/umi-demo.report.json`。有前后实测值且间隔在上限内的漏检按时间插值，无法补全的回合跳过。进度达到 100% 后须等待数据集校验和发布。资源紧张时用 `--workers 1`。[Vive UMI 工作流](docs/source/workflows/vive_umi_rm75b.md#5-原始录制与离线转换) · [转换参数定义](src/handumi/scripts/convert_umi.py)
 
 表 35 Vive UMI 离线转换参数
 
@@ -886,8 +886,7 @@ handumi dataset convert-umi \
 | `source`（位置参数） | 原始录制目录路径 | 输入目录 | 必填，无默认值 |
 | `--output` | 指定转换后生成的 LeRobot v3 数据集目录路径 | 输出目录 | 必填，无默认值 |
 | `--gripper-max-gap-ms` | ArUco 漏检时允许按时间插值补全的最大间隔上限（ms） | 输入值 | 默认：`500`；支持：非负整数 |
-| `--encoder` | 指定离线视频 H.264 编码后端 | 输入值 | 默认：`auto`；支持：`auto`、`cpu`、`gpu` |
-| `--workers` | 并行准备的回合数，实际不超过完整回合数 | 输入值 | 正整数，Jetson 默认 `4`，CPU 默认 `2`，其他硬编默认 `1` |
+| `--workers` | 并行准备的回合数，实际不超过完整回合数 | 输入值 | 默认 `2`，正整数 |
 | `-h` / `--help` | 显示帮助并退出 | 行为控制项 | 默认关闭 |
 
 ## 1.4 检查数据

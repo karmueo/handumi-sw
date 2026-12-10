@@ -36,6 +36,21 @@ _TRACK_FIELDS = tuple(field.name for field in fields(ControllerPairSample) if fi
 })
 
 
+def iter_mjpeg_packets(path: Path, size: tuple[int, int]) -> Iterator[bytes]:
+    """按文件顺序拆出 30 FPS AVI 的 JPEG 原始字节，检查宽高（像素）。"""
+    with av.open(str(path)) as container:
+        if container.format.name != "avi" or len(container.streams.video) != 1:
+            raise ValueError(f"原始媒体要求单路 MJPEG AVI：{path}")
+        stream = container.streams.video[0]
+        if stream.codec_context.name != "mjpeg" or stream.average_rate != FPS:
+            raise ValueError(f"原始视频要求 {FPS} FPS MJPEG：{path}")
+        if (stream.width, stream.height) != size:
+            raise ValueError(f"原始视频与标定尺寸不符：{path}")
+        for packet in container.demux(stream):
+            if packet.size:
+                yield bytes(packet)
+
+
 class MjpegAvi:
     """把原始 JPEG 字节作为关键帧写入固定 30 FPS 的 AVI。"""
 

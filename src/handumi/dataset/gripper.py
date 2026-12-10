@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import numpy as np
 
 V2_CAPTURE_SCHEMA = "synchronized_sources_v2"
+GRIPPER_NORMALIZED_KEYS = (
+    "observation.feetech.left_normalized",
+    "observation.feetech.right_normalized",
+)
+_SIDES = ("left", "right")
+_V2_NORMALIZED_KEYS = tuple(f"observation.gripper.{side}.normalized" for side in _SIDES)
+_FRAME_FIELDS = ("sample_time_ns", "sequence")
 
 
-def read_normalized(table, metadata):
+def normalized_columns(metadata: Mapping[str, Any]) -> list[str]:
+    """列出读取左右开度及校验活动夹爪同帧测量所需的数据列。"""
+    if metadata.get("capture_schema") != V2_CAPTURE_SCHEMA:
+        return list(GRIPPER_NORMALIZED_KEYS)
+
+    columns = [*_V2_NORMALIZED_KEYS]
+    columns.extend(
+        f"observation.gripper.{side}.{field}"
+        for side in _SIDES
+        for field in ("valid", *_FRAME_FIELDS)
+    )
+    sources = metadata.get("sources", {}).get("gripper", {})
+    for side in metadata.get("active_sides", []):
+        camera = sources.get(side, {}).get("camera")
+        columns.extend(f"observation.camera.{camera}.{field}" for field in _FRAME_FIELDS)
+    return columns
+
+
+def read_normalized(table: Any, metadata: Mapping[str, Any]) -> np.ndarray | None:
     """返回左右归一化开度；新版缺字段或无效测量直接失败，不回退占位零。"""
     modern = metadata.get("capture_schema") == V2_CAPTURE_SCHEMA
-    keys = (
-        [f"observation.gripper.{side}.normalized" for side in ("left", "right")]
-        if modern
-        else [f"observation.feetech.{side}_normalized" for side in ("left", "right")]
-    )
+    keys = _V2_NORMALIZED_KEYS if modern else GRIPPER_NORMALIZED_KEYS
     names = table.column_names if hasattr(table, "column_names") else table.keys()
     if not all(key in names for key in keys):
         if modern:
@@ -24,8 +48,8 @@ def read_normalized(table, metadata):
         [np.asarray(table[key], dtype=np.float32).reshape(-1) for key in keys]
     )
     if modern:
-        for side in ("left", "right"):
-            for suffix in ("valid", "sample_time_ns", "sequence"):
+        for side in _SIDES:
+            for suffix in ("valid", *_FRAME_FIELDS):
                 if f"observation.gripper.{side}.{suffix}" not in names:
                     raise ValueError(f"缺少 {side} 夹爪 {suffix}")
             if side in metadata.get("active_sides", []):
@@ -35,7 +59,7 @@ def read_normalized(table, metadata):
                 if not np.all(valid == 1):
                     raise ValueError("活动夹爪包含无效测量")
                 camera = metadata["sources"]["gripper"][side].get("camera")
-                for suffix in ("sample_time_ns", "sequence"):
+                for suffix in _FRAME_FIELDS:
                     measured = np.asarray(
                         table[f"observation.gripper.{side}.{suffix}"]
                     ).reshape(-1)

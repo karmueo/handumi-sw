@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from handumi.dataset.writer import DatasetWriteResult
 from handumi.scripts import conversion
 
 
@@ -22,11 +23,13 @@ def run_conversion(tmp_path, monkeypatch):
     monkeypatch.setattr(handumi.dataset, "ensure_metadata", lambda **kw: {"total_episodes": 4})
     monkeypatch.setattr(conversion, "check_local_tcp_input", lambda *a: (None, None))
     monkeypatch.setattr(conversion, "_resolve_conversion_tcp_calibration",
-                        lambda *a: SimpleNamespace(source="test"))
+                        lambda *a: SimpleNamespace(source="test", metadata={}))
 
     def profile(parser, args):
         """提供主流程打印所需的合成标定。"""
         args.deployment_selection = SimpleNamespace(path="synthetic")
+        args.initial_position_tolerance_m = 0.02
+        args.max_ik_rotation_error_deg = 5.0
 
     monkeypatch.setattr(conversion, "_resolve_cli_profile", profile)
     monkeypatch.setattr(handumi.cache, "configure_jax_runtime", lambda **kw: None)
@@ -34,15 +37,16 @@ def run_conversion(tmp_path, monkeypatch):
     monkeypatch.setattr(conversion, "presolve_episodes", lambda *a, **kw: {})
     monkeypatch.setattr(conversion, "_load_source_tasks", lambda root: {})
 
-    def write(root, *args, **kwargs):
+    def write(root, *args, results, **kwargs):
         """用标志文件确认只有成功结果才触发数据写入。"""
         root.mkdir(parents=True, exist_ok=True)
         (root / "dataset-written").touch()
+        return DatasetWriteResult({i: i for i in range(len(results))}, {})
 
-    monkeypatch.setattr(conversion, "_write_conversion", write)
-
-    def run(extra=(), *, quality=False):
+    def run(extra=(), *, quality=False, real_writer=False):
         """执行 CLI 并读取最终位置的报告。"""
+        if not real_writer:
+            monkeypatch.setattr(conversion, "_write_conversion", write)
         monkeypatch.setattr("sys.argv", ["convert", str(tmp_path), "--output", str(output),
                                         *([] if quality else ["--skip-quality-filter"]), *extra])
         conversion.main()
@@ -154,3 +158,109 @@ def test_dry_run_has_no_report(run_conversion):
     run, output = run_conversion
     assert run(["--dry-run"]) is None
     assert not output.exists()
+
+
+@pytest.mark.parametrize("failure", ["partial", "debug", "all", "write"])
+def test_convert_reports_jpeg_read_errors_per_episode(run_conversion, tmp_path, monkeypatch, failure):
+    """验证坏图回合、全部读取失败和输出写入失败各自的发布结果。"""
+    import cv2
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import handumi.dataset
+    from handumi.dataset import writer
+    from handumi.dataset.jpeg import RIGHT_WRIST, read_episode_jpegs
+
+    run, output = run_conversion
+    shape = (48, 64, 3)
+    ok, encoded = cv2.imencode(".jpg", np.zeros(shape, dtype=np.uint8))
+    assert ok
+    jpeg = encoded.tobytes()
+    payloads = [jpeg, None, b"\xff\xd8invalid\xff\xd9", jpeg]
+    if failure == "all":
+        payloads[0] = payloads[3] = None
+    source_info = {
+        "total_episodes": len(payloads), "fps": 30,
+        "features": {RIGHT_WRIST: {"dtype": "image", "shape": list(shape)}},
+    }
+    episodes_file = tmp_path / "meta/episodes/chunk-000/file-000.parquet"
+    episodes_file.parent.mkdir(parents=True)
+    (tmp_path / "meta/info.json").write_text(json.dumps(source_info), encoding="utf-8")
+    pq.write_table(pa.table({
+        "episode_index": list(range(len(payloads))),
+        "length": [3] * len(payloads),
+        "data/chunk_index": [0] * len(payloads),
+        "data/file_index": [0] * len(payloads),
+    }), episodes_file)
+    data_file = tmp_path / "data/chunk-000/file-000.parquet"
+    data_file.parent.mkdir(parents=True)
+    pq.write_table(pa.table({
+        "episode_index": np.repeat(np.arange(len(payloads)), 3),
+        "frame_index": [0, 1, 2] * len(payloads),
+        RIGHT_WRIST: pa.array(
+            [{"bytes": payload, "path": None} for payload in payloads for _ in range(3)],
+            type=pa.struct([("bytes", pa.binary()), ("path", pa.string())]),
+        ),
+    }), data_file)
+    monkeypatch.setattr(handumi.dataset, "ensure_metadata", lambda **kw: source_info)
+    monkeypatch.setattr(handumi.dataset, "load_raw_episode",
+                        lambda **kw: SimpleNamespace(states=np.zeros((3, 16))))
+    monkeypatch.setattr(conversion, "_load_source_tasks",
+                        lambda root: {i: f"task {i}" for i in range(len(payloads))})
+    monkeypatch.setattr(conversion, "_deployment_calibration_metadata", lambda args: None)
+    monkeypatch.setattr(conversion, "load_embodiment", lambda robot: SimpleNamespace(
+        config=SimpleNamespace(kind="rm75b", canonical_gripper_column="normalized"),
+    ))
+    monkeypatch.setattr(conversion, "_output_joint_names", lambda *args: [f"joint{i}" for i in range(8)])
+
+    def solve(*, args, source_episode_index, episode_index, task, **kwargs):
+        """给每个 IK 结果附带源回合编号，供验证诊断重编号。"""
+        args.ik_reports.append({"source_episode_index": source_episode_index})
+        if args.debug:
+            args.debug_diagnostics[episode_index] = source_episode_index
+        values = np.full((2, 8), source_episode_index, dtype=np.float32)
+        return writer.EpisodeResult(episode_index, values, values, task, source_episode_index)
+
+    diagnostics = {}
+    monkeypatch.setattr(conversion, "process_episode", solve)
+    monkeypatch.setattr(conversion.ik_debug, "write_diagnostics",
+                        lambda root, episode, source: diagnostics.update({episode: source}))
+    if failure == "write":
+        def fail_write(*args, **kwargs):
+            """模拟输出分片落盘失败。"""
+            raise OSError("disk full")
+
+        monkeypatch.setattr(writer, "_write_jpeg_parquet", fail_write)
+        with pytest.raises(OSError, match="disk full"):
+            run(["--debug"], real_writer=True)
+        assert not output.exists()
+        return
+
+    if failure == "all":
+        with pytest.raises(SystemExit) as exc:
+            run(real_writer=True)
+        assert exc.value.code == 1
+        assert sorted(path.name for path in (output / "meta").iterdir()) == ["conversion_report.json"]
+        assert not (output / "data").exists()
+        report = json.loads((output / "meta/conversion_report.json").read_text())
+        assert report["summary"] == {"total": 4, "succeeded": 0, "failed": 4}
+        assert {ep["stage"] for ep in report["episodes"]} == {"load"}
+        return
+
+    report = run(["--debug"] if failure == "debug" else [], real_writer=True)
+    assert report["summary"] == {"total": 4, "succeeded": 2, "failed": 2}
+    first, missing, corrupt, last = report["episodes"]
+    assert first["output_episode_index"] == 0 and last["output_episode_index"] == 1
+    assert missing["stage"] == corrupt["stage"] == "load"
+    assert "缺少完整的内嵌 JPEG" in missing["reason"]
+    assert "JPEG 第 0 帧无法解码" in corrupt["reason"]
+    assert "output_episode_index" not in missing and "output_episode_index" not in corrupt
+    info = writer.load_info(output)
+    assert (info["total_episodes"], info["total_frames"], info["total_tasks"]) == (2, 4, 2)
+    assert info["handumi"]["converted_source_episodes"] == 2
+    assert [ep["source_episode_index"] for ep in info["handumi"]["ik_fidelity"]] == [0, 3]
+    meta = pq.read_table(output / "meta/episodes/chunk-000/file-000.parquet")
+    assert meta["source_episode_index"].to_pylist() == [0, 3]
+    assert meta["dataset_from_index"].to_pylist() == [0, 2]
+    assert read_episode_jpegs(output, 0) == read_episode_jpegs(output, 1) == [jpeg, jpeg]
+    assert diagnostics == ({0: 0, 1: 3} if failure == "debug" else {})

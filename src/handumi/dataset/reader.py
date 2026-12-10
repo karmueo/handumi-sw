@@ -5,7 +5,9 @@ from __future__ import annotations
 import stat
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from os import stat_result
 from pathlib import Path
 from typing import Any
 
@@ -294,17 +296,13 @@ def _build_episode_spans(table: Any) -> dict[int, tuple[int, int] | None]:
     return spans
 
 
-def _cached_data_table(data_path: Path) -> tuple[Any, dict[int, tuple[int, int] | None]] | None:
-    """读取并缓存已解析的普通 Parquet 分片及其回合行区间索引。"""
+def _cached_data_table(
+    data_path: Path, file_info: stat_result,
+) -> tuple[Any, dict[int, tuple[int, int] | None]] | None:
+    """按文件大小和修改时间缓存 Parquet 分片及其回合行区间索引。"""
     import pyarrow.parquet as pq
 
-    try:
-        st = data_path.stat(follow_symlinks=False)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError("data_path must point to a regular Parquet file.")
-    key = (str(data_path), st.st_mtime_ns, st.st_size)
+    key = (str(data_path), file_info.st_mtime_ns, file_info.st_size)
     with _LOCAL_READ_LOCK:
         cached = _DATA_TABLE_CACHE.get(key)
         if cached is not None:
@@ -326,8 +324,11 @@ def _cached_data_table(data_path: Path) -> tuple[Any, dict[int, tuple[int, int] 
 def load_local_episode_table(
     root: str | Path,
     episode: int,
+    *,
+    columns: Sequence[str] | None = None,
+    allow_missing_columns: bool = False,
 ) -> tuple[dict[str, Any], float, _ArrowEpisodeTable] | None:
-    """直读本地单回合 Parquet，缺分片返回 None，无效分片路径抛出 ValueError。"""
+    """投影读取本地单回合 Parquet，缺分片返回 None，可省略缺失的可选列。"""
     resolved_root = Path(root).resolve()
     info = _cached_local_info(resolved_root)
     if not isinstance(info, dict) or int(info.get("total_episodes", 0)) <= 0:
@@ -348,23 +349,56 @@ def load_local_episode_table(
     # 用解析后的路径读取，确保元数据和分片符号链接均无法越出根目录。
     if data_path == resolved_root or not data_path.is_relative_to(resolved_root):
         raise ValueError("data_path must resolve inside the dataset root.")
-    loaded = _cached_data_table(data_path)
-    if loaded is None:
+    try:
+        file_info = data_path.stat(follow_symlinks=False)
+    except OSError:
         return None
-    table, spans = loaded
-    if episode not in spans:
-        return None
-    span = spans[episode]
-    if span is not None:
-        ep_table = table.slice(span[0], span[1])
-    else:
-        import pyarrow.compute as pc
+    if not stat.S_ISREG(file_info.st_mode):
+        raise ValueError("data_path must point to a regular Parquet file.")
 
-        ep_table = table.filter(pc.equal(table.column("episode_index"), episode))
+    if columns is not None:
+        import pyarrow.parquet as pq
+
+        if allow_missing_columns:
+            available = set(pq.read_schema(data_path).names)
+            if "episode_index" not in available:
+                return None
+            columns = [column for column in columns if column in available]
+        ep_table = pq.read_table(
+            data_path, columns=list(columns), filters=[("episode_index", "=", episode)],
+        )
+    else:
+        loaded = _cached_data_table(data_path, file_info)
+        if loaded is None:
+            return None
+        table, spans = loaded
+        if episode not in spans:
+            return None
+        span = spans[episode]
+        if span is not None:
+            ep_table = table.slice(*span)
+        else:
+            import pyarrow.compute as pc
+
+            ep_table = table.filter(pc.equal(table.column("episode_index"), episode))
     if ep_table.num_rows == 0 or (expected_length > 0 and ep_table.num_rows != expected_length):
         return None
     fps = float(info.get("fps", 30) or 30)
     return info, fps, _ArrowEpisodeTable(ep_table)
+
+
+def load_local_episode_state_table(
+    root: Path, episode: int, *, source: str,
+) -> tuple[dict[str, Any], float, _ArrowEpisodeTable] | None:
+    """为回放和 IK 只读状态与夹爪对齐列，缺分片时让调用方回退到数据集读取器。"""
+    from handumi.dataset.gripper import normalized_columns
+
+    root = root.resolve()
+    info = _cached_local_info(root)
+    if not isinstance(info, dict):
+        return None
+    columns = list(dict.fromkeys((source, *normalized_columns(handumi_metadata(info)))))
+    return load_local_episode_table(root, episode, columns=columns, allow_missing_columns=True)
 
 
 def load_raw_episode(
@@ -377,11 +411,16 @@ def load_raw_episode(
     revision: str | None = None,
     download_videos: bool = False,
 ) -> RawEpisode:
-    """Load state and non-image HandUMI diagnostics without decoding videos."""
+    """读取状态及非图像诊断列，避免在质检或 IK 时加载原始 JPEG。"""
     resolved = _resolve_ref(ref, repo_id=repo_id, root=root, revision=revision)
     local_loaded = None
     if not download_videos or _dataset_snapshot_ready(resolved.root):
-        local_loaded = load_local_episode_table(resolved.root, episode)
+        features = (_cached_local_info(resolved.root) or {}).get("features", {})
+        if any(feature.get("dtype") == "image" for feature in features.values()):
+            columns = [key for key, feature in features.items() if feature.get("dtype") not in {"image", "video"}]
+            local_loaded = load_local_episode_table(resolved.root, episode, columns=columns)
+        else:
+            local_loaded = load_local_episode_table(resolved.root, episode)
 
     if local_loaded is not None:
         info, fps, table = local_loaded

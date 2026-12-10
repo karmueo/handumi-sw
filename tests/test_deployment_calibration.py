@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -285,3 +286,85 @@ def test_replay_reads_parquet_columns_without_decoding_video(
     assert observed["download_videos"] is False
     assert grippers is not None
     np.testing.assert_allclose(grippers[:, 0], [0.25, 0.75])
+
+
+@pytest.mark.parametrize("layout", ["legacy", "legacy_without_gripper", "v2", "v2_misaligned"])
+def test_replay_projects_local_states_and_gripper_columns(monkeypatch, tmp_path: Path, layout: str) -> None:
+    """本地回放仅读指定状态和夹爪校验列，兼容缺少可选开度的旧数据。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from handumi.dataset.gripper import V2_CAPTURE_SCHEMA
+    from handumi.dataset.jpeg import RIGHT_WRIST
+
+    modern = layout.startswith("v2")
+    metadata = {
+        "tracking_schema": HANDUMI_TRACKING_SCHEMA,
+        "capture_schema": V2_CAPTURE_SCHEMA if modern else HANDUMI_CAPTURE_SCHEMA,
+        "state_semantics": HANDUMI_STATE_SEMANTICS,
+    }
+    gripper_columns = {}
+    openings = [0.1, 0.2, 0.3, 0.4]
+    if modern:
+        metadata.update(active_sides=["right"], sources={"gripper": {"right": {
+            "enabled": True, "normalized_available": True, "width_available": False, "camera": "tool",
+        }}})
+        for side in ("left", "right"):
+            gripper_columns.update({
+                f"observation.gripper.{side}.normalized": openings,
+                f"observation.gripper.{side}.valid": [1] * 4,
+                f"observation.gripper.{side}.sample_time_ns": [10, 20, 30, 40],
+                f"observation.gripper.{side}.sequence": [1, 2, 3, 4],
+            })
+        gripper_columns["observation.camera.tool.sample_time_ns"] = [10, 20, 30, 40]
+        gripper_columns["observation.camera.tool.sequence"] = [
+            1, 2, 3, 5 if layout == "v2_misaligned" else 4,
+        ]
+    elif layout == "legacy":
+        gripper_columns = {key: openings for key in replay_in_sim.GRIPPER_NORMALIZED_KEYS}
+
+    episodes_path = tmp_path / "meta/episodes/chunk-000/file-000.parquet"
+    episodes_path.parent.mkdir(parents=True)
+    (tmp_path / "meta/info.json").write_text(json.dumps({
+        "total_episodes": 2, "fps": 30, "handumi": metadata,
+        "features": {RIGHT_WRIST: {"dtype": "image"}},
+    }), encoding="utf-8")
+    pq.write_table(pa.table({
+        "episode_index": [0, 1], "length": [2, 2],
+        "data/chunk_index": [0, 0], "data/file_index": [0, 0],
+    }), episodes_path)
+    data_path = tmp_path / "data/chunk-000/file-000.parquet"
+    data_path.parent.mkdir(parents=True)
+    states = np.arange(64, dtype=np.float32).reshape(4, 16)
+    pq.write_table(pa.table({
+        "episode_index": [0, 0, 1, 1],
+        "action": states.tolist(),
+        "observation.state": np.zeros_like(states).tolist(),
+        RIGHT_WRIST: [{"bytes": b"embedded image", "path": None}] * 4,
+        **gripper_columns,
+    }), data_path)
+
+    read_table = pq.read_table
+    projected = []
+
+    def track_read(path, *args, **kwargs):
+        """记录数据分片实际请求的列与回合过滤。"""
+        if path == data_path:
+            columns = kwargs.get("columns")
+            projected.append((set(columns) if columns is not None else None, kwargs.get("filters")))
+        return read_table(path, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", track_read)
+    args = Namespace(repo_id="local/test", dataset_root=tmp_path, revision="main", episode=1, source="action")
+    if layout == "v2_misaligned":
+        with pytest.raises(ValueError, match="来源相机不是同一帧"):
+            replay_in_sim.load_episode_states(args)
+    else:
+        loaded, fps, _, grippers = replay_in_sim.load_episode_states(args)
+        np.testing.assert_array_equal(loaded, states[2:])
+        assert fps == 30
+        if gripper_columns:
+            np.testing.assert_allclose(grippers, [[0.3, 0.3], [0.4, 0.4]])
+        else:
+            assert grippers is None
+    assert projected == [({"action", *gripper_columns}, [("episode_index", "=", 1)])]

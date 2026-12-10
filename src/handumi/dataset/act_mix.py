@@ -25,11 +25,12 @@ from numpy.typing import ArrayLike
 from tqdm import tqdm
 
 from handumi.dataset.curation import load_dataset_info
+from handumi.dataset.jpeg import RIGHT_WRIST, jpeg_stats, read_episode_jpegs
 from handumi.dataset.paths import portable_path
 from handumi.dataset.reader import load_local_episode_table
 from handumi.dataset.writer import chunk_and_file
 
-_CAMERA = "observation.images.right_wrist"
+_CAMERA = RIGHT_WRIST
 _VIDEO = f"videos/{_CAMERA}"
 _JOINT_NAMES = [f"joint{index}.pos" for index in range(1, 8)] + ["right_gripper.normalized"]
 _VECTOR = {"dtype": "float32", "shape": [8], "names": _JOINT_NAMES}
@@ -52,7 +53,7 @@ class _Source:
 
 
 def _read_source(root: Path) -> _Source:
-    """读取 RM75B 八维关节数据及单路 RGB 腕相机的元数据。"""
+    """读取 RM75B 八维关节数据及单路 RGB 腕相机图像或视频的元数据。"""
     info = load_dataset_info(root)
     if info["codebase_version"] != "v3.0" or info["robot_type"] != "rm75b":
         raise ValueError(f"{root} 必须是 RM75B 的 LeRobot v3.0 数据集")
@@ -62,23 +63,23 @@ def _read_source(root: Path) -> _Source:
             raise ValueError(f"{root} 的 {key} 须按 joint1 至 joint7 与右夹爪开度排列")
     camera = features[_CAMERA]
     height, width, channels = camera["shape"]
-    if camera["dtype"] != "video" or channels != 3 or min(height, width) <= 0:
-        raise ValueError(f"{root} 缺少三通道 RGB 腕相机视频")
-    video_info = {key: camera["info"][key] for key in _VIDEO_INFO_KEYS}
-    video_shape = video_info["video.height"], video_info["video.width"], video_info["video.channels"]
-    if (
-        video_info["is_depth_map"] or video_info["has_audio"]
-        or video_shape != (height, width, channels)
-        or video_info["video.fps"] != info["fps"] or info["fps"] <= 0
-    ):
-        raise ValueError(f"{root} 的腕相机尺寸、帧率或流类型不符")
-    camera = {**camera, "info": video_info}
+    if camera["dtype"] not in {"image", "video"} or channels != 3 or min(height, width) <= 0 or info["fps"] <= 0:
+        raise ValueError(f"{root} 缺少有效的三通道 RGB 腕相机数据")
+    columns = ["episode_index", "length"]
+    if camera["dtype"] == "video":
+        video_info = {key: camera["info"][key] for key in _VIDEO_INFO_KEYS}
+        video_shape = video_info["video.height"], video_info["video.width"], video_info["video.channels"]
+        if (
+            video_info["is_depth_map"] or video_info["has_audio"]
+            or video_shape != (height, width, channels) or video_info["video.fps"] != info["fps"]
+        ):
+            raise ValueError(f"{root} 的腕相机尺寸、帧率或流类型不符")
+        camera = {**camera, "info": video_info}
+        columns.extend(f"{_VIDEO}/{field}" for field in ("chunk_index", "file_index", "from_timestamp", "to_timestamp"))
 
     files = sorted(root.glob("meta/episodes/chunk-*/*.parquet"))
     if not files:
         raise ValueError(f"{root} 缺少回合元数据")
-    columns = ["episode_index", "length", f"{_VIDEO}/chunk_index", f"{_VIDEO}/file_index",
-               f"{_VIDEO}/from_timestamp", f"{_VIDEO}/to_timestamp"]
     episodes = sorted(pq.read_table(files, columns=columns).to_pylist(), key=lambda row: row["episode_index"])
     if (
         not episodes
@@ -141,7 +142,9 @@ def _episode_values(
     """按回合读取关节表并验证帧时间，ROS2 动作从原始下发指令恢复。"""
     episode, count = row["episode_index"], row["length"]
     name = f"{source.root} 回合 {episode}"
-    loaded = load_local_episode_table(source.root, episode)
+    loaded = load_local_episode_table(
+        source.root, episode, columns=("frame_index", "timestamp", OBS_STATE, ACTION, "task_index"),
+    )
     if loaded is None:
         raise ValueError(f"{name} 缺少匹配的数据分片")
     _, fps, table = loaded
@@ -195,7 +198,7 @@ def _store_episode(
     source: _Source, row: dict[str, Any], raw: Path | None, meta: LeRobotDatasetMetadata,
     schema: pa.Schema, videos: dict[Path, tuple[int, int]],
 ) -> None:
-    """写入单回合 Parquet、视频引用和 LeRobot 原生回合统计。"""
+    """写入单回合 Parquet 和图像统计，兼容原有视频回合引用。"""
     count, fps = row["length"], meta.fps
     states, actions, tasks = _episode_values(source, row, raw)
     episode_tasks = list(dict.fromkeys(tasks))
@@ -211,9 +214,29 @@ def _store_episode(
     chunk, file = chunk_and_file(episode, meta.chunks_size)
     data_path = meta.root / meta.data_path.format(chunk_index=chunk, file_index=file)
     data_path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pydict({k: v.tolist() for k, v in columns.items()}, schema=schema)
-    pq.write_table(table, data_path)
+    parquet_columns = {key: value.tolist() for key, value in columns.items()}
+    stats = compute_episode_stats(columns, meta.features)
+    camera_feature = meta.features[_CAMERA]
+    episode_metadata = {"data/chunk_index": chunk, "data/file_index": file}
+    if camera_feature["dtype"] == "image":
+        jpegs = read_episode_jpegs(source.root, row["episode_index"])
+        if len(jpegs) != count:
+            raise ValueError(f"{source.root} 回合 {row['episode_index']} 的 JPEG 帧数与样本不符")
+        parquet_columns[_CAMERA] = [{"bytes": jpeg, "path": None} for jpeg in jpegs]
+        camera_stats = jpeg_stats(jpegs, camera_feature["shape"])
+    else:
+        video_refs, camera_stats = _store_video(source, row, meta, videos)
+        episode_metadata.update(video_refs)
+    stats[_CAMERA] = camera_stats
+    pq.write_table(pa.Table.from_pydict(parquet_columns, schema=schema), data_path)
+    meta.save_episode(episode, count, episode_tasks, stats, episode_metadata)
 
+
+def _store_video(
+    source: _Source, row: dict[str, Any], meta: LeRobotDatasetMetadata, videos: dict[Path, tuple[int, int]],
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """为旧数据集复制视频分片并返回回合引用和 RGB 统计。"""
+    count, fps = row["length"], meta.fps
     start, end = row[f"{_VIDEO}/from_timestamp"], row[f"{_VIDEO}/to_timestamp"]
     if not np.isfinite([start, end]).all() or start < 0 or abs((end - start) * fps - count) > 1e-4:
         raise ValueError(f"{source.root} 回合 {row['episode_index']} 的视频区间与帧数不符")
@@ -228,12 +251,11 @@ def _store_episode(
     if new_video:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(video_path, destination)
-    stats = compute_episode_stats(columns, meta.features)
-    stats[_CAMERA] = _video_stats(destination, start, count, meta.features[_CAMERA], fps)
-    meta.save_episode(episode, count, episode_tasks, stats, {
-        "data/chunk_index": chunk, "data/file_index": file, f"{_VIDEO}/chunk_index": video_chunk,
+    refs = {
+        f"{_VIDEO}/chunk_index": video_chunk,
         f"{_VIDEO}/file_index": video_file, f"{_VIDEO}/from_timestamp": start, f"{_VIDEO}/to_timestamp": end,
-    })
+    }
+    return refs, _video_stats(destination, start, count, meta.features[_CAMERA], fps)
 
 
 def prepare_act_mix(
@@ -249,6 +271,9 @@ def prepare_act_mix(
     if umi == ros2 or any(output.resolve().is_relative_to(root) for root in (umi, ros2, ros2_raw)):
         raise ValueError("请指定不同的输入数据集，输出目录须在输入目录之外")
     virtual, real = _read_source(umi), _read_source(ros2)
+    camera_type = real.features[_CAMERA]["dtype"]
+    if virtual.features[_CAMERA]["dtype"] != camera_type:
+        raise ValueError("UMI 与 ROS2 腕相机格式不同，请用对应原始录制重新转换为 JPEG 图像数据集")
     if virtual.features != real.features or virtual.info["fps"] != real.info["fps"]:
         raise ValueError("UMI 与 ROS2 的关节字段、腕相机规格和帧率须一致")
     raw_info = load_dataset_info(ros2_raw)
@@ -263,6 +288,7 @@ def prepare_act_mix(
         build = Path(workspace) / "dataset"
         meta = LeRobotDatasetMetadata.create(
             repo_id, fps=real.info["fps"], features=real.features, robot_type="rm75b", root=build,
+            use_videos=camera_type == "video",
         )
         schema = get_hf_features_from_features(meta.features).arrow_schema
         videos: dict[Path, tuple[int, int]] = {}

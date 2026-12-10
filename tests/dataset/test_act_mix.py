@@ -7,6 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
+import cv2
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,6 +18,8 @@ from lerobot.datasets.factory import make_dataset
 from lerobot.policies.act.configuration_act import ACTConfig
 
 from handumi.dataset.act_mix import prepare_act_mix
+from handumi.dataset.jpeg import read_episode_jpegs
+from handumi.dataset.writer import EpisodeResult, load_info, write_dataset
 from handumi.scripts.cli import main as handumi_main
 
 _CAMERA = "observation.images.right_wrist"
@@ -158,6 +161,72 @@ def test_act_mix_cli_keeps_feedback_and_writes_all_next_commands(
     assert dataset[6]["action"].tolist() == raw_table["command"].to_pylist()[1:]
     assert dataset[3][_CAMERA].float().mean().item() == pytest.approx(60, abs=3)
     assert dataset[6][_CAMERA].float().mean().item() == pytest.approx(110, abs=3)
+
+
+def _attach_jpegs(root: Path, levels: list[int]) -> list[bytes]:
+    """为测试源赋予可逐帧识别的三通道 JPEG 图像。"""
+    frames = [
+        cv2.imencode(".jpg", np.full((48, 64, 3), (level // 4, level // 2, level), np.uint8))[1].tobytes()
+        for level in levels
+    ]
+    info = load_info(root)
+    info["features"][_CAMERA].update(dtype="image")
+    info["features"][_CAMERA].pop("info")
+    info["video_path"] = None
+    (root / "meta/info.json").write_text(json.dumps(info), encoding="utf-8")
+    data = pq.read_table(root / _DATA)
+    column = pa.array([{"bytes": jpeg, "path": None} for jpeg in frames])
+    pq.write_table(data.append_column(_CAMERA, column), root / _DATA)
+    return frames
+
+
+def test_act_mix_preserves_jpegs_through_ik_and_training(mix_inputs, tmp_path):
+    """保留选定回合的前缀帧，并经 ACT 训练加载得到和 OpenCV 同样的 RGB。"""
+    umi, ros, raw = mix_inputs
+    umi_images = _attach_jpegs(umi, [12, 24, 36, 48, 64, 72])
+    ros_images = _attach_jpegs(ros, [110, 130, 150])
+    data = pq.read_table(umi / _DATA).slice(3, 2)
+    joints = tmp_path / "joints"
+    write_dataset(
+        output_root=joints, source_root=umi, source_info=load_info(umi), robot_type="rm75b",
+        joint_names=_NAMES, fps=30, episodes=[EpisodeResult(
+            episode_index=0, source_episode_index=1, task="pick",
+            states=np.asarray(data[_STATE].to_pylist(), np.float32),
+            actions=np.asarray(data["action"].to_pylist(), np.float32),
+        )],
+    )
+    assert read_episode_jpegs(joints, 0) == umi_images[3:5]
+    assert not (joints / "videos").exists()
+    assert load_info(joints)["features"][_CAMERA]["dtype"] == "image"
+
+    output = tmp_path / "mixed"
+    prepare_act_mix(joints, ros, raw, output, repo_id="local/mixed")
+    assert read_episode_jpegs(output, 0) == umi_images[3:5]
+    assert read_episode_jpegs(output, 1) == ros_images
+    assert not (output / "videos").exists()
+    stats = json.loads((output / "meta/stats.json").read_text())
+    assert stats[_CAMERA]["count"] == [5]
+    assert np.asarray(stats[_CAMERA]["mean"]).shape == (3, 1, 1)
+    dataset = make_dataset(TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="local/mixed", root=str(output), video_backend="pyav"),
+        policy=ACTConfig(device="cpu", chunk_size=3, n_action_steps=3),
+    ))
+    raw_actions = pq.read_table(raw / _RAW)["command"].to_pylist()[1:]
+    assert dataset[2]["action"].tolist() == raw_actions
+    for index, jpeg in enumerate(umi_images[3:5] + ros_images):
+        bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        expected = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255
+        np.testing.assert_array_equal(dataset[index][_CAMERA], expected)
+
+
+def test_act_mix_rejects_image_and_legacy_video(mix_inputs, tmp_path):
+    """图像源与旧视频源混用时，提示从原始录制重转。"""
+    umi, ros, raw = mix_inputs
+    _attach_jpegs(umi, [12, 24, 36, 48, 64, 72])
+    output = tmp_path / "mixed"
+    with pytest.raises(ValueError, match="重新转换为 JPEG"):
+        prepare_act_mix(umi, ros, raw, output, repo_id="local/mixed")
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("fault", ["frame_count", "state", "command"])

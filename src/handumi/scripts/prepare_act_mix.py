@@ -32,7 +32,8 @@ def main() -> None:
     except (FFmpegError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         parser.error(str(error))
     print(f"ACT 训练集已保存到 {result}")
-    print(f"训练参数 --dataset.repo_id={repo_id} --dataset.root={result} --dataset.video_backend=pyav")
+    print(f"训练参数 --dataset.repo_id={repo_id} --dataset.root={result} "
+          "--dataset.image_transforms.enable=false --dataset.video_backend=pyav")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,10 @@ import shutil
 import tempfile
 import time
 import traceback
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -20,6 +23,7 @@ import pyarrow.parquet as pq
 from scipy.spatial.transform import Rotation
 
 from handumi.calibration.umi import transform
+from handumi.dataset.jpeg import RIGHT_WRIST, decode_jpeg_bgr, read_episode_jpegs
 from handumi.dataset.reader import load_raw_episode
 from handumi.dataset.selection import resolve_dataset_selection
 from handumi.dataset.writer import load_info
@@ -31,6 +35,9 @@ from handumi.scripts._export_tcp_runtime import (
     split_episodes,
     worker_threads,
 )
+
+if TYPE_CHECKING:
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 # 输出元数据使用的缩放方式描述。
 IMAGE_PREPROCESSING = {
@@ -227,42 +234,33 @@ def quality_selection(
     return kept, rejected
 
 
-def write_episode(
-    dataset,
+def _episode_frames(
     source: Path,
     info: dict,
     row: dict,
-    repo_id: str,
     index: int,
-    *,
-    image_size: tuple[int, int] = (224, 224),
-    resize_mode: str = "letterbox",
-    reader: EpisodeReader | None = None,
-    decoder_threads: int | None = None,
-) -> dict[str, float]:
-    """读取一个回合的同步位姿和视频，向输出写入同帧示教数据。"""
-    elapsed = {key: 0.0 for key in ("read", "decode", "resize", "feed", "save")}
-    start_time = time.perf_counter()
-    if reader is None:
-        raw = load_raw_episode(root=source, repo_id=repo_id, episode=index)
-        poses = raw.signals["observation.tracking.right_tcp_pose"]
-        gripper = raw.signals["observation.gripper.right.normalized"]
-    else:
-        poses, gripper = reader.read(index, int(row["length"]))
-    state = relative_tcp(poses, gripper)
-    elapsed["read"] += time.perf_counter() - start_time
-    if len(state) != int(row["length"]):
-        raise ValueError("TCP 帧数与回合元数据不一致")
-    video_key = "observation.images.right_wrist"
-    prefix = f"videos/{video_key}/"
+    decoder_threads: int | None,
+) -> Iterator[np.ndarray]:
+    """按回合读取 BGR 图像，兼容原始 JPEG 图像列与旧视频分片。"""
+    feature = info.get("features", {}).get(RIGHT_WRIST, {})
+    length = int(row["length"])
+    if feature.get("dtype") == "image":
+        jpegs = read_episode_jpegs(source, index)
+        if len(jpegs) != length:
+            raise ValueError("JPEG 图像数与回合长度不符")
+        for frame, jpeg in enumerate(jpegs):
+            yield decode_jpeg_bgr(jpeg, feature["shape"], f"{source} 回合 {index} 第 {frame} 帧")
+        return
+
+    prefix = f"videos/{RIGHT_WRIST}/"
     video = source / info["video_path"].format(
-        video_key=video_key,
+        video_key=RIGHT_WRIST,
         chunk_index=row[prefix + "chunk_index"],
         file_index=row[prefix + "file_index"],
     )
     start = round(float(row[prefix + "from_timestamp"]) * 30)
     end = round(float(row[prefix + "to_timestamp"]) * 30)
-    if start < 0 or end - start != len(state):
+    if start < 0 or end - start != length:
         raise ValueError("视频时间区间与回合帧数不匹配")
     cap = None
     if decoder_threads is not None and hasattr(cv2, "CAP_PROP_N_THREADS"):
@@ -277,20 +275,52 @@ def write_episode(
         cap = None
     if cap is None:
         cap = cv2.VideoCapture(str(video))
-    if not cap.isOpened():
-        cap.release()
-        raise ValueError(f"无法打开视频 {video}")
     try:
+        if not cap.isOpened():
+            raise ValueError(f"无法打开视频 {video}")
         if end > int(cap.get(cv2.CAP_PROP_FRAME_COUNT)):
             raise ValueError("视频帧数不足")
         if not cap.set(cv2.CAP_PROP_POS_FRAMES, start):
             raise ValueError("无法定位视频回合起点")
-        for value in state:
-            start_time = time.perf_counter()
+        for _ in range(length):
             ok, bgr = cap.read()
-            elapsed["decode"] += time.perf_counter() - start_time
             if not ok:
                 raise ValueError("视频帧数不足")
+            yield bgr
+    finally:
+        cap.release()
+
+
+def write_episode(
+    dataset: LeRobotDataset,
+    source: Path,
+    info: dict,
+    row: dict,
+    repo_id: str,
+    index: int,
+    *,
+    image_size: tuple[int, int] = (224, 224),
+    resize_mode: str = "letterbox",
+    reader: EpisodeReader | None = None,
+    decoder_threads: int | None = None,
+) -> dict[str, float]:
+    """读取同步位姿和图像，写出同帧的训练样本及各阶段耗时（秒）。"""
+    elapsed = {key: 0.0 for key in ("read", "decode", "resize", "feed", "save")}
+    start_time = time.perf_counter()
+    if reader is None:
+        raw = load_raw_episode(root=source, repo_id=repo_id, episode=index)
+        poses = raw.signals["observation.tracking.right_tcp_pose"]
+        gripper = raw.signals["observation.gripper.right.normalized"]
+    else:
+        poses, gripper = reader.read(index, int(row["length"]))
+    state = relative_tcp(poses, gripper)
+    elapsed["read"] += time.perf_counter() - start_time
+    if len(state) != int(row["length"]):
+        raise ValueError("TCP 帧数与回合元数据不一致")
+    with closing(_episode_frames(source, info, row, index, decoder_threads)) as frames:
+        decode_started = time.perf_counter()
+        for value, bgr in zip(state, frames, strict=True):
+            elapsed["decode"] += time.perf_counter() - decode_started
             start_time = time.perf_counter()
             rgb = cv2.cvtColor(
                 resize_image(bgr, image_size, resize_mode), cv2.COLOR_BGR2RGB
@@ -306,8 +336,7 @@ def write_episode(
                 }
             )
             elapsed["feed"] += time.perf_counter() - start_time
-    finally:
-        cap.release()
+            decode_started = time.perf_counter()
     start_time = time.perf_counter()
     from handumi.scripts._record_encoding import _prepare_streaming_episode
 
@@ -556,25 +585,14 @@ def export(
         info, robot=robot, robot_tcp_calibration=robot_tcp_calibration
     )
     episode_files = sorted((source / "meta" / "episodes").glob("chunk-*/*.parquet"))
-    video_prefix = "videos/observation.images.right_wrist/"
+    columns = ["episode_index", "length", "tasks"]
+    if info.get("features", {}).get(RIGHT_WRIST, {}).get("dtype") != "image":
+        columns.extend(
+            f"videos/{RIGHT_WRIST}/{key}"
+            for key in ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+        )
     episodes = sorted(
-        pq.read_table(
-            episode_files,
-            columns=[
-                "episode_index",
-                "length",
-                "tasks",
-                *(
-                    video_prefix + key
-                    for key in (
-                        "chunk_index",
-                        "file_index",
-                        "from_timestamp",
-                        "to_timestamp",
-                    )
-                ),
-            ],
-        ).to_pylist(),
+        pq.read_table(episode_files, columns=columns).to_pylist(),
         key=lambda row: row["episode_index"],
     )
     if len(episodes) != int(info["total_episodes"]):

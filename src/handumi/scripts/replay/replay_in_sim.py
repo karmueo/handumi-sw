@@ -42,6 +42,7 @@ from handumi.dataset import (
     open_dataset,
     validate_raw_state_metadata,
 )
+from handumi.dataset.gripper import GRIPPER_NORMALIZED_KEYS as GRIPPER_NORMALIZED_KEYS
 from handumi.dataset.raw import (
     HANDUMI_RAW_STATE_SIZE,
     LEFT_GRIPPER_INDEX,
@@ -78,10 +79,6 @@ from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOT
 from handumi.scripts.replay.replay_progress import report
 
 DEFAULT_OUT_DIR = Path("outputs/replay_in_sim")
-GRIPPER_NORMALIZED_KEYS = (
-    "observation.feetech.left_normalized",
-    "observation.feetech.right_normalized",
-)
 
 
 @dataclass(frozen=True)
@@ -456,15 +453,15 @@ def _replay_locked_joint_indices(
 def load_episode_states(
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, float, dict[str, object], np.ndarray | None]:
-    """Load one episode from the current 16D HandUMI raw layout."""
-    from handumi.dataset.reader import load_local_episode_table
+    """读取指定回合的 16 维状态、帧率、元数据及可用的归一化夹爪开度。"""
+    from handumi.dataset.reader import load_local_episode_state_table
 
     ref = DatasetRef.from_repo_id(
         args.repo_id,
         root=args.dataset_root,
         revision=args.revision,
     )
-    local_loaded = load_local_episode_table(ref.root, args.episode)
+    local_loaded = load_local_episode_state_table(ref.root, args.episode, source=args.source)
     if local_loaded is not None:
         source_info, fps, table = local_loaded
         validate_raw_state_metadata(source_info)

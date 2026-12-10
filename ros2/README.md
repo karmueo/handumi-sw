@@ -317,9 +317,7 @@ ros2 run \
   outputs/umi_teleop_record_20261209162047
 ```
 
-上例默认输出到 `outputs/lerobot_umi_teleop_record_20261209162047`。终端显示所选编码后端、已保存回合数、累计转码帧数和预计剩余时间。并行准备的回合按录制顺序写入。若默认目录已存在，可在命令末尾追加 `--output outputs/umi-ros2-lerobot` 指定新目录。`ros2 run` 的 `--prefix` 用法见表 10。
-
-Jetson Orin 优先使用 GStreamer 硬解 MJPEG 和 `nvv4l2h264enc` 硬编 H.264，与 `handumi dataset convert-umi` 共用 JPEG 全范围和 BT.601 矩阵标记，并从成品 MP4 抽帧计算 RGB 统计量。测试硬件编码时追加 `--encoder gpu`，对比单路和双路耗时可分别用 `--workers 1` 和 `--workers 2`。对比软件编码时追加 `--encoder cpu`，并为每次转换指定不同的输出目录。
+上例默认输出到 `outputs/lerobot_umi_teleop_record_20261209162047`。终端显示已保存回合数、累计处理帧数和预计剩余时间。并行准备的回合按录制顺序写入。若默认目录已存在，可在命令末尾追加 `--output outputs/umi-ros2-lerobot` 指定新目录。`ros2 run` 的 `--prefix` 用法见表 10。
 
 表 12 离线转换参数
 
@@ -327,32 +325,31 @@ Jetson Orin 优先使用 GStreamer 硬解 MJPEG 和 `nvv4l2h264enc` 硬编 H.264
 | --- | --- | --- | --- |
 | 包名（位置参数） | 定位录制包 | 输入包名 | 必填，此处为 `umi_record` |
 | 可执行名（位置参数） | 选择转换程序 | 输入名称 | 必填，此处为 `convert` |
-| `source`（位置参数） | 选择 ROS 原始录制 | 输入目录 | 必填，须含 `meta/info.json` 和已保存的回合 |
+| `source`（位置参数） | 选择 ROS 原始录制或包含 `raw/` 的推理录制会话 | 输入目录 | 必填，原始录制目录须含 `meta/info.json` 和已保存的回合 |
 | `--output` | 写入 LeRobot v3 数据集 | 输出目录 | 可选，默认在 `source` 同级创建 `lerobot_<原始目录名>`。输出目录须位于原始目录外且尚不存在 |
-| `--encoder` | 选择 H.264 编码后端 | 编码策略 | 默认 `auto`，硬件不可用时回退软件。`cpu` 使用软件编码，`gpu` 要求硬件编码 |
-| `--workers` | 控制并行处理的回合数 | 正整数 | 默认 2，PyAV 硬件编码默认 1，实际并行数最多为已有回合数 |
+| `--workers` | 控制并行准备的回合数 | 正整数 | 默认 2，实际并行数最多为已有回合数 |
 | `HANDUMI_PYTHON`（环境变量） | 指定转换用 Python | 输入可执行文件 | 未设置或为空时，使用当前目录的 `.venv/bin/python` |
 | `-h`、`--help` | 显示转换帮助 | 行为控制项 | 省略时执行转换 |
 
 - 原始回合在 `episodes/000000/` 等目录，以 `right_wrist.avi` 保存原生 JPEG，以 `samples.parquet` 保存帧号、时间、实测 `state` 和同拍已发 `command`。`stamp_ns` 与 `image_stamp_ns` 均为纳秒，两者不同时表示复用了上一帧。`meta/info.json` 保存配置与分辨率。
-- 转换后每个 N 帧回合有 N−1 条样本，末帧提供上一帧的动作标签。`observation.images.right_wrist` 是 30 FPS 的 H.264 视频。`observation.state` 取画面时刻的实测值。`action` 的前七维取下一采样点最近下发的关节目标（rad），第八维取该采样点机械臂夹爪的实测开度 `state[t+1][7]`（0 全闭、1 全开）。原始 `command` 中的 UMI 夹爪目标仅保留在原始录制中。[数据集定义](src/umi_record/scripts/record_dataset.py) · [时间对齐](src/umi_record/src/synchronization.hpp)
+- 转换后每个 N 帧回合有 N−1 条样本，末帧提供上一帧的动作标签。转换按 30 FPS 帧序将原始 JPEG 字节内嵌到 `observation.images.right_wrist` 图像列。`observation.state` 取采样时刻的实测值。`action` 的前七维取下一采样点最近下发的关节目标（rad），第八维取该采样点机械臂夹爪的实测开度 `state[t+1][7]`（0 全闭、1 全开）。原始 `command` 中的 UMI 夹爪目标仅保留在原始录制中。[数据集定义](src/umi_record/scripts/record_dataset.py) · [时间对齐](src/umi_record/src/synchronization.hpp)
 
 <a id="混合-umi-与-ros2-遥操数据"></a>
 
 ### 1.5.2 混合 UMI 与 ROS2 遥操数据
 
-从仓库根目录执行。准备 `handumi convert` 输出的 RM75B 关节数据集、第 1.5.1 节转换后的 ROS2 数据集及其对应的原始录制。两份 LeRobot v3.0 数据集须使用相同的八维关节字段、腕部视频规格和帧率。[混合实现](../src/handumi/dataset/act_mix.py)
+从仓库根目录执行。准备 `handumi convert` 输出的 RM75B 关节数据集、第 1.5.1 节转换后的 ROS2 数据集及其对应的原始录制。两份 LeRobot v3.0 数据集须使用相同的八维关节字段、腕相机格式、分辨率和帧率。生成 JPEG 训练集时，从各自的原始录制转换到新目录。两路旧视频源也可沿用原有的混合方式。[混合实现](../src/handumi/dataset/act_mix.py)
 
 ```bash
 # 从 UMI 关节数据和 ROS2 遥操数据创建 ACT 训练集
 uv run --no-sync handumi dataset prepare-act-mix \
-  --umi outputs/umi-joints-passed \
-  --ros2 outputs/lerobot_umi-ros2 \
+  --umi outputs/umi-joints-jpeg \
+  --ros2 outputs/lerobot_umi-ros2-jpeg \
   --ros2-raw outputs/umi-ros2 \
-  --output outputs/umi-act-mixed
+  --output outputs/umi-act-mixed-jpeg
 ```
 
-输出保留 UMI 的 IK 状态与动作和 ROS2 的实测观测。ROS2 动作的七轴目标与右夹爪目标开度均取原始 `command[t+1]`。回合索引和归一化统计会重建，腕部视频沿用原分片和回合区间。`meta/handumi_act_mix.json` 记录各来源的回合范围，上界不包含在内。[命令参数](../src/handumi/scripts/prepare_act_mix.py)
+输出保留 UMI 的 IK 状态与动作和 ROS2 的实测观测。ROS2 动作的七轴目标与右夹爪目标开度均取原始 `command[t+1]`。混合时按回合复制 JPEG 字节，并重建回合索引和归一化统计。`meta/handumi_act_mix.json` 记录各来源的回合范围，上界不包含在内。[命令参数](../src/handumi/scripts/prepare_act_mix.py)
 
 表 13 ACT 混合数据集参数
 
@@ -370,14 +367,14 @@ uv run --no-sync handumi dataset prepare-act-mix \
 
 ### 1.5.3 训练 ACT
 
-在安装 `lerobot[training]==0.6.1` 的环境中执行。选择待训练的数据集和新训练输出目录。使用第 1.5.2 节的混合数据时，按准备命令的终端输出填写 `--dataset.repo_id` 和 `--dataset.root`。上例对应 `local/umi-act-mixed` 和 `outputs/umi-act-mixed`。[LeRobot 版本](../pyproject.toml)
+JPEG 数据集使用带动作列投影的 LeRobot 训练环境，避免取每个动作窗口时重复解码图像。本机使用相邻 `lerobot` 工作区的 0.6.2。部署到以 1920×1080、30 FPS JPEG 取帧的 RM75B ACT 时，选择对应规格的图像数据，并关闭训练图像增强。按混合命令的输出填写数据集标识和路径。[LeRobot 按列读取实现](../../lerobot/src/lerobot/datasets/dataset_reader.py)
 
 ```bash
-# 用本地录制数据训练 ACT 模型
-lerobot-train \
-  --dataset.repo_id=crystal/umi \
-  --dataset.root=/absolute/path/to/converted_dataset \
-  --dataset.video_backend=pyav \
+# 从 HandUMI 仓库根目录使用相邻的训练环境
+../lerobot/.venv/bin/lerobot-train \
+  --dataset.repo_id=local/umi-act-mixed-jpeg \
+  --dataset.root="$PWD/outputs/umi-act-mixed-jpeg" \
+  --dataset.image_transforms.enable=false \
   --policy.type=act \
   --policy.device=cuda \
   --policy.push_to_hub=false \
@@ -390,7 +387,7 @@ lerobot-train \
 | --- | --- | --- | --- |
 | `--dataset.repo_id` | 指定数据集标识 | 输入字符串 | 必填，填写待训练数据集的标识 |
 | `--dataset.root` | 指定本地数据集 | 输入目录 | 省略时按标识查找 LeRobot 缓存，此处填转换或混合后的目录 |
-| `--dataset.video_backend` | 选择视频解码器 | 输入值 | 默认优先 `torchcodec`，不可用时用 `pyav`。`video_reader` 是 `pyav` 的旧别名 |
+| `--dataset.image_transforms.enable` | 配置训练图像增强 | 行为控制项 | 使用 `false` 时按原始 JPEG 解码结果训练 |
 | `--policy.type` | 选择策略类型 | 输入值 | 新训练需选择策略，本例为 `act` |
 | `--policy.device` | 选择训练设备 | 输入值 | 省略或所选设备不可用时自动选择，可指定 `cuda`、`cpu` 等可用设备 |
 | `--policy.push_to_hub` | 控制是否上传模型 | 行为控制项 | 默认 `true`，本例用 `false` 仅保存到本地 |

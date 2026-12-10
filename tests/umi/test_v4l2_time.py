@@ -299,7 +299,7 @@ def test_conversion_accepts_v4l2_external_time_and_rejects_untagged_or_opencv_ti
     write_json(source / "meta/info.json", info)
     with recording_lock(source, recording=True):
         pass
-    report = convert_umi.convert(source, output, encoder="cpu")
+    report = convert_umi.convert(source, output)
     assert report["converted"] == 0
     assert (output.with_name(output.name + ".report.json")).exists()
 
@@ -319,7 +319,7 @@ def test_conversion_accepts_v4l2_external_time_and_rejects_untagged_or_opencv_ti
         with recording_lock(bad_source, recording=True):
             pass
         with pytest.raises(ValueError, match=match):
-            convert_umi.convert(bad_source, bad_output, encoder="cpu")
+            convert_umi.convert(bad_source, bad_output)
         assert not bad_output.exists()
         assert not bad_output.with_suffix(".report.json").exists()
 
@@ -346,6 +346,6 @@ def test_conversion_rejects_invalid_legacy_v4l2(tmp_path, table_setup, legacy):
         pass
     output = tmp_path / "derived"
     with pytest.raises(ValueError, match="时间标定"):
-        convert_umi.convert(tmp_path / "raw", output, encoder="cpu")
+        convert_umi.convert(tmp_path / "raw", output)
     assert not output.exists()
     assert not (tmp_path / "derived.report.json").exists()

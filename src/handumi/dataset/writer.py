@@ -48,6 +48,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from handumi.dataset.jpeg import RIGHT_WRIST, jpeg_stats, read_episode_jpegs
 from handumi.dataset.tabular import column_values, row_scalar
 
 # ---------------------------------------------------------------------------
@@ -164,6 +166,14 @@ class EpisodeResult:
     def __post_init__(self) -> None:
         if self.source_episode_index < 0:
             self.source_episode_index = self.episode_index
+
+
+@dataclass(frozen=True)
+class DatasetWriteResult:
+    """以传入的输出回合号为键，记录实际写入的编号与 JPEG 读取错误。"""
+
+    output_episode_indices: dict[int, int]
+    image_errors: dict[int, str]
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +585,20 @@ def _load_existing_episode_results(root: Path) -> list[EpisodeResult]:
 # ---------------------------------------------------------------------------
 
 
+def _write_jpeg_parquet(path: Path, data: pd.DataFrame, jpegs: list[bytes]) -> None:
+    """追加 LeRobot 原生图像列，并将 JPEG 字节和 Hugging Face 类型一同写入。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from datasets import Features, Image
+
+    image = Image()
+    frames = pa.array([{"bytes": jpeg, "path": None} for jpeg in jpegs], type=image.pa_type)
+    table = pa.Table.from_pandas(data, preserve_index=False).append_column(RIGHT_WRIST, frames)
+    features = Features.from_arrow_schema(table.schema)
+    features[RIGHT_WRIST] = image
+    pq.write_table(table.replace_schema_metadata(features.arrow_schema.metadata), path)
+
+
 def write_dataset(
     *,
     output_root: Path,
@@ -584,34 +608,18 @@ def write_dataset(
     robot_type: str,
     joint_names: list[str],
     fps: int,
-    handumi_metadata: dict[str, Any] | None = None,
+    handumi_metadata: dict[str, Any] | Callable[[DatasetWriteResult], dict[str, Any]] | None = None,
     chunks_size: int = CHUNKS_SIZE,
     resume: bool = False,
-) -> None:
-    """Write a complete LeRobot v3.0 dataset to ``output_root``.
+    skip_invalid_jpegs: bool = False,
+) -> DatasetWriteResult:
+    """将 IK 回合及对应的源图像写入 LeRobot v3，覆盖输出目录中同名文件。
 
-    Existing files under ``output_root`` are overwritten.  Video files from
-    ``source_root`` are copied as-is (frames beyond the last retained frame are
-    simply never referenced).
-
-    Parameters
-    ----------
-    output_root:
-        Where to write the new dataset.
-    source_root:
-        Root of the source LeRobot dataset (for video copying).
-    source_info:
-        Parsed ``info.json`` of the source dataset.
-    episodes:
-        Per-episode IK results from :class:`EpisodeResult`.
-    robot_type:
-        String written into ``info.json`` (e.g. ``"bi_axol"``).
-    joint_names:
-        Ordered list of joint names for ``observation.state`` / ``action``.
-    fps:
-        Frames per second; used for timestamp computation.
-    chunks_size:
-        Number of episodes per chunk directory (default: 1000).
+    已选帧的内嵌 JPEG 按源序复制。视频源沿用源文件，并把回合引用截到已选帧。
+    启用 ``skip_invalid_jpegs`` 时跳过 JPEG 读取或校验失败的回合，对成功回合连续编号。
+    若 JPEG 回合全部失败，仅返回错误信息。输出写入异常由调用方处理。
+    ``handumi_metadata`` 可通过回调按实际写入的回合生成附加元数据。
+    ``fps`` 的单位为帧/秒，``chunks_size`` 为每个分片目录的最大文件数。
     """
 
     output_root = Path(output_root)
@@ -627,17 +635,17 @@ def write_dataset(
             ]
             episodes = [*existing, *episodes]
 
-    # Collect video feature definitions from source info.json
+    # 媒体列沿用源规格，图像数据按保留帧写入，视频数据通过回合引用定位。
+    source_features = source_info.get("features", {})
+    camera = source_features.get(RIGHT_WRIST, {})
+    jpeg_feature = camera if camera.get("dtype") == "image" else None
+    skip_invalid_jpegs = skip_invalid_jpegs and jpeg_feature is not None
     video_features: dict[str, Any] = {
         k: v
-        for k, v in source_info.get("features", {}).items()
+        for k, v in source_features.items()
         if v.get("dtype") == "video"
     }
     video_keys = list(video_features.keys())
-    output_handumi_metadata = _derive_handumi_metadata(
-        source_info=source_info,
-        explicit=handumi_metadata,
-    )
     source_video_refs = _load_source_video_refs(source_root, video_keys)
 
     # ------------------------------------------------------------------
@@ -653,20 +661,42 @@ def write_dataset(
     all_calibration_ids_list: list[np.ndarray] = []
     all_source_kinds_list: list[np.ndarray] = []
 
-    # Build task index map
+    # JPEG 回合可能被拒收，按实际写入顺序为其任务分配索引。
     task_to_idx: dict[str, int] = {}
-    for ep in episodes:
-        if ep.task not in task_to_idx:
-            task_to_idx[ep.task] = len(task_to_idx)
+    if not skip_invalid_jpegs:
+        task_to_idx = {
+            task: i for i, task in enumerate(dict.fromkeys(ep.task for ep in episodes))
+        }
 
     global_frame_cursor = 0
     episode_rows: list[dict[str, Any]] = []
+    image_episode_stats: list[dict[str, dict[str, np.ndarray]]] = []
+    written_episodes: list[EpisodeResult] = []
+    output_episode_indices: dict[int, int] = {}
+    image_errors: dict[int, str] = {}
 
     for ep in episodes:
         T = len(ep.states)
         assert T == len(ep.actions), "states and actions must have the same length"
         if T == 0:
             continue
+
+        requested_episode_index = ep.episode_index
+        jpegs = None
+        episode_image_stats: dict[str, np.ndarray] = {}
+        if jpeg_feature is not None:
+            try:
+                jpegs = read_episode_jpegs(source_root, ep.source_episode_index)[:T]
+                if len(jpegs) != T:
+                    raise ValueError(f"源回合 {ep.source_episode_index} 的 JPEG 帧少于 IK 样本")
+                episode_image_stats = jpeg_stats(jpegs, jpeg_feature["shape"])
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                if not skip_invalid_jpegs:
+                    raise
+                image_errors[requested_episode_index] = str(error) or type(error).__name__
+                continue
+            if skip_invalid_jpegs:
+                ep = replace(ep, episode_index=len(written_episodes))
 
         chunk_idx, file_idx = chunk_and_file(ep.episode_index, chunks_size)
         data_dir = output_root / "data" / f"chunk-{chunk_idx:03d}"
@@ -678,7 +708,7 @@ def write_dataset(
         global_indices = np.arange(
             global_frame_cursor, global_frame_cursor + T, dtype=np.int64
         )
-        task_idx_val = task_to_idx[ep.task]
+        task_idx_val = task_to_idx.setdefault(ep.task, len(task_to_idx))
         task_indices = np.full(T, task_idx_val, dtype=np.int64)
         calibration_ids = np.full(T, ep.calibration_id, dtype=np.int64)
         source_kinds = np.full(T, ep.source_kind, dtype=np.int64)
@@ -709,7 +739,12 @@ def write_dataset(
             for index, side in enumerate(("left", "right")):
                 rows[f"action.gripper.{side}.normalized"] = action_openings[:, index]
         df = pd.DataFrame(rows)
-        df.to_parquet(data_dir / f"file-{file_idx:03d}.parquet", index=False)
+        data_path = data_dir / f"file-{file_idx:03d}.parquet"
+        if jpegs is None:
+            df.to_parquet(data_path, index=False)
+        else:
+            _write_jpeg_parquet(data_path, df, jpegs)
+            image_episode_stats.append({RIGHT_WRIST: episode_image_stats})
 
         # Accumulate for global stats
         all_states_list.append(ep.states)
@@ -722,20 +757,31 @@ def write_dataset(
         all_calibration_ids_list.append(calibration_ids)
         all_source_kinds_list.append(source_kinds)
 
-        episode_rows.append(
-            _episode_parquet_row(
-                ep=ep,
-                episode_length=T,
-                dataset_from_index=global_frame_cursor,
-                dataset_to_index=global_frame_cursor + T,
-                fps=fps,
-                video_keys=video_keys,
-                source_video_refs=source_video_refs,
-                chunks_size=chunks_size,
-            )
+        episode_row = _episode_parquet_row(
+            ep=ep,
+            episode_length=T,
+            dataset_from_index=global_frame_cursor,
+            dataset_to_index=global_frame_cursor + T,
+            fps=fps,
+            video_keys=video_keys,
+            source_video_refs=source_video_refs,
+            chunks_size=chunks_size,
         )
+        episode_row.update({
+            f"stats/{RIGHT_WRIST}/{key}": value.tolist()
+            for key, value in episode_image_stats.items()
+        })
+        episode_rows.append(episode_row)
 
+        written_episodes.append(ep)
+        output_episode_indices[requested_episode_index] = ep.episode_index
         global_frame_cursor += T
+
+    result = DatasetWriteResult(output_episode_indices, image_errors)
+    if skip_invalid_jpegs:
+        if not written_episodes:
+            return result
+        episodes = written_episodes
 
     total_frames = global_frame_cursor
     total_episodes = len(episode_rows)
@@ -771,6 +817,12 @@ def write_dataset(
     # ------------------------------------------------------------------
     # 4. Write meta/info.json
     # ------------------------------------------------------------------
+    if callable(handumi_metadata):
+        handumi_metadata = handumi_metadata(result)
+    output_handumi_metadata = _derive_handumi_metadata(
+        source_info=source_info,
+        explicit=handumi_metadata,
+    )
     info = _build_info_json(
         robot_type=robot_type,
         total_episodes=total_episodes,
@@ -782,6 +834,10 @@ def write_dataset(
         handumi_metadata=output_handumi_metadata,
         chunks_size=chunks_size,
     )
+    if jpeg_feature is not None:
+        info["features"][RIGHT_WRIST] = jpeg_feature
+        if not video_keys:
+            info["video_path"] = None
     if any(ep.gripper_normalized is not None for ep in episodes):
         if not all(ep.gripper_normalized is not None for ep in episodes):
             raise ValueError("同一输出数据集不能混合有开度与无开度片段")
@@ -822,6 +878,13 @@ def write_dataset(
             all_source_kinds=all_source_kinds,
             video_features=video_features,
         )
+        if image_episode_stats:
+            from lerobot.datasets.compute_stats import aggregate_stats
+
+            global_image_stats = aggregate_stats(image_episode_stats)[RIGHT_WRIST]
+            stats[RIGHT_WRIST] = {
+                key: value.tolist() for key, value in global_image_stats.items()
+            }
         if episodes and all(ep.gripper_normalized is not None for ep in episodes):
             openings = np.concatenate([ep.gripper_normalized for ep in episodes])
             for index, side in enumerate(("left", "right")):
@@ -860,3 +923,4 @@ def write_dataset(
             "(videos are always downloaded).",
             flush=True,
         )
+    return result
