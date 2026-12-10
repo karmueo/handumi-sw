@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left
-from collections.abc import Iterator, Sequence
-from contextlib import closing
-from dataclasses import replace
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, replace
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from typing import TYPE_CHECKING
 
 import av
 import cv2
 import numpy as np
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 from handumi.calibration.umi import estimator, pose7, v4l2_timing
 from handumi.dataset.lerobot_compat import preserve_dataset_info
@@ -23,18 +28,20 @@ from handumi.dataset.umi_raw import FPS, MAX_FRAME_GAP_NS, load_episodes, load_i
 from handumi.grippers.base import GripperObservation
 from handumi.scripts._record_encoding import (
     _StrictStreamingEncoder,
-    _prepare_streaming_episode,
+    _VideoEncoderSelection,
     _select_video_encoder,
     _vive_rgb_encoder_config,
 )
-from handumi.scripts._umi_jetson import _JetsonUmiEncoder, _select_jetson, _validate_jetson_video
-from handumi.scripts._umi_offline_encoding import _UmiOfflineEncoder
+from handumi.scripts._umi_jetson import _JetsonUmiEncoder, _finalize_jetson_video, _select_jetson
+from handumi.scripts._umi_offline_encoding import _PreparedUmiVideo, _UmiOfflineEncoder
 from handumi.scripts.umi_capture import _assemble_frame_fields, features, make_umi_tracker
 from handumi.tracking.base import ControllerPairSample
 
 if TYPE_CHECKING:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
+_JETSON_WORKERS = 4
+_CPU_WORKERS = 2
 _INTERPOLATED = "observation.gripper.right.interpolated"
 _VIDEO = "observation.images.right_wrist"
 
@@ -137,92 +144,85 @@ def _align_episode(root: Path, episode: dict, meta: dict) -> tuple:
     return video, camera, aligned
 
 
-def _prepare_episode(root: Path, episode: dict, meta: dict, max_gap_ms: int) -> tuple:
-    """用 CPU 解码检测夹爪开度，并按相机时间补齐有效缺口。"""
+@dataclass
+class _Episode:
+    """工作线程交付的相机表、对齐位姿、夹爪开度、插值标记及已校验视频。"""
+
+    camera: list[dict]
+    tracking: list[ControllerPairSample]
+    openings: list[float]
+    filled: list[bool]
+    video: _PreparedUmiVideo
+
+
+type _Encoder = _JetsonUmiEncoder | _VideoEncoderSelection
+
+
+def _prepare_pyav_episode(
+    root: Path, episode: dict, meta: dict, max_gap_ms: int,
+    selection: _VideoEncoderSelection, output: Path, advance: Callable[[], None],
+) -> _Episode:
+    """每段独立编码，复用同一次 JPEG 解码做开度检测，写盘或编码失败时中止整个转换。"""
     video, camera, aligned = _align_episode(root, episode, meta)
     snapshot = meta["umi_calibration"]
     detector = estimator(snapshot)
     width, height = snapshot["resolution"]
     measured = []
-    for image in _bgr_frames(video):
-        if image.shape[:2] != (height, width):
-            raise ValueError(f"原始视频图像尺寸有变化，帧 {len(measured)}")
-        estimate = detector.estimate(image)
-        measured.append(estimate.openness if estimate is not None else None)
-    if len(measured) != len(camera):
-        raise ValueError("原始视频帧数与相机表不符")
-    openings, filled = interpolate_openings([row["capture_time_ns"] for row in camera], measured, max_gap_ms)
-    return video, camera, aligned, openings, filled
+    offline = _UmiOfflineEncoder(
+        fps=FPS, config=_vive_rgb_encoder_config(selection.vcodec), threads=selection.threads,
+        width=width, height=height,
+    )
+    offline.set_episode_length(len(camera))
+    with closing(_StrictStreamingEncoder(offline, verify_video_frames=True)) as encoder:
+        try:
+            encoder.start_episode([_VIDEO], output.parent)
+        except (OSError, ValueError, av.error.FFmpegError) as error:
+            raise RuntimeError(f"创建 MP4 失败：{error}") from error
+        for image in _bgr_frames(video):
+            if image.shape[:2] != (height, width) or len(measured) >= len(camera):
+                raise ValueError(f"原始视频尺寸或帧数不符，帧 {len(measured)}")
+            estimate = detector.estimate(image)
+            measured.append(estimate.openness if estimate is not None else None)
+            try:
+                encoder.feed_frame(_VIDEO, cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+            except (OSError, ValueError, av.error.FFmpegError) as error:
+                raise RuntimeError(f"编码 MP4 失败：{error}") from error
+            advance()
+        if len(measured) != len(camera):
+            raise ValueError("原始视频帧数与相机表不符")
+        openings, filled = interpolate_openings([row["capture_time_ns"] for row in camera], measured, max_gap_ms)
+        encoder.prepare_episode(len(camera))
+        path, stats = encoder.finish_episode()[_VIDEO]
+        try:
+            path.rename(output)
+        except OSError as error:
+            raise RuntimeError(f"保存 MP4 失败：{error}") from error
+    return _Episode(camera, aligned, openings, filled, _PreparedUmiVideo(_VIDEO, output, stats))
 
 
-def _create_dataset(
-    root: Path, info: dict, encoder: str, jetson: _JetsonUmiEncoder | None = None,
-) -> tuple[LeRobotDataset, _UmiOfflineEncoder | None]:
-    """探测编码器，并为 CPU 写入路径安装同步直编码器。"""
+def _create_dataset(root: Path, info: dict, encoder: _Encoder) -> LeRobotDataset:
+    """仅在首个有效回合就绪后，由主线程创建接收外部视频的数据集。"""
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     meta = info["conversion_metadata"]
-    snapshot = meta["umi_calibration"]
-    width, height = snapshot["resolution"]
-    schema = features(snapshot)
+    schema = features(meta["umi_calibration"])
     schema[_INTERPOLATED] = scalar_feature("int64")
     schema[_INTERPOLATED]["shape"] = tuple(schema[_INTERPOLATED]["shape"])
-    threads = None
-    direct = False
-    if jetson is not None:
-        rgb_encoder = jetson.config()
-    else:
-        selection = _select_video_encoder(policy=encoder, requested_vcodec=None, width=width, height=height,
-                                          fps=FPS, camera_count=1, requested_threads=None, h264_only=True)
-        rgb_encoder = _vive_rgb_encoder_config(selection.vcodec)
-        threads = selection.threads
-        direct = not selection.hardware
+    config = encoder.config() if isinstance(encoder, _JetsonUmiEncoder) else _vive_rgb_encoder_config(encoder.vcodec)
     dataset = LeRobotDataset.create(
         repo_id=info["repo_id"], root=root, fps=FPS, robot_type="handumi_raw",
-        features=schema, use_videos=True, rgb_encoder=rgb_encoder,
-        streaming_encoding=direct or jetson is not None, video_backend="pyav", encoder_threads=threads,
-        image_writer_threads=0,
+        features=schema, use_videos=True, rgb_encoder=config,
+        streaming_encoding=True, video_backend="pyav", image_writer_threads=0,
     )
-    direct_encoder = None
-    if direct:
-        direct_encoder = _UmiOfflineEncoder(
-            fps=FPS, config=rgb_encoder, threads=threads, width=width, height=height,
-        )
-        dataset.writer._streaming_encoder = _StrictStreamingEncoder(direct_encoder, verify_video_frames=True)
     preserve_dataset_info(dataset, {"handumi": meta})
-    return dataset, direct_encoder
-
-
-class _PreparedUmiVideo:
-    """向 LeRobot 写入器交付已校验的片段视频及 RGB 统计。"""
-
-    def __init__(self, path: Path, stats: dict) -> None:
-        """暂存单次提交所需的视频路径和未归一化统计。"""
-        self._result = {_VIDEO: (path, stats)}
-
-    def finish_episode(self) -> dict:
-        """将已完成的片段移交写入器，供其计算视频偏移及合并。"""
-        if not self._result:
-            raise RuntimeError("Jetson 片段视频已经提交")
-        result, self._result = self._result, {}
-        return result
-
-    def close(self) -> None:
-        """释放交付状态，文件由片段的临时目录管理。"""
-        self._result.clear()
+    return dataset
 
 
 def _prepare_jetson_episode(
     root: Path, episode: dict, meta: dict, max_gap_ms: int,
-    jetson: _JetsonUmiEncoder, output: Path,
-) -> tuple:
-    """单遍转码、检测和抽样，提交前验证视频与完整开度序列。"""
-    from lerobot.datasets.compute_stats import (
-        auto_downsample_height_width,
-        get_feature_stats,
-        sample_indices,
-    )
-
+    jetson: _JetsonUmiEncoder, output: Path, advance: Callable[[], None],
+) -> _Episode:
+    """同步转码和检测开度，再从成品视频校验并抽样统计 RGB。"""
     video, camera, tracking = _align_episode(root, episode, meta)
     with av.open(str(video)) as container:
         if not container.streams.video:
@@ -234,8 +234,7 @@ def _prepare_jetson_episode(
             raise ValueError("原始视频与标定图像尺寸不符")
 
     detector = estimator(meta["umi_calibration"])
-    indices = set(sample_indices(len(camera)))
-    samples, measured = [], []
+    measured = []
     try:
         with closing(jetson.frames(video, output)) as frames:
             for index, bgr in enumerate(frames):
@@ -243,17 +242,14 @@ def _prepare_jetson_episode(
                     raise RuntimeError("Jetson BGR 帧数超过相机表")
                 estimate = detector.estimate(bgr)
                 measured.append(estimate.openness if estimate is not None else None)
-                if index in indices:
-                    # 转为 RGB 通道顺序后只复制抽样缩略图，沿用原统计口径。
-                    samples.append(auto_downsample_height_width(bgr[..., ::-1].transpose(2, 0, 1)).copy())
+                advance()
     except OSError as error:
         raise RuntimeError(f"Jetson 转码读写失败：{error}") from error
     if len(measured) != len(camera):
         raise RuntimeError(f"Jetson BGR 帧数 {len(measured)} 与相机表 {len(camera)} 不符")
     openings, filled = interpolate_openings([row["capture_time_ns"] for row in camera], measured, max_gap_ms)
-    _validate_jetson_video(output, jetson.width, jetson.height, len(camera))
-    stats = get_feature_stats(np.stack(samples), axis=(0, 2, 3), keepdims=True)
-    return camera, tracking, openings, filled, _PreparedUmiVideo(output, stats)
+    stats = _finalize_jetson_video(output, jetson.width, jetson.height, len(camera))
+    return _Episode(camera, tracking, openings, filled, _PreparedUmiVideo(_VIDEO, output, stats))
 
 
 def _conversion_frame(row: dict, tracking: ControllerPairSample, opening: float,
@@ -268,14 +264,16 @@ def _conversion_frame(row: dict, tracking: ControllerPairSample, opening: float,
     return frame
 
 
-def _save_jetson_episode(dataset: LeRobotDataset, camera: list, tracking: list,
-                         openings: list, filled: list, task: str, prepared: _PreparedUmiVideo) -> None:
-    """提交已通过媒体校验的观测列与外部 MP4，不再上传像素。"""
+def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None:
+    """主线程按源顺序提交已通过媒体校验的观测列与外部 MP4。"""
+    camera = episode.camera
     writer = dataset.writer
     buffer = writer._create_episode_buffer()
     sequence_start = camera[0]["driver_sequence"] + 1
     for i, row in enumerate(camera):
-        frame = _conversion_frame(row, tracking[i], openings[i], sequence_start + i, filled[i], task)
+        frame = _conversion_frame(
+            row, episode.tracking[i], episode.openings[i], sequence_start + i, episode.filled[i], task,
+        )
         buffer["task"].append(frame.pop("task"))
         buffer["timestamp"].append(i / FPS)
         buffer["frame_index"].append(i)
@@ -283,36 +281,121 @@ def _save_jetson_episode(dataset: LeRobotDataset, camera: list, tracking: list,
         for key, value in frame.items():
             buffer[key].append(value)
     buffer["size"] = len(camera)
-    writer._streaming_encoder = prepared
+    writer._streaming_encoder = episode.video
     dataset.save_episode(episode_data=buffer)
 
 
-def _save_pyav_episode(dataset: LeRobotDataset, direct_encoder: _UmiOfflineEncoder | None, video: Path,
-                       camera: list, tracking: list, openings: list, filled: list, task: str) -> None:
-    """沿用 PyAV 路径逐帧写入，CPU 直编码先验证再提交。"""
-    frame_count = len(camera)
-    if direct_encoder is not None:
-        direct_encoder.set_episode_length(frame_count)
-    written = 0
-    sequence_start = camera[0]["driver_sequence"] + 1
-    for i, image in enumerate(_bgr_frames(video)):
-        if i >= frame_count:
-            raise ValueError("写出时原始视频帧数超过相机表")
-        frame = _conversion_frame(camera[i], tracking[i], openings[i], sequence_start + i, filled[i], task)
-        frame[_VIDEO] = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        dataset.add_frame(frame)
-        written += 1
-    if written != frame_count:
-        raise ValueError("写出时原始视频帧数与相机表不符")
-    if direct_encoder is not None:
-        _prepare_streaming_episode(dataset, frame_count)
-    dataset.save_episode()
+def _episode_length(episode: dict) -> int:
+    """进度只计入有效帧数，损坏的长度字段交给原始表校验并记录拒收原因。"""
+    length = episode.get("length")
+    return length if isinstance(length, int) and length > 0 else 0
 
 
-def convert(source: Path, output: Path, *, max_gap_ms: int = 500, encoder: str = "auto") -> dict:
-    """转换已结束的原始录制，跳过异常段并原子发布兼容的数据集。"""
+def _ordered_episodes(
+    source: Path, episodes: list[dict], meta: dict, max_gap_ms: int, encoder: _Encoder,
+    work: Path, workers: int, progress: tqdm,
+) -> Iterator[tuple[dict, _Episode | None, str]]:
+    """有界并行准备片段，按清单顺序交给主线程，消费后释放对应临时文件。"""
+    stopped, lock = Event(), Lock()
+
+    def prepare(episode: dict, staging: Path) -> tuple[_Episode | None, str]:
+        """独立处理一段录制，拒收时补齐该段尚未处理的进度。"""
+        remaining = _episode_length(episode)
+
+        def advance() -> None:
+            """累计已检测的原始帧，并在主线程中止时关闭解码管线。"""
+            nonlocal remaining
+            if stopped.is_set():
+                raise CancelledError()
+            if remaining > 0:
+                remaining -= 1
+                with lock:
+                    progress.update(1)
+
+        staging.mkdir()
+        try:
+            output = staging / "episode.mp4"
+            if isinstance(encoder, _JetsonUmiEncoder):
+                data = _prepare_jetson_episode(source, episode, meta, max_gap_ms, encoder, output, advance)
+            else:
+                data = _prepare_pyav_episode(source, episode, meta, max_gap_ms, encoder, output, advance)
+        except (ValueError, OSError, KeyError, av.error.FFmpegError) as error:
+            with lock:
+                progress.update(remaining)
+            return None, str(error)
+        return data, ""
+
+    jobs = ((index, ep) for index, ep in enumerate(episodes) if ep["status"] == "complete")
+    pending: deque[tuple[Path, Future[tuple[_Episode | None, str]]]] = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="umi-convert") as pool:
+        def submit_next() -> None:
+            """每消费一项补充一个任务，避免整批视频同时驻留在临时目录。"""
+            item = next(jobs, None)
+            if item is not None:
+                index, episode = item
+                staging = work / f"episode-{index:06d}"
+                pending.append((staging, pool.submit(prepare, episode, staging)))
+
+        try:
+            for _ in range(workers):
+                submit_next()
+            for episode in episodes:
+                if episode["status"] != "complete":
+                    yield episode, None, episode["reason"]
+                    continue
+                staging, future = pending.popleft()
+                data, reason = future.result()
+                submit_next()
+                yield episode, data, reason
+                # LeRobot 会移除已提交的视频目录，拒收片段由这里回收。
+                if staging.exists():
+                    rmtree(staging)
+        finally:
+            stopped.set()
+            for _, future in pending:
+                future.cancel()
+
+
+def _write_episodes(
+    prepared: Iterator[tuple[dict, _Episode | None, str]], build: Path, info: dict,
+    backend: _Encoder, report: dict, progress: tqdm, workers: int, episode_count: int,
+) -> None:
+    """按原顺序更新报告和回合编号，写入中止时先停止工作线程再关闭数据集。"""
+    dataset = None
+    skipped = 0
+
+    def show_status() -> None:
+        """显示已按顺序提交和跳过的片段数。"""
+        progress.set_postfix_str(f"并行 {workers}，已保存 {report['converted']}/{episode_count}，跳过 {skipped}")
+
+    show_status()
+    with ExitStack() as stack, closing(prepared):
+        for episode, data, reason in prepared:
+            result = {"source_episode_index": episode["episode_index"]}
+            report["episodes"].append(result)
+            if data is None:
+                result.update(status="skipped", reason=reason)
+                skipped += 1
+            else:
+                if dataset is None:
+                    dataset = _create_dataset(build, info, backend)
+                    stack.callback(dataset.finalize)
+                _save_episode(dataset, data, episode["task"])
+                result.update(status="converted", episode_index=report["converted"],
+                              frames=len(data.camera), interpolated_frames=sum(data.filled))
+                report["converted"] += 1
+            show_status()
+        progress.set_description_str("校验并发布")
+
+
+def convert(
+    source: Path, output: Path, *, max_gap_ms: int = 500, encoder: str = "auto", workers: int | None = None,
+) -> dict:
+    """按 workers 限制并行回合数，按原顺序发布数据集和跳过报告，开度插值上限单位为毫秒。"""
     from handumi.dataset.curation import validate_dataset_integrity
 
+    if workers is not None and workers < 1:
+        raise ValueError("--workers 必须是正整数")
     if max_gap_ms < 0:
         raise ValueError("--gripper-max-gap-ms 必须为非负整数")
     source, output = source.resolve(), output.resolve()
@@ -327,52 +410,38 @@ def convert(source: Path, output: Path, *, max_gap_ms: int = 500, encoder: str =
         prefix=f".{output.name}-", dir=output.parent,
     ) as temp:
         build = Path(temp) / "dataset"
-        dataset = None
-        direct_encoder = None
         episodes = load_episodes(source)
         meta = info["conversion_metadata"]
         width, height = meta["umi_calibration"]["resolution"]
-        jetson = _select_jetson(encoder, width, height, Path(temp)) if any(
-            ep["status"] == "complete" for ep in episodes
-        ) else None
-        try:
-            for episode in episodes:
-                result = {"source_episode_index": episode["episode_index"]}
-                report["episodes"].append(result)
-                if episode["status"] != "complete":
-                    result.update(status="skipped", reason=episode["reason"])
-                    continue
-                with TemporaryDirectory(dir=temp, prefix="episode-") as staging:
-                    try:
-                        if jetson is None:
-                            video, camera, tracking, openings, filled = _prepare_episode(
-                                source, episode, meta, max_gap_ms,
-                            )
-                        else:
-                            camera, tracking, openings, filled, prepared = _prepare_jetson_episode(
-                                source, episode, meta, max_gap_ms, jetson, Path(staging) / "episode.mp4",
-                            )
-                    except (ValueError, OSError, KeyError, av.error.FFmpegError) as error:
-                        result.update(status="skipped", reason=str(error))
-                        continue
-                    if dataset is None:
-                        dataset, direct_encoder = _create_dataset(build, info, encoder, jetson)
-                    task = episode["task"]
-                    if jetson is None:
-                        _save_pyav_episode(dataset, direct_encoder, video, camera, tracking, openings, filled, task)
-                    else:
-                        _save_jetson_episode(dataset, camera, tracking, openings, filled, task, prepared)
-                result.update(status="converted", episode_index=report["converted"],
-                              frames=len(camera), interpolated_frames=sum(filled))
-                report["converted"] += 1
-        finally:
-            if dataset is not None:
-                dataset.finalize()
-        if dataset is not None:
-            validate_dataset_integrity(build, repo_id=info["repo_id"])
-            write_json(build / "meta/handumi_umi_conversion.json", report)
-            build.rename(output)
-        write_json(report_path, report)
+        complete = [ep for ep in episodes if ep["status"] == "complete"]
+        if not complete:
+            report["episodes"] = [
+                {"source_episode_index": ep["episode_index"], "status": "skipped", "reason": ep["reason"]}
+                for ep in episodes
+            ]
+            write_json(report_path, report)
+            return report
+        backend = _select_jetson(encoder, width, height, Path(temp))
+        default_workers = _JETSON_WORKERS if backend is not None else _CPU_WORKERS
+        count = min(workers or default_workers, len(complete))
+        if backend is None:
+            backend = _select_video_encoder(
+                policy=encoder, requested_vcodec=None, width=width, height=height,
+                fps=FPS, camera_count=count, requested_threads=None, h264_only=True,
+            )
+            if workers is None and backend.hardware:
+                count = 1
+            print(f"视频后端：PyAV {backend.vcodec}", flush=True)
+        total = sum(map(_episode_length, complete))
+        with tqdm(total=total, desc="转换", unit="帧", dynamic_ncols=True) as progress:
+            prepared = _ordered_episodes(source, episodes, meta, max_gap_ms, backend, Path(temp), count, progress)
+            _write_episodes(prepared, build, info, backend, report, progress, count, len(episodes))
+            if report["converted"]:
+                validate_dataset_integrity(build, repo_id=info["repo_id"])
+                write_json(build / "meta/handumi_umi_conversion.json", report)
+                build.rename(output)
+            write_json(report_path, report)
+            progress.set_description_str("转换完成")
     return report
 
 
@@ -386,10 +455,20 @@ def main(argv: list[str] | None = None) -> None:
         "--encoder", choices=("auto", "cpu", "gpu"), default="auto",
         help="auto 在 Jetson Orin 上优先使用硬解和硬编；cpu 使用纯软件；gpu 要求硬件编码",
     )
+    parser.add_argument(
+        "--workers", type=int, metavar="N",
+        help=f"并行回合数（Jetson 默认 {_JETSON_WORKERS}，CPU 默认 {_CPU_WORKERS}，其他硬编默认 1）",
+    )
     args = parser.parse_args(argv)
+    # CLI 只展示总进度，避免每段的 Map 和逐帧色彩格式警告冲掉进度条。
+    from datasets.utils.tqdm import disable_progress_bars
+
+    disable_progress_bars()
+    av.logging.set_libav_level(av.logging.ERROR)
+    cv2.setNumThreads(1)
     try:
         report = convert(args.source, args.output, max_gap_ms=args.gripper_max_gap_ms,
-                         encoder=args.encoder)
+                         encoder=args.encoder, workers=args.workers)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, av.error.FFmpegError) as error:
         parser.exit(1, f"{error}\n")
     print(f"转换 {report['converted']} 段，跳过 {len(report['episodes']) - report['converted']} 段。"

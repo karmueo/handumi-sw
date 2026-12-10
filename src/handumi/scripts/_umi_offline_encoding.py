@@ -21,6 +21,25 @@ from lerobot.datasets.compute_stats import (
 from PIL import Image
 
 
+class _PreparedUmiVideo:
+    """向 LeRobot 写入器交付已校验的片段视频及 RGB 统计。"""
+
+    def __init__(self, video_key: str, path: Path, stats: dict[str, np.ndarray]) -> None:
+        """暂存单次提交所需的视频路径和未归一化统计。"""
+        self._result = {video_key: (path, stats)}
+
+    def finish_episode(self) -> dict[str, tuple[Path, dict[str, np.ndarray]]]:
+        """将片段交给写入器计算视频偏移并合并。"""
+        if not self._result:
+            raise RuntimeError("片段视频已经提交")
+        result, self._result = self._result, {}
+        return result
+
+    def close(self) -> None:
+        """释放交付状态，文件由片段的临时目录管理。"""
+        self._result.clear()
+
+
 class _UmiOfflineEncoder:
     """同步编码单路 RGB 视频，将采样缩略图保留到片段统计完成。"""
 
