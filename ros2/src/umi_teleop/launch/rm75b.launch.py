@@ -1,0 +1,74 @@
+"""启动现有 RM75B、Dex1-1、腕部相机组合及 UMI 遥操控制节点。"""
+
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_path
+from launch import LaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    EmitEvent,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    RegisterEventHandler,
+)
+from launch.event_handlers import OnProcessExit
+from launch.events import Shutdown
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def _launch_nodes(context):
+    """校验配置路径并生成硬件节点，将设备配置转发给底层启动文件。"""
+    config = {}
+    for name in ("teleop_config", "camera_config", "arm_config", "gripper_config_file"):
+        value = LaunchConfiguration(name).perform(context)
+        path = Path(value)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError(f"{name} 需要现有文件的绝对路径")
+        config[name] = value
+
+    bringup_config = {name: value for name, value in config.items() if name != "teleop_config"}
+    bringup_config["enable_usb_camera"] = "true"
+    bringup = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            str(get_package_share_path("robot_control_bringup") / "launch" / "rm75_dex1.launch.py")
+        ),
+        launch_arguments=bringup_config.items(),
+    )
+    teleop = Node(
+        package="umi_teleop",
+        executable="teleop",
+        name="umi_teleop",
+        output="screen",
+        parameters=[config["teleop_config"]],
+    )
+    shutdown = RegisterEventHandler(
+        OnProcessExit(
+            target_action=teleop,
+            on_exit=[EmitEvent(event=Shutdown(reason="UMI 遥操节点退出"))],
+        )
+    )
+    return [shutdown, bringup, teleop]
+
+
+def generate_launch_description() -> LaunchDescription:
+    """声明遥操及设备参数 YAML 文件位置。"""
+    teleop_config = get_package_share_path("umi_teleop") / "config" / "teleop.yaml"
+    arm_config = get_package_share_path("rm_driver") / "config" / "rm_75_config.yaml"
+    gripper_config = get_package_share_path("unitree_gripper") / "config" / "gripper.yaml"
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            "teleop_config", default_value=str(teleop_config),
+            description="UMI 遥操 ROS 参数 YAML 的绝对路径",
+        ),
+        DeclareLaunchArgument("camera_config", description="腕部相机参数 YAML 的绝对路径"),
+        DeclareLaunchArgument(
+            "arm_config", default_value=str(arm_config), description="RM75 驱动 YAML 的绝对路径"
+        ),
+        DeclareLaunchArgument(
+            "gripper_config_file", default_value=str(gripper_config),
+            description="Dex1-1 串口参数 YAML 的绝对路径",
+        ),
+        OpaqueFunction(function=_launch_nodes),
+    ])

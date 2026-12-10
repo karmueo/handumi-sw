@@ -1,0 +1,1377 @@
+/**
+ * @file record.cpp
+ * @brief ROS 订阅、帧对齐和 UMI 录制终端；数据集写入由独立 Python 进程负责。
+ */
+#include "synchronization.hpp"
+#include "worker_bridge.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <future>
+#include <initializer_list>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <poll.h>
+#include <signal.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <ament_index_cpp/get_package_prefix.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
+#include <sensor_msgs/msg/battery_state.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/float32.hpp>
+#include <std_srvs/srv/set_bool.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <umi_teleop/msg/teleop_command.hpp>
+#include <umi_teleop/msg/teleop_status.hpp>
+
+namespace umi_record
+{
+namespace
+{
+using namespace std::chrono_literals;
+using Steady = std::chrono::steady_clock;  ///< 本机看门狗使用单调时钟。
+using Arm = std::array<float, 7>;  ///< 按 RM75B 关节顺序排列的弧度。
+using Image = sensor_msgs::msg::CompressedImage;  ///< 机器人腕部相机 JPEG。
+using Command = umi_teleop::msg::TeleopCommand;  ///< 控制节点实际发布的目标。
+using Pose = geometry_msgs::msg::PoseStamped;  ///< Rerun 预览使用的位姿。
+using Status = umi_teleop::msg::TeleopStatus;  ///< 当前遥操接合状态及诊断。
+using Battery = sensor_msgs::msg::BatteryState;  ///< Tracker 电池状态。
+using Trigger = std_srvs::srv::Trigger;  ///< 控制器初始位姿请求。
+using PoseClient = rclcpp::Client<Trigger>;  ///< 异步操作服务，等待期间不阻塞键盘。
+using EnableClient = rclcpp::Client<std_srvs::srv::SetBool>;  ///< 启用和脱开遥操的服务。
+
+volatile sig_atomic_t exit_signal = 0;  ///< 信号处理器只写此标志，主循环负责释放资源。
+
+/** @brief 标记进程需要退出，供终端信号处理器调用。 */
+void on_signal(int)
+{
+  exit_signal = 1;
+}
+
+/** @brief 把 ROS header 中的时间转换成整数纳秒。 */
+Timestamp stamp_ns(const builtin_interfaces::msg::Time & stamp)
+{
+  return static_cast<Timestamp>(stamp.sec) * 1'000'000'000 + stamp.nanosec;
+}
+
+/** @brief 校验 0 表示全闭、1 表示全开的归一化开度。 */
+bool valid_opening(float opening)
+{
+  return std::isfinite(opening) && opening >= 0 && opening <= 1;
+}
+
+/** @brief 为 IPC 构造七轴弧度加归一化夹爪的 8 维数组。 */
+Json::Value vector_json(const Arm & joints, float opening)
+{
+  Json::Value values(Json::arrayValue);  // 按训练数据要求的关节顺序编码。
+  for (float angle : joints) {
+    values.append(angle);
+  }
+  values.append(opening);
+  return values;
+}
+
+/** @brief 为 Rerun 编码由 xyz 和 xyzw 组成的米制位姿。 */
+Json::Value pose_json(const Pose & message)
+{
+  const auto & p = message.pose.position;  // 位于消息 frame_id 中的平移，单位 m。
+  const auto & q = message.pose.orientation;  // ROS 四元数按 xyzw 排列。
+  Json::Value values(Json::arrayValue);  // 供预览在同一坐标系下画出位姿。
+  for (double element : {p.x, p.y, p.z, q.x, q.y, q.z, q.w}) {
+    if (!std::isfinite(element)) {
+      return {};
+    }
+    values.append(element);
+  }
+  return values;
+}
+
+/** @brief 创建一个控制包，编号用于关联异步回复。 */
+Json::Value message(const char * kind, std::uint64_t episode = 0)
+{
+  Json::Value value(Json::objectValue);  // 发送到写盘进程的 JSON 行。
+  value["kind"] = kind;
+  if (episode != 0) {
+    value["episode"] = Json::UInt64(episode);
+  }
+  return value;
+}
+
+/** @brief 解析具名反馈，忽略附加关节并拒绝缺失或重复的七轴字段。 */
+std::optional<Arm> ordered_joints(const sensor_msgs::msg::JointState & message)
+{
+  if (message.name.size() != message.position.size()) {
+    return std::nullopt;
+  }
+  Arm joints{};  // 按 joint1 至 joint7 排列，不依赖驱动的消息字段顺序。
+  for (std::size_t offset = 0; offset < joints.size(); ++offset) {
+    const std::string name = "joint" + std::to_string(offset + 1);  // 此轴在 URDF 中的名称。
+    const auto match = std::find(message.name.begin(), message.name.end(), name);
+    if (match == message.name.end() || std::find(match + 1, message.name.end(), name) != message.name.end()) {
+      return std::nullopt;
+    }
+    const auto index = std::distance(message.name.begin(), match);  // 该关节在当前消息中的位置。
+    joints[offset] = static_cast<float>(message.position[index]);
+    if (!std::isfinite(joints[offset])) {
+      return std::nullopt;
+    }
+  }
+  return joints;
+}
+
+/** @brief 控制终端进入逐字符输入模式，退出时恢复终端配置。 */
+class Keyboard
+{
+public:
+  /** @brief 在交互终端关闭回显和行缓冲，支持按键即时生效。 */
+  Keyboard()
+  {
+    if (isatty(STDIN_FILENO)) {
+      if (tcgetattr(STDIN_FILENO, &original_) < 0) {
+        throw std::runtime_error("无法读取终端设置");
+      }
+      auto raw = original_;  // 仅修改当前 recorder 的终端模式。
+      cfmakeraw(&raw);
+      // 保留 OPOST，避免子进程和 rclcpp 仅含 \n 的日志在终端阶梯状错行。
+      raw.c_oflag |= OPOST;
+      if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) < 0) {
+        throw std::runtime_error("无法切换到逐键输入模式");
+      }
+      restore_ = true;
+    }
+  }
+
+  /** @brief 恢复进入程序前的终端配置。 */
+  ~Keyboard()
+  {
+    if (restore_) {
+      tcsetattr(STDIN_FILENO, TCSANOW, &original_);
+    }
+  }
+
+  /** @brief 读取当前可用的按键；终端关闭视作 Ctrl+C。 */
+  std::string read_keys()
+  {
+    pollfd input{STDIN_FILENO, POLLIN, 0};  // 轮询一次，避免阻塞 ROS。
+    std::string keys;  // 只向录制状态机交付真正的操作键。
+    const auto time = Steady::now();  // 短等待用于区分独立 Esc 和方向键前缀。
+    if (time >= escape_deadline_) {
+      if (escape_) {
+        keys.push_back('\x1b');
+      }
+      escape_ = false;
+      escape_sequence_ = false;
+    }
+    if (poll(&input, 1, 0) > 0) {
+      if (input.revents & (POLLERR | POLLNVAL)) {
+        return "\x03";
+      }
+      char bytes[64];  // 单次最多读取 64 个终端字符。
+      const auto received = read(STDIN_FILENO, bytes, sizeof(bytes));
+      if (received == 0 || (received < 0 && errno != EINTR && errno != EAGAIN)) {
+        return "\x03";
+      }
+      for (ssize_t index = 0; index < received; ++index) {
+        const char key = bytes[index];  // 当前字符，可能是终端转义码的一部分。
+        if (key == '\x03') {
+          return "\x03";
+        }
+        if (escape_sequence_) {
+          escape_sequence_ = key < '\x40' || key > '\x7e';
+          continue;
+        }
+        if (escape_) {
+          escape_ = false;
+          if (key == '[' || key == 'O') {
+            escape_sequence_ = true;
+            continue;
+          }
+          keys.push_back('\x1b');
+        }
+        if (key == '\x1b') {
+          escape_ = true;
+          escape_deadline_ = time + 40ms;
+        } else {
+          keys.push_back(key);
+        }
+      }
+    }
+    return keys;
+  }
+
+private:
+  termios original_{};  ///< 原始终端配置。
+  bool restore_{false};  ///< 是否成功进入过逐字符输入模式。
+  bool escape_{false};  ///< 等待确认是否是独立 Esc 按键。
+  bool escape_sequence_{false};  ///< 忽略方向键等终端转义序列。
+  Steady::time_point escape_deadline_{};  ///< 等待余下转义序列的截止时刻。
+};
+
+/** @brief ROS 参数由 rclcpp 处理，以下参数用于创建 Python 写入进程。 */
+struct Options
+{
+  std::string python;  ///< HandUMI 环境的 Python 解释器。
+  std::string output_dir;  ///< 原始 MJPEG 和逐帧数据的输出目录。
+  std::string repo_id{"crystal/umi"};  ///< 数据集标识，格式为 OWNER/NAME。
+  std::string task{"pick and place"};  ///< 写入每条样本的任务文本。
+  bool resume{false};  ///< 是否续录已有数据集。
+  bool preview{true};  ///< 是否启动 Rerun 并向它发送预览。
+};
+
+/** @brief 构造写盘进程入口与数据集参数。 */
+std::vector<std::string> writer_arguments(const Options & options)
+{
+  std::vector<std::string> arguments{
+    ament_index_cpp::get_package_prefix("umi_record") + "/lib/umi_record/record_worker.py",
+    "--output-dir", options.output_dir, "--repo-id", options.repo_id, "--task", options.task,
+  };  // 不包含解释器路径，由 WorkerBridge 添加。
+  if (options.resume) {
+    arguments.push_back("--resume");
+  }
+  if (!options.preview) {
+    arguments.push_back("--no-preview");
+  }
+  return arguments;
+}
+
+/** @brief 用启动时的本地年月日时分秒为本次录制生成相对目录。 */
+std::string default_output_dir()
+{
+  const std::time_t now = std::time(nullptr);  // 启动时的系统时间，单位秒。
+  std::tm local{};  // 按工作站时区换算的日期和时间。
+  char stamp[15]{};  // 14 位年月日时分秒及字符串结束符。
+  if (now == -1 || !localtime_r(&now, &local) ||
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", &local) == 0)
+  {
+    throw std::runtime_error("无法获取本地时间，请用 --output-dir 指定录制目录");
+  }
+  return std::string("outputs/umi_teleop_record_") + stamp;
+}
+
+/** @brief 解析录制命令，新建时补齐默认值，续录时要求明确选择已有目录。 */
+Options parse_options(const std::vector<std::string> & arguments)
+{
+  Options options;  // 传递给录制节点和写盘进程的参数。
+  const char * configured_python = std::getenv("HANDUMI_PYTHON");  // 可由工作区脚本设置。
+  options.python = configured_python ? configured_python :
+    (std::filesystem::current_path() / ".venv/bin/python").string();
+  for (std::size_t index = 1; index < arguments.size(); ++index) {
+    const auto & argument = arguments[index];  // 当前选项或标志。
+    if (argument == "--resume") {
+      options.resume = true;
+      continue;
+    }
+    if (argument == "--no-preview") {
+      options.preview = false;
+      continue;
+    }
+    std::string * value = nullptr;  // 当前命令行选项要覆盖的字段。
+    if (argument == "--output-dir") {
+      value = &options.output_dir;
+    } else if (argument == "--repo-id") {
+      value = &options.repo_id;
+    } else if (argument == "--task") {
+      value = &options.task;
+    } else if (argument == "--handumi-python") {
+      value = &options.python;
+    } else {
+      throw std::invalid_argument("未知参数：" + argument);
+    }
+    if (++index == arguments.size() || arguments[index].empty() ||
+      arguments[index].compare(0, 2, "--") == 0)
+    {
+      throw std::invalid_argument("缺少参数值：" + argument);
+    }
+    *value = arguments[index];
+  }
+  if (options.output_dir.empty()) {
+    if (options.resume) {
+      throw std::invalid_argument("续录时请用 --output-dir 指定已有数据集目录");
+    }
+    options.output_dir = default_output_dir();
+  }
+  return options;
+}
+}  // namespace
+
+/** @brief 在单个 ROS 执行器内维护采集状态和时间对齐。 */
+class RecordNode : public rclcpp::Node
+{
+public:
+  /**
+   * @brief 启动录制子进程并连接遥操和腕部相机话题。
+   * @param options 终端传入的解释器、预览和数据集参数。
+   */
+  explicit RecordNode(const Options & options)
+  : Node("umi_record"),
+    bridge_(options.python, writer_arguments(options)),
+    preview_(options.preview),
+    sync_skew_(milliseconds_param("sync_skew_ms", 40, 1, 150)),
+    max_camera_gap_(milliseconds_param("camera_gap_ms", 50, 34, 150)),
+    source_timeout_(milliseconds_param("source_timeout_ms", 150, 50, 1000))
+  {
+    const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(16);  // 兼容可靠和 best effort 驱动。
+    const auto teleop_qos = rclcpp::QoS(32).reliable();  // 保留接合边沿与已发送的连续动作标签。
+    joint_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+      "/joint_states", sensor_qos, [this](sensor_msgs::msg::JointState::ConstSharedPtr data) {
+        const auto joints = ordered_joints(*data);  // 收到的七轴实测弧度。
+        const auto stamp = stamp_ns(data->header.stamp);  // ROS 驱动反馈时间。
+        if (joints && stamp > 0) {
+          joints_.push(stamp, *joints);
+          joint_rx_ = Steady::now();
+        }
+      });
+    gripper_sub_ = create_subscription<std_msgs::msg::Float32>(
+      "/motion_control/gripper_state", sensor_qos, [this](std_msgs::msg::Float32::ConstSharedPtr data) {
+        if (valid_opening(data->data)) {
+          // Dex1-1 的 Float32 没有 header，采样时间用本订阅收到反馈的 ROS 时间表示。
+          grippers_.push(now().nanoseconds(), data->data);
+          gripper_rx_ = Steady::now();
+        }
+      });
+    command_sub_ = create_subscription<Command>(
+      "/umi/teleop/command", teleop_qos, [this](Command::ConstSharedPtr data) {
+        const auto stamp = stamp_ns(data->header.stamp);  // 控制节点实际发布的 ROS 时间。
+        if (stamp > 0 && valid_opening(data->gripper_opening) &&
+          std::all_of(data->joint_position_rad.begin(), data->joint_position_rad.end(),
+          [](float angle) {return std::isfinite(angle);}))
+        {
+          command_rx_ = Steady::now();
+          latest_command_id_ = data->engagement_id;
+          commands_.push(stamp, std::move(data));
+        }
+      });
+    status_sub_ = create_subscription<Status>(
+      "/umi/teleop/status", teleop_qos, [this](Status::ConstSharedPtr status) {
+        receive_status(std::move(status));
+      });
+    if (preview_) {
+      battery_sub_ = create_subscription<Battery>(
+        "/umi/teleop/tracker_battery", sensor_qos, [this](Battery::ConstSharedPtr data) {
+          battery_ = std::move(data);
+          battery_rx_ = Steady::now();
+        });
+      const std::array<std::string, 4> topics{
+        "/umi/teleop/umi_tcp", "/umi/teleop/target_tcp", "/umi/teleop/actual_tcp",
+        "/umi/teleop/tracker"};
+      for (std::size_t index = 0; index < topics.size(); ++index) {
+        pose_subs_[index] = create_subscription<Pose>(
+          topics[index], sensor_qos, [this, index](Pose::ConstSharedPtr pose) {
+            poses_[index] = std::move(pose);
+            pose_rx_[index] = Steady::now();
+          });
+      }
+    }
+    heartbeat_pub_ = create_publisher<std_msgs::msg::Empty>("/umi/teleop/operator_heartbeat", 1);
+    home_client_ = create_client<Trigger>("/umi/teleop/return_home");
+    open_home_client_ = create_client<Trigger>("/umi/teleop/return_home_and_open");
+    save_client_ = create_client<Trigger>("/umi/teleop/set_initial_pose");
+    enable_client_ = create_client<std_srvs::srv::SetBool>("/umi/teleop/set_enabled");
+    timer_ = create_wall_timer(10ms, [this] {tick();});
+    print_banner(options);
+  }
+
+  /** @brief 返回程序退出码，数据桥故障返回非零。 */
+  int exit_code() const {return exit_code_;}
+
+private:
+  enum class Phase {Waiting, Idle, Capturing, Saving, Cancelling};  ///< 当前终端录制状态。
+
+  /** @brief 按 H 或保存成功后只回位一次，任何中断均不补发。 */
+  enum class AutoHome {Off, Saving, WaitingForStop, Queued};
+
+  struct PendingImage
+  {
+    Image::ConstSharedPtr image;  ///< 原始相机消息，保留 JPEG 字节。
+    Timestamp stamp;  ///< 相机节点的帧接收时间，单位 ns。
+    Steady::time_point arrival;  ///< 收到帧后的单调时间，用于等待匹配反馈。
+  };
+
+  /** @brief 声明毫秒参数，检查区间并转换成纳秒。 */
+  std::chrono::nanoseconds milliseconds_param(
+    const std::string & name, int value, int minimum, int maximum)
+  {
+    const auto configured = declare_parameter<int>(name, value);  // 用户提供的毫秒值。
+    if (configured < minimum || configured > maximum) {
+      throw std::invalid_argument(
+        name + " 须在 " + std::to_string(minimum) + "～" + std::to_string(maximum) + " 毫秒之间");
+    }
+    return std::chrono::milliseconds(configured);
+  }
+
+  /** @brief 清除上次提示，可选打印一条日志，再原位刷新操作说明和确认倒计时。 */
+  void print(const std::string & text)
+  {
+    if (prompt_visible_) {
+      std::cout << "\r\033[1A\033[J";
+      prompt_visible_ = false;
+    }
+    if (!text.empty()) {
+      std::cout << text << "\r\n";
+    }
+    if (show_prompt_ && !quitting_ && isatty(STDOUT_FILENO)) {
+      if (save_pending_) {
+        std::cout << "\033[1;33m" << "覆盖初始位姿"
+                  << "  待确认 " << remaining_seconds_ << " 秒\033[0m\r\n"
+                  << "Enter 回车确认  Esc 取消  D 停止  Ctrl+C 退出";
+      } else {
+        std::cout << "E 接合遥操  D 脱开/停止  H 脱开并回位+张爪  S+回车 设初始位姿\r\n"
+                  << "空格 接合并录制 / 保存并回位  Esc 取消 / 退出  Ctrl+C 退出";
+      }
+      prompt_visible_ = true;
+    }
+    std::cout << std::flush;
+  }
+
+  /** @brief 集中显示录制目标、模式和操作按键。 */
+  void print_banner(const Options & options)
+  {
+    print("────────────────────────────────────────");
+    print("  HandUMI 录制终端");
+    print("  数据集　　 " + options.repo_id);
+    print("  输出目录　 " + options.output_dir);
+    print("  任务　　　 " + options.task);
+    print("  格式　　　 原始 MJPEG AVI + Parquet（离线转 LeRobot）");
+    print(std::string("  模式　　　 ") + (options.resume ? "续录" : "新建") +
+      (options.preview ? "　｜　Rerun 预览开启" : "　｜　Rerun 预览关闭"));
+    print("────────────────────────────────────────");
+    show_prompt_ = true;
+    if (!isatty(STDOUT_FILENO)) {
+      print("E 接合遥操  D 脱开/停止  H 脱开并回位+张爪  S+回车 设初始位姿");
+      print("空格 接合并录制 / 保存并回位  Esc 取消 / 退出  Ctrl+C 退出");
+    }
+    print("【初始化】正在准备数据集");
+  }
+
+  /** @brief 判断反馈是否在允许的时间内到达过。 */
+  bool fresh(Steady::time_point received) const
+  {
+    return received != Steady::time_point{} && Steady::now() - received <= source_timeout_;
+  }
+
+  /** @brief 确认接合状态与最近命令属于同一次接合。 */
+  bool engaged() const
+  {
+    return operator_enabled_ && status_ && status_->enabled && fresh(status_rx_) &&
+           fresh(command_rx_) && latest_command_id_ == status_->engagement_id;
+  }
+
+  /** @brief 同时确认本回合所需的图像、关节和夹爪均有鲜活输入。 */
+  bool sources_ready() const
+  {
+    return engaged() && fresh(image_rx_) && fresh(joint_rx_) && fresh(gripper_rx_);
+  }
+
+  /** @brief 消费控制状态并因脱开或接合编号变更取消正在采样的回合。 */
+  void receive_status(Status::ConstSharedPtr status)
+  {
+    const auto previous = status_;  // 用于识别从已接合变为脱开的边沿。
+    const auto stamp = stamp_ns(status->header.stamp);  // 防止过旧的 DDS 状态恢复使能。
+    if (stamp <= 0) {
+      return;
+    }
+    // 晚到的旧状态也可能证明回合录制期间已经失效，因此先判断回合再刷新状态缓存。
+    if (phase_ == Phase::Capturing && stamp >= capture_start_stamp_ &&
+      (!status->enabled || status->engagement_id != active_engagement_))
+    {
+      cancel("遥操已脱开：" + status->detail);
+    } else if (phase_ == Phase::Saving && !finish_sent_ && save_cutoff_->invalidated_by(
+        stamp, status->enabled, status->engagement_id == active_engagement_))
+    {
+      cancel("发出保存请求前遥操已脱开：" + status->detail);
+    }
+    if (previous && stamp < stamp_ns(previous->header.stamp)) {
+      return;
+    }
+    status_ = std::move(status);
+    status_rx_ = Steady::now();
+    if (auto_home_ == AutoHome::Saving &&
+      (!status_->enabled || status_->engagement_id != active_engagement_))
+    {
+      auto_home_ = AutoHome::Off;  // 写盘期间异常脱开或切换接合，禁止恢复后补发。
+    }
+    if (previous && previous->enabled && !status_->enabled) {
+      operator_enabled_ = false;
+      print("【遥操】已脱开：" + status_->detail);
+    }
+  }
+
+  /** @brief 在空闲时匹配腕相机发布端的可靠性，避免大 JPEG 分片丢失后无法重传。 */
+  void connect_camera(Steady::time_point time)
+  {
+    if (time < next_camera_check_ || (phase_ != Phase::Waiting && phase_ != Phase::Idle)) {
+      return;
+    }
+    next_camera_check_ = time + 250ms;
+    if (image_sub_ && image_sub_->get_publisher_count() > 0) {
+      return;
+    }
+    constexpr auto topic = "/usb_camera/image_raw/compressed";  // 腕部相机原生 JPEG 话题。
+    const auto publishers = get_publishers_info_by_topic(topic);  // 允许先启动录制端。
+    if (publishers.empty()) {
+      return;
+    }
+    const auto reliable = std::any_of(publishers.begin(), publishers.end(), [](const auto & endpoint) {
+      return endpoint.qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable;
+    });  // 优先可靠传输，兼容仅提供 best effort 的相机。
+    if (image_sub_ && image_sub_->get_actual_qos().reliability() ==
+      (reliable ? rclcpp::ReliabilityPolicy::Reliable : rclcpp::ReliabilityPolicy::BestEffort))
+    {
+      return;
+    }
+    auto qos = rclcpp::QoS(20);  // 与默认腕相机发布队列等深。
+    if (!reliable) {
+      qos.best_effort();
+    }
+    image_sub_ = create_subscription<Image>(
+      topic, qos, [this](Image::ConstSharedPtr image) {receive_image(std::move(image));});
+  }
+
+  /** @brief 记录符合 JPEG 契约的腕部影像，采样期间检查相机时间轴。 */
+  void receive_image(Image::ConstSharedPtr image)
+  {
+    const auto stamp = stamp_ns(image->header.stamp);  // 相机进程的 ROS 帧接收时间。
+    const auto & bytes = image->data;  // 从 ROS 消息借用压缩字节以规避额外拷贝。
+    if (stamp <= 0 || bytes.size() < 2 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
+      bytes[0] != 0xff || bytes[1] != 0xd8)
+    {
+      if (phase_ == Phase::Capturing) {
+        cancel("腕部相机的 JPEG 图像或时间戳无效");
+      }
+      return;
+    }
+    image_rx_ = Steady::now();
+    if (preview_) {
+      preview_image_ = image;
+    }
+    if (phase_ == Phase::Saving && !after_save_stamp_) {
+      after_save_stamp_ = stamp;
+    }
+    if (phase_ != Phase::Capturing || stamp < capture_start_stamp_) {
+      return;
+    }
+    if (pending_images_.size() == 12) {
+      cancel("腕部相机同步队列已满");
+      return;
+    }
+    pending_images_.push_back({std::move(image), stamp, image_rx_});
+  }
+
+  /** @brief 按采样点时间匹配反馈和已发命令，无法对齐或写入时取消回合。 */
+  bool send_frame(const PendingImage & frame)
+  {
+    const auto * joints = joints_.nearest(frame.stamp, sync_skew_.count());
+    const auto * gripper = grippers_.nearest(frame.stamp, sync_skew_.count());
+    const auto * command = commands_.at_or_before(
+      frame.stamp, sync_skew_.count(), [this](const Command::ConstSharedPtr & value) {
+        return value->engagement_id == active_engagement_;
+      });
+    if (!joints || !gripper || !command) {
+      cancel("腕部图像、机器人反馈和遥操指令未能对齐");
+      return false;
+    }
+    auto header = message("frame", episode_);  // 数据向量是当前采样点，Python 负责下一拍偏移。
+    header["stamp_ns"] = Json::Int64(frame.stamp);
+    // 补图时保留被复用的原始帧时间，离线可区分实拍与补图。
+    header["image_stamp_ns"] = Json::Int64(stamp_ns(frame.image->header.stamp));
+    header["state"] = vector_json(joints->value, gripper->value);
+    header["command"] = vector_json(command->value->joint_position_rad, command->value->gripper_opening);
+    if (!bridge_.enqueue(std::move(header), WorkerBridge::Jpeg(frame.image, &frame.image->data))) {
+      cancel("写盘队列已满");
+      return false;
+    }
+    return true;
+  }
+
+  /** @brief 对齐当前待处理的帧，将带同拍命令的数据送给 Python。 */
+  void send_ready_frames()
+  {
+    while (!pending_images_.empty() &&
+      (pending_images_.size() > 1 || phase_ == Phase::Saving) &&
+      Steady::now() - pending_images_.front().arrival >= sync_skew_)
+    {
+      const auto frame = std::move(pending_images_.front());  // FIFO 保持相机原始帧序。
+      pending_images_.pop_front();
+      std::optional<Timestamp> next;  // 下一张图仅用于判断节拍，不提前使用其观测和指令。
+      if (!pending_images_.empty()) {
+        next = pending_images_.front().stamp;
+      } else {
+        next = after_save_stamp_;  // 只参考封口后的第一张，避免等待对齐时跨过多帧。
+      }
+      if (const auto fault = camera_clock_.accept(frame.stamp, max_camera_gap_.count(), next)) {
+        cancel(*fault);
+        return;
+      }
+      if (const auto fill = camera_clock_.fill_stamp()) {
+        // 只复用像素，真实反馈和因果命令均按缺口中点重新匹配。
+        if (!send_frame({previous_image_, *fill, frame.arrival})) {
+          return;
+        }
+        print("【录制】腕部相机疑似漏一帧，间隔 " +
+          std::to_string((frame.stamp - stamp_ns(previous_image_->header.stamp)) / 1'000'000) +
+          " ms，已复用上一张图并重新对齐反馈，继续录制");
+      }
+      if (!send_frame(frame)) {
+        return;
+      }
+      previous_image_ = frame.image;
+    }
+    if (phase_ == Phase::Saving && !finish_sent_ && pending_images_.empty() &&
+      save_cutoff_->grace_elapsed(Steady::now()))
+    {
+      if (!bridge_.enqueue(message("finish", episode_))) {
+        throw std::runtime_error("保存前写入进程已断开");
+      }
+      finish_sent_ = true;
+    }
+  }
+
+  /** @brief E 和空格共用接合请求，先建立心跳，禁止与脱开或其他请求交错。 */
+  bool request_enable()
+  {
+    if (phase_ != Phase::Idle || request_ || enable_request_ || !status_ ||
+      status_->enabled || !fresh(status_rx_))
+    {
+      print("【遥操】请等待录制就绪、遥操状态更新并确认已脱开");
+      return false;
+    }
+    operator_enabled_ = true;
+    enable_request_ = true;
+    next_heartbeat_ = Steady::now();
+    request_after_ = next_heartbeat_ + 50ms;
+    return true;
+  }
+
+  /** @brief 空格只登记一次开始意图，接合应答和同一接合的反馈齐备后才创建回合。 */
+  void request_start()
+  {
+    if (!operator_enabled_ && !request_enable()) {
+      return;
+    }
+    start_deadline_ = Steady::now() + 2s;
+    if (!sources_ready() || request_ || enable_request_) {
+      print("【录制】等待遥操接合及采集反馈，按 D 或 Esc 取消并脱开");
+    }
+  }
+
+  /** @brief 等待接合成功和采集输入就绪，超时脱开，失败后禁止延迟开录。 */
+  void pump_start(Steady::time_point time)
+  {
+    if (!start_deadline_) {
+      return;
+    }
+    if (!operator_enabled_) {
+      start_deadline_.reset();
+      print("【录制】遥操未接合，未开始录制");
+      return;
+    }
+    if (time >= *start_deadline_) {
+      print("【录制】等待采集反馈超时，未开始录制，正在脱开遥操");
+      disable();
+      return;
+    }
+    if (request_ || enable_request_ || !sources_ready()) {
+      return;
+    }
+    start_deadline_.reset();
+    ++episode_;
+    active_engagement_ = status_->engagement_id;
+    capture_start_stamp_ = now().nanoseconds();
+    camera_clock_ = FrameClock{};
+    previous_image_.reset();
+    after_save_stamp_.reset();
+    if (!bridge_.enqueue(message("start", episode_))) {
+      throw std::runtime_error("开始录制前写入进程已断开");
+    }
+    finish_sent_ = false;
+    save_cutoff_.reset();
+    phase_ = Phase::Capturing;
+    print("【录制】回合 " + std::to_string(episode_) + " 已开始，空格保存并回位，H 取消并回位，Esc 仅取消");
+  }
+
+  /** @brief 丢弃尚未封口的回合，并在子进程确认前拒绝开始新回合。 */
+  void cancel(const std::string & reason)
+  {
+    if (phase_ != Phase::Capturing && !(phase_ == Phase::Saving && !finish_sent_)) {
+      return;
+    }
+    pending_images_.clear();
+    bridge_.discard_frames(episode_);
+    auto_home_ = AutoHome::Off;
+    phase_ = Phase::Cancelling;
+    if (!bridge_.enqueue(message("cancel", episode_))) {
+      throw std::runtime_error("取消回合时写入进程已断开");
+    }
+    if (!reason.empty()) {
+      print("【取消】正在取消回合 " + std::to_string(episode_) + "：" + reason);
+    }
+  }
+
+  /**
+   * @brief 按相机新帧投递预览，断流时继续发送状态和 TCP。
+   * @param time 当前轮询的单调时刻，用于控制预览节拍。
+   */
+  void send_preview(Steady::time_point time)
+  {
+    if (!preview_ || quit_sent_) {
+      return;
+    }
+    const auto time_ns = now().nanoseconds();  // 预览数据源使用同一台机器的 ROS 时钟。
+    if (preview_image_ && (!fresh(image_rx_) ||
+      std::abs(time_ns - stamp_ns(preview_image_->header.stamp)) > source_timeout_.count()))
+    {
+      preview_image_.reset();
+    }
+    if (preview_image_) {
+      if (time < next_preview_) {
+        return;
+      }
+    } else if (time < next_status_preview_) {
+      return;
+    }
+    const auto * phase = "待录制";  // 预览中的录制状态。
+    if (auto_home_ == AutoHome::WaitingForStop) {
+      phase = "等待停止后回位";
+    } else if (start_deadline_) {
+      phase = "等待接合及采集反馈";
+    } else if (save_pending_) {
+      phase = "设置待确认，请按回车";
+    } else if (phase_ == Phase::Capturing) {
+      phase = "录制中";
+    } else if (phase_ == Phase::Saving) {
+      phase = "保存中";
+    } else if (phase_ == Phase::Cancelling) {
+      phase = "取消中";
+    }
+    auto header = message("preview");  // 仅用于显示，不包含训练数据。
+    header["status"] = std::string(phase) + " · " +
+      (status_ && fresh(status_rx_) ? status_->detail : "等待遥操状态");
+    const std::array<const char *, 4> keys{"umi_tcp", "target_tcp", "actual_tcp", "tracker"};  // 对应预览话题。
+    if (battery_ && fresh(battery_rx_) && battery_->present && valid_opening(battery_->percentage) &&
+      std::abs(time_ns - stamp_ns(battery_->header.stamp)) <= source_timeout_.count())
+    {
+      header["battery_percent"] = static_cast<int>(std::lround(battery_->percentage * 100));
+      header["charging"] = battery_->power_supply_status == Battery::POWER_SUPPLY_STATUS_CHARGING;
+    }
+    header["gripper_ok"] = fresh(gripper_rx_);
+    if (phase_ == Phase::Capturing || phase_ == Phase::Saving) {
+      const auto end = save_cutoff_ ? save_cutoff_->save_requested : time_ns;  // 截止保存时的回合时长。
+      header["elapsed_s"] = std::max(0.0, (end - capture_start_stamp_) * 1e-9);
+    }
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+      if (poses_[index] && fresh(pose_rx_[index]) &&
+        std::abs(time_ns - stamp_ns(poses_[index]->header.stamp)) <= source_timeout_.count() &&
+        (index != 1 || (status_ && status_->enabled && fresh(status_rx_))))
+      {
+        auto pose = pose_json(*poses_[index]);  // 忽略非有限预览值。
+        if (!pose.isNull()) {
+          header[keys[index]] = std::move(pose);
+        }
+      }
+    }
+    const auto jpeg = preview_image_ ?
+      WorkerBridge::Jpeg(preview_image_, &preview_image_->data) : WorkerBridge::Jpeg{};  // 共享原图。
+    if (bridge_.enqueue(std::move(header), jpeg)) {
+      if (preview_image_) {
+        // 累加理想周期，避免 10 ms 轮询把每帧向上取整到 40 ms。
+        constexpr auto period = 1s / 30.0;  // 目标预览周期，单位秒。
+        next_preview_ = std::max(next_preview_ + std::chrono::duration_cast<Steady::duration>(period), time);
+        preview_image_.reset();
+      }
+      next_status_preview_ = time + (jpeg ? source_timeout_ : 100ms);
+    }
+  }
+
+  /** @brief 处理 Python 回复，区分启动、回合错误和连接退出。 */
+  void receive_reply(const Json::Value & reply)
+  {
+    const auto kind = reply["kind"].asString();  // 工作进程回复类别。
+    if (kind == "ready") {
+      saved_episodes_ = reply.get("saved_episodes", 0).asUInt64();
+      phase_ = Phase::Idle;
+      print("【就绪】已保存 " + std::to_string(saved_episodes_) + " 个回合，按空格接合并录制，或按 E 只接合遥操");
+      return;
+    }
+    if (kind == "bye") {
+      quit_ack_ = true;
+      return;
+    }
+    if (kind == "error" && reply["episode"].isNull()) {
+      throw std::runtime_error(reply.get("detail", "数据集写入进程出错").asString());
+    }
+    if (!reply["episode"].isUInt64() || reply["episode"].asUInt64() != episode_) {
+      return;
+    }
+    if (kind == "saved") {
+      if (phase_ != Phase::Saving || !finish_sent_) {
+        return;  // 忽略重复或未封口的成功消息，不再次触发运动。
+      }
+      saved_episodes_ = reply["saved_episodes"].asUInt64();
+      print("【保存】回合 " + std::to_string(episode_) + " 已保存，累计 " +
+        std::to_string(saved_episodes_) + " 个回合");
+      phase_ = Phase::Idle;
+      if (auto_home_ == AutoHome::Saving && !quitting_) {
+        detach_and_home(active_engagement_, false);
+      }
+    } else if (kind == "cancelled") {
+      if (phase_ != Phase::Cancelling) {
+        return;
+      }
+      print("【取消】回合 " + std::to_string(episode_) + " 已取消");
+      phase_ = Phase::Idle;
+    } else if (kind == "error") {
+      auto_home_ = AutoHome::Off;
+      pending_images_.clear();
+      bridge_.discard_frames(episode_);
+      print("【错误】回合 " + std::to_string(episode_) + " 处理失败：" +
+        reply.get("detail", "数据集写入出错").asString());
+      if (phase_ != Phase::Cancelling) {
+        phase_ = Phase::Idle;
+      }
+    }
+  }
+
+  /** @brief 停止发送心跳并排队调用已有遥操脱开服务。 */
+  void disable()
+  {
+    if (auto_home_ != AutoHome::Off) {
+      print("【自动回位】已取消自动回位");
+      auto_home_ = AutoHome::Off;
+    }
+    start_deadline_.reset();
+    save_pending_ = false;
+    pose_queued_ = false;
+    if (pose_request_ && returning_) {
+      pose_stopping_ = true;
+      print("【回位】已请求停止，请确认机械臂已静止");
+    }
+    operator_enabled_ = false;
+    enable_request_ = false;
+    request_after_ = Steady::now();
+    if (phase_ == Phase::Capturing) {
+      cancel("操作员已请求脱开遥操");
+    }
+  }
+
+  /** @brief 串行提交 ROS 使能服务并周期发送操作终端心跳。 */
+  void pump_enable(Steady::time_point time)
+  {
+    const bool pose_active = pose_queued_ || (pose_request_ && !pose_stopping_);  // 等待保存确认时不发送心跳。
+    if ((operator_enabled_ || pose_active) && time >= next_heartbeat_) {
+      heartbeat_pub_->publish(std_msgs::msg::Empty{});
+      next_heartbeat_ = time + 100ms;
+    }
+    if (request_) {
+      if (request_->wait_for(0ms) == std::future_status::ready) {
+        const auto response = request_->get();  // SetBool 返回启用或脱开结果。
+        request_.reset();
+        if (enable_inflight_ && operator_enabled_) {
+          if (response->success) {
+            print(start_deadline_ ? "【遥操】已接合，等待采集反馈" :
+              "【遥操】已接合，按空格开始录制");
+          } else {
+            operator_enabled_ = false;
+            print("【遥操】接合失败：" + response->message);
+          }
+        } else if (!enable_inflight_) {
+          if (!response->success) {
+            auto_home_ = AutoHome::Off;
+          }
+          print(response->success ? "【遥操】已确认脱开" :
+            "【遥操】脱开失败：" + response->message);
+        }
+      } else if (time >= request_deadline_) {
+        enable_client_->remove_pending_request(*request_);
+        request_.reset();
+        if (enable_inflight_) {
+          operator_enabled_ = false;
+        }
+        auto_home_ = AutoHome::Off;
+        print(enable_inflight_ ? "【遥操】接合请求超时" : "【遥操】脱开请求超时");
+      }
+    }
+    if (!request_ && enable_request_ && time >= request_after_) {
+      if (!enable_client_->service_is_ready()) {
+        if (*enable_request_) {
+          print("【遥操】接合服务不可用，请确认遥操节点已启动");
+          operator_enabled_ = false;
+        } else {
+          auto_home_ = AutoHome::Off;
+          print("【遥操】脱开服务不可用，已停止发送操作终端心跳");
+        }
+        enable_request_.reset();
+        return;
+      }
+      auto request = std::make_shared<std_srvs::srv::SetBool::Request>();  // 操作员独立选择启用或脱开。
+      request->data = *enable_request_;
+      enable_inflight_ = request->data;
+      enable_request_.reset();
+      request_deadline_ = time + 1s;
+      request_.emplace(enable_client_->async_send_request(request));
+    }
+  }
+
+  /**
+   * @brief H 和保存成功共用脱开流程，采集中的回合由 disable 取消。
+   * @param engagement 本次回位所对应的接合编号。
+   * @param open_gripper 仅手动 H 请求同时全开夹爪。
+   */
+  void detach_and_home(std::uint64_t engagement, bool open_gripper)
+  {
+    const bool can_return = engaged() && status_->engagement_id == engagement &&
+      fresh(joint_rx_) && !request_ && !enable_request_;  // 异常脱开不触发运动。
+    auto_home_ = AutoHome::Off;
+    disable();
+    if (!can_return) {
+      print("【自动回位】反馈或接合状态异常，已跳过回位");
+      return;
+    }
+    home_engagement_ = engagement;
+    open_gripper_ = open_gripper;
+    auto_home_ = AutoHome::WaitingForStop;
+    stop_deadline_ = Steady::now() + 2s;
+    print("【自动回位】正在脱开遥操并等待停止确认，按 D 或 Esc 取消");
+  }
+
+  /** @brief 等待回合结束、脱开服务成功及同一接合的二次停止确认，超时不重试。 */
+  void pump_auto_home(Steady::time_point time)
+  {
+    if (auto_home_ != AutoHome::WaitingForStop) {
+      return;
+    }
+    if (time >= stop_deadline_ || !fresh(status_rx_) || !fresh(joint_rx_) ||
+      !status_ || status_->engagement_id != home_engagement_)
+    {
+      auto_home_ = AutoHome::Off;
+      print("【自动回位】未确认本回合已安全停止，已跳过回位，请检查反馈及停止状态");
+      return;
+    }
+    if (phase_ == Phase::Idle && !request_ && !enable_request_ &&
+      !status_->enabled && status_->operator_stop_confirmed) {
+      queue_pose(true, open_gripper_);
+      auto_home_ = pose_queued_ ? AutoHome::Queued : AutoHome::Off;
+    }
+  }
+
+  /** @brief 选择、确认及实际提交时均校验终端状态和反馈新鲜度。 */
+  bool pose_ready()
+  {
+    if (phase_ != Phase::Idle || operator_enabled_ || request_ || enable_request_ ||
+      !status_ || status_->enabled || !fresh(status_rx_) || !fresh(joint_rx_) ||
+      std::abs(now().nanoseconds() - stamp_ns(status_->header.stamp)) > source_timeout_.count())
+    {
+      print("【初始位姿】请等待录制空闲、遥操脱开且关节反馈就绪");
+      return false;
+    }
+    return true;
+  }
+
+  /** @brief 等待明确的回车确认，超时只取消本次选择，不调用驱动。 */
+  void expire_save_confirmation()
+  {
+    save_pending_ = false;
+    print("【初始位姿】未在 15 秒内按回车，未发送请求。请重新按 S，再按回车确认");
+  }
+
+  /** @brief 仅为写入控制器初始位姿开启 15 秒回车确认窗口。 */
+  void request_save_confirmation()
+  {
+    if (!pose_ready()) {
+      return;
+    }
+    save_pending_ = true;
+    remaining_seconds_ = 15;
+    confirm_until_ = Steady::now() + std::chrono::seconds(remaining_seconds_);
+    print("【设置】将当前关节角写为控制器初始位姿，确认机械臂静止后按回车，Esc 取消");
+  }
+
+  /**
+   * @brief 校验状态后先发送心跳，再异步提交初始位姿操作。
+   * @param returning 为真时直接回位，为假时要求仍在有效的保存确认窗口内。
+   * @param open_gripper 回位时是否同时全开夹爪。
+   */
+  void queue_pose(bool returning, bool open_gripper = false)
+  {
+    if (!returning && (!save_pending_ || Steady::now() >= confirm_until_)) {
+      expire_save_confirmation();
+      return;
+    }
+    save_pending_ = false;
+    if (!pose_ready()) {
+      return;
+    }
+    returning_ = returning;
+    open_gripper_ = returning && open_gripper;
+    pose_stopping_ = false;
+    pose_queued_ = true;
+    next_heartbeat_ = Steady::now();
+    pose_after_ = next_heartbeat_ + 60ms;  // 避免服务请求先于首个心跳到达遥操节点。
+    print(returning_ ? "【回位】正在检查反馈和服务，按 D 停止" : "【设置】已确认，正在检查反馈和服务");
+  }
+
+  /** @brief 提交与超时清理使用同一客户端，区分手动张爪和保存后的普通回位。 */
+  const PoseClient::SharedPtr & pose_client() const
+  {
+    if (!returning_) {
+      return save_client_;
+    }
+    return open_gripper_ ? open_home_client_ : home_client_;
+  }
+
+  /** @brief 在预留心跳传递时间后提交一次操作，停止、退出和过期时不补发。 */
+  void submit_pose()
+  {
+    pose_queued_ = false;
+    if (auto_home_ == AutoHome::Queued) {
+      auto_home_ = AutoHome::Off;
+      if (!status_ || status_->engagement_id != home_engagement_ ||
+        !status_->operator_stop_confirmed)
+      {
+        print("【自动回位】停止状态已改变，已跳过回位");
+        return;
+      }
+    }
+    if (Steady::now() - pose_after_ > 200ms) {
+      print("【初始位姿】终端调度延迟，未发送请求，请重新确认");
+      return;
+    }
+    if (!pose_ready()) {
+      return;
+    }
+    const auto &client = pose_client();  // 遥操节点统一管理运动互斥。
+    if (!client->service_is_ready()) {
+      print("【初始位姿】服务不可用，请确认已重新启动 launch");
+      return;
+    }
+    pose_deadline_ = Steady::now() + (returning_ ? 130s : 10s);
+    pose_request_.emplace(client->async_send_request(std::make_shared<Trigger::Request>()));
+    if (open_gripper_) {
+      print("【回位】正在返回初始位姿并张开夹爪至 1.0，按 D 停止机械臂");
+    } else {
+      print(returning_ ? "【回位】正在返回初始位姿，按 D 停止" : "【设置】正在保存初始位姿");
+    }
+  }
+
+  /** @brief 处理确认超时和代理应答，操作中断时停止维持回位心跳。 */
+  void pump_pose(Steady::time_point time)
+  {
+    if (save_pending_) {
+      const auto seconds = std::chrono::ceil<std::chrono::seconds>(confirm_until_ - time).count();
+      if (time >= confirm_until_) {
+        expire_save_confirmation();
+      } else if (seconds < remaining_seconds_) {
+        remaining_seconds_ = seconds;
+        print("");
+      }
+    }
+    if (pose_queued_ && time >= pose_after_) {
+      submit_pose();
+    }
+    if (!pose_request_) {
+      return;
+    }
+    if (pose_request_->wait_for(0ms) == std::future_status::ready) {
+      const auto reply = pose_request_->get();  // 到达目标或写入控制器后才显示成功。
+      pose_request_.reset();
+      if (!reply->success) {
+        print("【初始位姿】" + reply->message);
+      } else if (!pose_stopping_) {
+        print(returning_ ? "【回位】已返回初始位姿，按空格接合并录制，或按 E 只接合遥操" : "【设置】已保存初始位姿");
+      }
+    } else if (time >= pose_deadline_) {
+      pose_client()->remove_pending_request(*pose_request_);
+      pose_request_.reset();
+      print("【初始位姿】服务超时，结果未知，请核实控制器状态");
+      disable();
+    } else if (returning_ && !pose_stopping_ && (!fresh(status_rx_) || !fresh(joint_rx_))) {
+      disable();
+    }
+  }
+
+  /** @brief 处理录制和位姿按键，等待期间禁止重复提交或交叉触发。 */
+  void on_key(char key)
+  {
+    if (save_pending_) {
+      if (key == '\r' || key == '\n') {
+        queue_pose(false);
+        return;
+      }
+      save_pending_ = false;  // 等待保存时其他按键只取消，避免误触回位。
+      if (key != 3 && key != 'd' && key != 'D') {
+        print("【初始位姿】已取消，未发送请求");
+        return;
+      }
+    }
+    if (key == 3) {
+      begin_exit();
+    } else if (key == 'd' || key == 'D') {
+      disable();
+    } else if (auto_home_ == AutoHome::WaitingForStop ||
+      (key == 27 && auto_home_ == AutoHome::Saving))
+    {
+      if (key == 27) {
+        disable();
+      } else {
+        print("【自动回位】正在等待停止确认，按 D 或 Esc 取消");
+      }
+    } else if (pose_queued_ || pose_request_) {
+      if (key == 27 && pose_queued_) {
+        pose_queued_ = false;
+        auto_home_ = AutoHome::Off;
+        print("【初始位姿】已取消，未发送请求");
+      } else if (key == 27 && returning_) {
+        disable();
+      } else {
+        print("【初始位姿】操作尚未结束，请等待");
+      }
+    } else if (key == 'h' || key == 'H') {
+      if (phase_ == Phase::Capturing || (phase_ == Phase::Idle && operator_enabled_)) {
+        detach_and_home(phase_ == Phase::Capturing ? active_engagement_ :
+          (status_ ? status_->engagement_id : 0), true);
+      } else {
+        queue_pose(true, true);
+      }
+    } else if (start_deadline_) {
+      if (key == 27) {
+        disable();
+        print("【录制】已取消开始录制，正在脱开遥操");
+      }
+    } else if (key == 's' || key == 'S') {
+      request_save_confirmation();
+    } else if (key == 'e' || key == 'E') {
+      if (!operator_enabled_) {
+        request_enable();
+      }
+    } else if (key == ' ') {
+      if (phase_ == Phase::Idle) {
+        request_start();
+      } else if (phase_ == Phase::Capturing && sources_ready()) {
+        save_cutoff_ = SaveCutoff{capture_start_stamp_, now().nanoseconds(), Steady::now() + sync_skew_};
+        phase_ = Phase::Saving;
+        auto_home_ = AutoHome::Saving;
+        print("【保存】正在保存回合 " + std::to_string(episode_) +
+          "，成功后将自动脱开并回位，按 D 或 Esc 取消回位");
+      }
+    } else if (key == 27) {
+      if (phase_ == Phase::Capturing) {
+        cancel("操作员已按 Esc");
+      } else if (phase_ == Phase::Idle || phase_ == Phase::Waiting) {
+        begin_exit();
+      }
+    }
+  }
+
+  /** @brief 发起有序退出，允许已经要求保存的回合完成。 */
+  void begin_exit()
+  {
+    quitting_ = true;
+    print("【退出】正在结束录制会话");
+    disable();
+  }
+
+  /** @brief ROS 计时器上的非阻塞轮询和录制状态转换。 */
+  void tick()
+  {
+    const auto time = Steady::now();  // 本轮检查的单调时间。
+    try {
+      if (!quitting_) {
+        if (exit_signal) {
+          begin_exit();
+        } else {
+          for (const char key : keyboard_.read_keys()) {
+            on_key(key);
+            if (quitting_) {
+              break;
+            }
+          }
+        }
+      }
+      connect_camera(time);
+      pump_auto_home(time);
+      pump_pose(time);
+      pump_enable(time);
+      pump_start(time);
+      for (const auto & reply : bridge_.pump()) {
+        receive_reply(reply);
+      }
+      if (bridge_.closed() && !quit_ack_) {
+        throw std::runtime_error("数据集写入进程已断开");
+      }
+      if (phase_ == Phase::Waiting && time >= startup_deadline_ && !quitting_) {
+        throw std::runtime_error("数据集写入进程初始化超过 60 秒");
+      }
+      if (phase_ == Phase::Capturing && !sources_ready()) {
+        cancel("机器人、遥操或腕部相机数据超时");
+      }
+      if (operator_enabled_ && status_ && status_->enabled && !fresh(status_rx_)) {
+        disable();
+      }
+      send_ready_frames();
+      send_preview(time);
+      if (quitting_ && phase_ != Phase::Saving && !quit_sent_) {
+        bridge_.enqueue(message("quit"));
+        quit_sent_ = true;
+        quit_deadline_ = time + 10s;
+      }
+      if (quit_sent_ && (quit_ack_ || time >= quit_deadline_) && !request_ && !enable_request_) {
+        if (!quit_ack_) {
+          print("【错误】数据集写入进程未确认退出");
+          exit_code_ = 1;
+        } else {
+          print("【退出】录制会话结束，累计已保存 " + std::to_string(saved_episodes_) + " 个回合");
+        }
+        rclcpp::shutdown();
+      }
+    } catch (const std::exception & error) {
+      // IPC 失效时首先停掉心跳，即便服务不可达也由遥操侧看门狗触发脱开。
+      operator_enabled_ = false;
+      quitting_ = true;
+      exit_code_ = 1;
+      print(std::string("【错误】录制终端异常：") + error.what());
+      if (enable_client_->service_is_ready()) {
+        auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
+        request->data = false;
+        enable_client_->async_send_request(request);
+      }
+      rclcpp::shutdown();
+    }
+  }
+
+  bool show_prompt_{false};  ///< 启动横幅结束后始终显示按键提示。
+  bool prompt_visible_{false};  ///< 下次输出前清除两行旧提示。
+  std::optional<Steady::time_point> start_deadline_;  ///< 空格请求开始录制后的反馈等待期限。
+  AutoHome auto_home_{AutoHome::Off};  ///< H 或保存后自动回位的进度。
+  std::uint64_t home_engagement_{0};  ///< 必须确认已停止的接合编号，空闲回位时也适用。
+  Steady::time_point stop_deadline_{};  ///< 等待本次二次停止确认的截止时刻。
+  bool save_pending_{false};  ///< 只有覆盖初始位姿时才等待回车确认。
+  int remaining_seconds_{0};  ///< 已显示的确认倒计时，单位秒。
+  bool pose_queued_{false};  ///< 回位或已确认的保存请求正在等待首个心跳送达。
+  Steady::time_point pose_after_{};  ///< 预留心跳传递时间后允许提交请求的最早时刻。
+  Steady::time_point confirm_until_{};  ///< 确认键的最晚有效时刻。
+  Steady::time_point pose_deadline_{};  ///< 初始位姿代理应答期限。
+  bool returning_{false};  ///< 在途请求是回位还是写入初始位姿。
+  bool pose_stopping_{false};  ///< 已请求停止回位，不再发送心跳。
+  bool open_gripper_{false};  ///< 仅手动 H 请求回位并全开。
+  PoseClient::SharedPtr open_home_client_;  ///< 手动回位并全开夹爪服务。
+  PoseClient::SharedPtr home_client_, save_client_;  ///< 回位及设置初始位姿服务。
+  std::optional<PoseClient::FutureAndRequestId> pose_request_;  ///< 等待初始位姿操作结果。
+  Keyboard keyboard_;  ///< 交互终端原始输入和退出恢复。
+  WorkerBridge bridge_;  ///< 非阻塞 Python 子进程桥。
+  const bool preview_;  ///< 是否向 Rerun 发送预览。
+  const std::chrono::nanoseconds sync_skew_;  ///< 允许的最大观察偏差、命令年龄和对齐等待时间。
+  const std::chrono::nanoseconds max_camera_gap_;  ///< 相邻相机帧允许的最大时间间隔。
+  const std::chrono::nanoseconds source_timeout_;  ///< ROS 输入的本机接收超时。
+  Timeline<Arm> joints_;  ///< 实测关节时间线。
+  Timeline<float> grippers_;  ///< 按接收时间记录的 Dex1-1 实测开度。
+  Timeline<Command::ConstSharedPtr> commands_;  ///< 带接合编号的已发目标。
+  std::deque<PendingImage> pending_images_;  ///< 同步等待窗口内的待处理图像。
+  FrameClock camera_clock_;  ///< 当前回合使用的 30 FPS 时间轴检查。
+  std::optional<Timestamp> after_save_stamp_;  ///< 保存后首张图的时间戳（ns），只用于判断节拍。
+  Image::ConstSharedPtr previous_image_;  ///< 同一回合上一次已对齐的真实图像，仅供孤立缺帧复用。
+  Image::ConstSharedPtr preview_image_;  ///< 尚未成功投递的最新预览图像。
+  Status::ConstSharedPtr status_;  ///< 最新遥操状态。
+  rclcpp::Subscription<Battery>::SharedPtr battery_sub_;  ///< 预览专用电量订阅。
+  Battery::ConstSharedPtr battery_;  ///< 最近一次有效电量上报。
+  Steady::time_point battery_rx_{};  ///< 电量消息接收时间。
+  std::array<Pose::ConstSharedPtr, 4> poses_;  ///< 手持 TCP、目标 TCP、实测 TCP、Tracker。
+  std::array<Steady::time_point, 4> pose_rx_{};  ///< 对应四路预览位姿的本机接收时间。
+  Steady::time_point image_rx_{};  ///< 最新有效图像接收时间。
+  Steady::time_point next_camera_check_{};  ///< 下一次检查腕相机发布端的单调时刻。
+  Steady::time_point joint_rx_{};  ///< 最新有效机械臂反馈接收时间。
+  Steady::time_point gripper_rx_{};  ///< 最新有效 Dex1-1 反馈接收时间。
+  Steady::time_point command_rx_{};  ///< 最新有效目标消息的本机接收时间。
+  Steady::time_point status_rx_{};  ///< 最新遥操状态接收时间。
+  Steady::time_point next_preview_{};  ///< 本机下一次预览的最早发送时间。
+  Steady::time_point next_status_preview_{};  ///< 断流时下一次发送无图状态的单调时刻。
+  Steady::time_point next_heartbeat_{};  ///< 本机下一次操作员心跳发送时间。
+  Steady::time_point request_after_{};  ///< 服务请求的最早发送时间。
+  Steady::time_point request_deadline_{};  ///< 在途服务调用截止时间。
+  const Steady::time_point startup_deadline_{Steady::now() + 60s};  ///< 等待 Python 完成初始化的截止时刻。
+  Steady::time_point quit_deadline_{};  ///< Python 有序退出允许等待的截止时间。
+  std::uint64_t active_engagement_{0};  ///< 录制回合关联的接合编号。
+  std::uint64_t latest_command_id_{0};  ///< 最近收到的目标对应的接合编号。
+  std::uint64_t episode_{0};  ///< 进程内的回合请求编号，不作为数据集回合索引。
+  std::uint64_t saved_episodes_{0};  ///< Python 确认成功保存的回合数。
+  Timestamp capture_start_stamp_{0};  ///< 接合和反馈就绪后实际开始采集的 ROS 时间。
+  Phase phase_{Phase::Waiting};  ///< 当前录制状态。
+  bool finish_sent_{false};  ///< 已把封口命令交给数据集子进程。
+  std::optional<SaveCutoff> save_cutoff_;  ///< 当前保存请求的 ROS 时间和晚到状态等待窗口。
+  bool operator_enabled_{false};  ///< 操作者明确请求了遥操，继续发送心跳。
+  bool enable_inflight_{false};  ///< 当前在途请求的目标接合状态。
+  bool quitting_{false};  ///< 操作者已退出，等待取消或封口。
+  bool quit_sent_{false};  ///< 已要求工作进程退出。
+  bool quit_ack_{false};  ///< 工作进程确认退出。
+  int exit_code_{0};  ///< 记录工作进程的退出状态。
+  std::optional<bool> enable_request_;  ///< 等待提交给遥操节点的 SetBool 值。
+  std::optional<EnableClient::FutureAndRequestId> request_;  ///< 正在处理的服务请求。
+  rclcpp::Subscription<Image>::SharedPtr image_sub_;  ///< 机器人腕部相机。
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;  ///< 机械臂反馈。
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gripper_sub_;  ///< 夹爪反馈。
+  rclcpp::Subscription<Command>::SharedPtr command_sub_;  ///< 已发布的遥操关节及夹爪目标。
+  rclcpp::Subscription<Status>::SharedPtr status_sub_;  ///< 遥操接合及错误状态。
+  std::array<rclcpp::Subscription<Pose>::SharedPtr, 4> pose_subs_;  ///< 四路 Rerun 位姿。
+  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_pub_;  ///< 操作者在场心跳。
+  EnableClient::SharedPtr enable_client_;  ///< 接合及脱开服务。
+  rclcpp::TimerBase::SharedPtr timer_;  ///< 非阻塞 IPC、键盘和看门狗轮询。
+};
+}  // namespace umi_record
+
+/** @brief 运行 ROS 录制节点并在退出时恢复终端。 */
+int main(int argc, char ** argv)
+{
+  try {
+    const auto arguments = rclcpp::remove_ros_arguments(argc, argv);  // 用户 CLI，不包含 ROS 参数。
+    if (std::find(arguments.begin(), arguments.end(), "--help") != arguments.end() ||
+      std::find(arguments.begin(), arguments.end(), "-h") != arguments.end())
+    {
+      std::cout <<
+        "HandUMI 录制终端\n\n"
+        "用法\n"
+        "  ros2 run umi_record record [选项]\n\n"
+        "可选参数\n"
+        "  --output-dir 路径     默认 outputs/umi_teleop_record_YYYYMMDDHHMMSS（本地时间）\n"
+        "  --repo-id OWNER/NAME  默认 crystal/umi\n"
+        "  --task 任务           默认 \"pick and place\"\n"
+        "  --handumi-python 路径 指定写入进程的 Python 解释器\n"
+        "  --resume             续录已有 ROS 原始目录，需指定 --output-dir\n"
+        "  --no-preview         关闭 Rerun 预览\n"
+        "  --ros-args ...       设置 ROS 参数\n"
+        "  -h, --help           显示帮助\n";
+      return 0;
+    }
+    const auto options = umi_record::parse_options(arguments);  // 录制和写盘进程配置。
+    rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+    struct sigaction handler{};  // SIGINT/SIGTERM 通知节点有序退出。
+    handler.sa_handler = umi_record::on_signal;
+    sigemptyset(&handler.sa_mask);
+    sigaction(SIGINT, &handler, nullptr);
+    sigaction(SIGTERM, &handler, nullptr);
+    handler.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &handler, nullptr);
+    auto node = std::make_shared<umi_record::RecordNode>(options);  // 进入 ROS 单线程执行器。
+    rclcpp::spin(node);
+    return node->exit_code();
+  } catch (const std::exception & error) {
+    std::cerr << "【错误】录制终端启动失败：" << error.what() << '\n';
+    if (rclcpp::ok()) {
+      rclcpp::shutdown();
+    }
+    return 1;
+  }
+}

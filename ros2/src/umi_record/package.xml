@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>umi_record</name>
+  <version>0.1.0</version>
+  <description>同步 UMI 遥操话题并录制 ACT 训练回合。</description>
+  <maintainer email="maintainers@handumi.org">HandUMI maintainers</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>pkg-config</buildtool_depend>
+  <depend>ament_index_cpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>libjsoncpp-dev</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>umi_teleop</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
