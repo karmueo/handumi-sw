@@ -40,7 +40,7 @@ T_table_tag     = T_table_umi_cam @ T_umi_cam_tag
 
 ## 3. 用 RM75B 测同一标签在 base 系中的位姿
 
-腕相机到法兰的外参取仓库根目录 README 第 2.6 节实测结果。按第 2.7.4 节在 `hand_eye_calibration_mcap` 工作区启动离散 AprilTag 采集。从已登记标签中选一枚作为采集主标签，录制腕部求解包，将路径填入 `config.yaml` 的 `wrist_solve_mcap`。采集主标签用于录包节点设置参考位，地图坐标系由 `anchor_tag_id` 决定。
+腕相机到法兰的外参取仓库根目录 README 第 2.6 节实测结果。按第 2.8.4 节在 `hand_eye_calibration_mcap` 工作区启动离散 AprilTag 采集。从已登记标签中选一枚作为采集主标签，录制腕部求解包，将路径填入 `config.yaml` 的 `wrist_solve_mcap`。采集主标签用于录包节点设置参考位，地图坐标系由 `anchor_tag_id` 决定。
 
 | 记录频率 | 保存内容 |
 | --- | --- |
@@ -92,4 +92,4 @@ T_table_tagk_ref  = T_table_M @ T_M_tagk
 
 - 实验记录保留 `T_table_base`、原始采集数据、使用的外参和验证误差。将桌面下的示教目标换到控制器 base 时，使用 `T_base_tcp = inv(T_table_base) @ T_table_tcp`，其中 TCP 位姿按项目的示教与部署工具约定解释。
 - RM75B 模型根 `base_link` 与 SDK 原生 base 重合，部署字段 `calibration.robot_from_table` 直接保存 `inv(T_table_base)`。RM75B 模型的末端链接是 `Link7` 法兰。
-- `solve` 生成 `candidate.yaml`，记录实验室标识、米制位置和 xyzw 四元数，标记为 `verified: false`。核对独立腕部验收报告后，按仓库根目录 README 第 2.7.7 节运行 `publish`。通过后部署文件标记为 `verified: true`，默认保存在 `configs/calibration/table/local/rm75b.yaml`，由回放通过本机 rig 查找。
+- `solve` 生成 `candidate.yaml`，记录实验室标识、米制位置和 xyzw 四元数，标记为 `verified: false`。核对独立腕部验收报告后，按仓库根目录 README 第 2.8.7 节运行 `publish`。通过后部署文件标记为 `verified: true`，默认保存在 `configs/calibration/table/local/rm75b.yaml`，由回放通过本机 rig 查找。
