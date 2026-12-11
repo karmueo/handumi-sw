@@ -50,14 +50,31 @@ def test_rm75b_model_covers_meshes_and_preserves_dangerous_pairs(rm75b_collision
     assert frozenset(("gripper_left_finger_link", "gripper_right_finger_link")) not in pairs
 
 
-def test_home_is_certified_by_mesh_without_pruning(rm75b_collision):
-    """home 粗包络误报时以实际网格认证，不自动删除碰撞对。"""
+def test_pose_is_certified_by_mesh_without_pruning(rm75b_collision):
+    """在粗包络误报的参考姿态上，用实际网格认证连杆间距。"""
     runtime, checker = rm75b_collision
     checker = CollisionChecker(runtime.robot, checker.model, runtime.load_urdf(), 0.01)
-    result = checker.check_pose(runtime.config.home_q)
+    # 七轴角度转为弧度，末两项零位表示夹指全开。
+    reference_q = np.deg2rad(
+        [0.0, 20.0, 0.0, 70.0, 0.0, 90.0, 90.0, 0.0, 0.0]
+    ).astype(np.float32)
+    result = checker.check_pose(reference_q)
     assert result.safe and result.links == ("Link6", "gripper_link")
     assert result.distance >= 0.01 and "mesh" in result.reason
-    require_clear(result, phase="home", frame="home")
+    require_clear(result, phase="reference", frame=0)
+
+
+def test_configured_home_clears_absolute_tcp_collision_margin():
+    """转换使用的碰撞模型应能验收当前配置的 HOME。"""
+    from handumi.robots.self_collision import GripperBoxCollisionChecker
+
+    runtime = load_embodiment("rm75b", collision_kind="gripper-box")
+    solver = runtime.solver_cls()
+    checker = GripperBoxCollisionChecker(
+        runtime.robot, solver.robot_collision, runtime.load_urdf(),
+        runtime.config.ik_weights.self_collision_margin,
+    )
+    require_clear(checker.check_pose(runtime.home_q()), phase="home", frame="home")
 
 
 def test_column_boxes_cover_entire_closed_volume():
