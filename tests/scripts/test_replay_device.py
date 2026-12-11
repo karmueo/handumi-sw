@@ -33,15 +33,15 @@ def test_legacy_device_default_and_explicit_override():
 
 def test_vive_local_relative_preserves_world_motion(monkeypatch):
     """真实 RM75B 求解应保持桌面位移和旋转，自动设备与显式 Vive 一致。"""
-    # 合成右侧轨迹包含水平、竖直移动和多轴转动，不依赖私人数据与硬件。
+    # 合成轨迹在遥操回位的局部可达范围内覆盖水平、竖直移动和多轴转动。
     frames = 40
     progress = np.linspace(0.0, 1.0, frames)
     states = np.zeros((frames, 16), dtype=np.float32)
     states[:, 6] = 1.0
     states[:, 7:10] = np.array([-0.2, 0.1, 0.15]) + progress[:, None] * [
-        -0.04,
-        0.10,
-        0.02,
+        -0.012,
+        0.030,
+        0.006,
     ]
     states[:, 10:14] = (
         Rotation.from_rotvec(progress[:, None] * [0.04, -0.03, 0.05])
