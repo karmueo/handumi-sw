@@ -85,3 +85,22 @@ def test_jit_fk_pose7_matches_se3_reference(rm75b):
         left_se3, right_se3 = solver.fk(q)
         np.testing.assert_array_equal(left_p7, kinematics.se3_to_pose7(left_se3))
         np.testing.assert_array_equal(right_p7, kinematics.se3_to_pose7(right_se3))
+
+
+def test_ik_host_and_device_inputs_match(rm75b):
+    """同一目标的设备数组和主机数组经相同迭代得到逐位一致的关节角。"""
+    import jax.numpy as jnp
+
+    runtime = rm75b
+    solver = runtime.solver_cls()
+    q = runtime.config.home_q.copy()
+    _, pose = solver.fk_pose7(q)
+    pos = pose[None, :3].copy()
+    pos[0, 2] += 0.002
+    wxyz = pose[[6, 3, 4, 5]].reshape(1, 4)
+    indices = (solver.r_ee_idx,)
+    expected = kinematics.solve_bimanual(
+        runtime.robot, jnp.asarray(indices), jnp.asarray(pos), jnp.asarray(wxyz), jnp.asarray(q),
+    )
+    actual = kinematics.solve_bimanual(runtime.robot, indices, pos, wxyz, q)
+    np.testing.assert_array_equal(actual, expected)

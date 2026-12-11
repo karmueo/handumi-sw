@@ -17,6 +17,7 @@ import pyroki as pk
 
 _COMPILE_LOCK = threading.Lock()
 _COMPILED_SOLVE_KEYS: set[tuple] = set()
+_DEFAULT_IK_MAX_ITERATIONS = jaxls.TerminationConfig().max_iterations
 _BOUND_FK_CACHE: OrderedDict[tuple[int, int, int], tuple[pk.Robot, Any]] = OrderedDict()
 _BOUND_GATE_CACHE: OrderedDict[tuple[int, int], tuple[pk.Robot, Any, Any]] = OrderedDict()
 
@@ -96,7 +97,7 @@ def _wxyz_xyz_to_pose7(wxyz_xyz: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class KinematicsConfig:
-    """Position-dominant IK weights."""
+    """配置 IK 的位姿代价、关节约束、自碰撞和迭代预算。"""
 
     pos_weight: float = 100.0
     ori_weight: float = 15.0
@@ -128,6 +129,8 @@ class KinematicsConfig:
     # commanded step could theoretically close more than this in one frame,
     # but retargeted human motion at 30 fps moves ~1-2 cm per frame.
     collision_activation_distance: float = 0.10
+    # 单次优化器求解的迭代上限。普通逐帧 IK 沿用 JaxLS 的默认预算。
+    max_iterations: int = _DEFAULT_IK_MAX_ITERATIONS
 
     @property
     def collision_enabled(self) -> bool:
@@ -258,7 +261,9 @@ def _solve(
     margin_weights,
     include_posture: jdc.Static[bool] = False,
     include_limit_margin: jdc.Static[bool] = False,
+    max_iterations: jdc.Static[int] = _DEFAULT_IK_MAX_ITERATIONS,
 ):
+    """按指定迭代上限求解目标位姿和关节限位。"""
     JointVar = robot.joint_var_cls
     target_pose = jaxlie.SE3.from_rotation_and_translation(
         jaxlie.SO3(tgt_wxyz), tgt_pos
@@ -299,6 +304,7 @@ def _solve(
             verbose=False,
             linear_solver="dense_cholesky",
             trust_region=jaxls.TrustRegionConfig(lambda_initial=10.0),
+            termination=jaxls.TerminationConfig(max_iterations=max_iterations),
         )
     )
     return sol[JointVar(0)]
@@ -324,12 +330,9 @@ def _solve_self_collision(
     margin_weights,
     include_posture: jdc.Static[bool] = False,
     include_limit_margin: jdc.Static[bool] = False,
+    max_iterations: jdc.Static[int] = _DEFAULT_IK_MAX_ITERATIONS,
 ):
-    """The legacy ``_solve`` costs plus a capsule self-collision penalty.
-
-    Kept separate from ``_solve`` so robots without a collision model keep
-    the exact problem structure (and compiled cache) they had before.
-    """
+    """在同一单次迭代预算内求解位姿、限位及自碰撞代价。"""
     JointVar = robot.joint_var_cls
     target_pose = jaxlie.SE3.from_rotation_and_translation(
         jaxlie.SO3(tgt_wxyz), tgt_pos
@@ -377,6 +380,7 @@ def _solve_self_collision(
             verbose=False,
             linear_solver="dense_cholesky",
             trust_region=jaxls.TrustRegionConfig(lambda_initial=10.0),
+            termination=jaxls.TerminationConfig(max_iterations=max_iterations),
         )
     )
     return sol[JointVar(0)]
@@ -398,20 +402,19 @@ def solve_bimanual(
     posture_weight: float = 0.0,
     limit_margin=None,
 ) -> np.ndarray:
-    """Solve two end-effector targets and return the full actuated config.
-
-    ``limit_margin`` is the tuple from :func:`limit_margin_terms` or ``None``.
-    """
+    """用指定的单次迭代预算求解末端目标，返回整机可动关节。"""
     nq = robot.joints.num_actuated_joints
     if q_prev is None:
         q_prev = np.zeros(nq, dtype=np.float32)
     include_posture = posture_weight > 0.0 and posture_q is not None
-    posture, posture_weights = posture_terms(
-        posture_q if posture_q is not None else q_prev, posture_weight
-    )
+    # 静态关闭的代价只需形状占位；让 JIT 一次接收主机数组，避免逐帧派发小算子。
+    zeros = np.zeros(nq, dtype=np.float32)
+    if include_posture:
+        posture, posture_weights = posture_terms(posture_q, posture_weight)
+    else:
+        posture = posture_weights = zeros
     include_limit_margin = limit_margin is not None
     if limit_margin is None:
-        zeros = jnp.zeros(nq, dtype=jnp.float32)
         limit_margin = (zeros, zeros, zeros)
     margin_lower, margin_upper, margin_weights = limit_margin
     use_coll = (
@@ -420,6 +423,7 @@ def solve_bimanual(
         and config.collision_enabled
         and collision_active
     )
+    max_iterations = config.max_iterations if config is not None else _DEFAULT_IK_MAX_ITERATIONS
     compile_key = (
         id(robot),
         id(robot_collision) if use_coll else None,
@@ -427,17 +431,25 @@ def solve_bimanual(
         bool(include_posture),
         bool(include_limit_margin),
         tuple(int(idx) for idx in ee_indices),
+        max_iterations,
     )
 
+    # 回放已提供 float32 NumPy 数组。其他调用者可以传入设备数组或 Python 序列。
+    indices_arg = ee_indices if isinstance(ee_indices, jax.Array) else np.asarray(ee_indices)
+    pos_arg = tgt_pos if isinstance(tgt_pos, np.ndarray) else jnp.asarray(tgt_pos)
+    rot_arg = tgt_wxyz if isinstance(tgt_wxyz, np.ndarray) else jnp.asarray(tgt_wxyz)
+    prev_arg = q_prev if isinstance(q_prev, np.ndarray) else jnp.asarray(q_prev)
+
     def _run_solve():
+        """选择对应的 JIT 求解器，使用相同的迭代上限。"""
         if use_coll:
             return _solve_self_collision(
                 robot,
                 robot_collision,
-                jnp.array(ee_indices),
-                jnp.array(tgt_pos),
-                jnp.array(tgt_wxyz),
-                jnp.array(q_prev),
+                indices_arg,
+                pos_arg,
+                rot_arg,
+                prev_arg,
                 pos_weight,
                 ori_weight,
                 rest_weight,
@@ -450,13 +462,14 @@ def solve_bimanual(
                 margin_weights,
                 include_posture=include_posture,
                 include_limit_margin=include_limit_margin,
+                max_iterations=max_iterations,
             )
         return _solve(
             robot,
-            jnp.array(ee_indices),
-            jnp.array(tgt_pos),
-            jnp.array(tgt_wxyz),
-            jnp.array(q_prev),
+            indices_arg,
+            pos_arg,
+            rot_arg,
+            prev_arg,
             pos_weight,
             ori_weight,
             rest_weight,
@@ -467,6 +480,7 @@ def solve_bimanual(
             margin_weights,
             include_posture=include_posture,
             include_limit_margin=include_limit_margin,
+            max_iterations=max_iterations,
         )
 
     if compile_key not in _COMPILED_SOLVE_KEYS:
