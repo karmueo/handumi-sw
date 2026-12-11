@@ -778,6 +778,170 @@ def test_initial_solve_uses_home_and_only_active_arm(monkeypatch, tmp_path):
     assert result["initial_max_position_error_m"][0] < 0.005
 
 
+def test_initial_recovery_searches_fixed_tcp_and_rejects_unsafe_pose():
+    """同一 TCP 的两组关节分支中，只保留满足限位、锁定和碰撞检查的一支。"""
+    from typing import NamedTuple
+
+    import jax.numpy as jnp
+
+    from handumi.scripts.replay.initial_pose_recovery import find_start_poses
+
+    def flange(x: float, y: float) -> np.ndarray:
+        """生成具有解 ±x 的虚拟法兰平移，单位 m。"""
+        transform = np.eye(4)
+        transform[:3, 3] = [x**2, y, 0.0]
+        return transform
+
+    class JointLimits(NamedTuple):
+        """虚拟关节的上下限。"""
+
+        lower_limits: np.ndarray
+        upper_limits: np.ndarray
+
+    class Model(NamedTuple):
+        """提供可微分的虚拟法兰模型。"""
+
+        joints: JointLimits
+
+        def forward_kinematics(self, q):
+            """返回 wxyz 四元数和 xyz 平移，共一条连杆。"""
+            return jnp.array([[1.0, 0.0, 0.0, 0.0, q[0] ** 2, q[1], 0.0]])
+
+    mount = np.eye(4)
+    mount[0, 3] = 0.10
+    runtime = SimpleNamespace(
+        arm_joint_indices=lambda _side: [0, 1],
+        robot=Model(JointLimits(np.array([-1, -1]), np.array([1, 1]))),
+        arms={"right": SimpleNamespace(ee_index=0)},
+    )
+    solver = SimpleNamespace(
+        locked_joint_indices=(1,),
+        fk_pose7=lambda q: (IDENTITY_POSE7, mat_to_pose7(flange(*q))),
+    )
+    tool = SimpleNamespace(
+        matrices={"right": mount},
+        achieved_tcp=lambda _side, pose: mat_to_pose7(pose7_to_mat(pose) @ mount),
+    )
+    checker = SimpleNamespace(check_pose=lambda q: SimpleNamespace(safe=q[0] > 0))
+    target = mat_to_pose7(flange(0.5, 0.2) @ mount)
+    tried, candidates, minimized_max_error = find_start_poses(
+        runtime, solver, checker, tool, target, np.array([-0.2, 0.2], dtype=np.float32),
+        position_limit_m=0.005, rotation_limit_deg=5.0,
+    )
+
+    assert tried == 16
+    assert not minimized_max_error
+    assert len(candidates) == 1
+    np.testing.assert_allclose(candidates[0], [0.5, 0.2], atol=1e-5)
+
+
+def test_initial_recovery_can_trade_position_margin_for_orientation():
+    """平方和最优点超差时，最大误差优化可得到两项同时达标的候选。"""
+    from handumi.scripts.replay.initial_pose_recovery import _minimize_worst_tcp_error
+
+    def evaluate(q):
+        """构造归一化的线性位置和朝向误差，对应解析的导数。"""
+        x = q[0]
+        return np.array([x, 0, 0, 1.1 - 0.25 * x, 0, 0]), np.array([[1], [0], [0], [-0.25], [0], [0]])
+
+    seed = np.array([0.25 * 1.1 / (1 + 0.25**2)])
+    assert evaluate(seed)[0][3] > 1
+    candidate = _minimize_worst_tcp_error(seed, np.array([0.0]), np.array([2.0]), evaluate)
+    np.testing.assert_allclose(candidate, [0.88], atol=1e-6)
+
+
+def test_tcp_continuation_warm_starts_each_substep():
+    """子步从上一可用关节角起算，结束后恢复常规关节步长限制。"""
+    from handumi.scripts.replay.initial_pose_recovery import continue_tcp_step
+
+    class Solver:
+        """用一个关节模拟以米表示的末端 X 平移。"""
+
+        config = KinematicsConfig(max_joint_delta=0.2)
+
+        def fk_pose7(self, q):
+            """返回模拟法兰位姿。"""
+            return IDENTITY_POSE7, np.r_[q[0], IDENTITY_POSE7[1:]]
+
+        def ik(self, q, *, right_pose):
+            """记录上一步的初值和当前插值目标。"""
+            assert self.config.max_joint_delta is None
+            calls.append((q[0], right_pose[0][0]))
+            return right_pose[0][:1]
+
+    calls = []
+    solver = Solver()
+    config = solver.config
+    tool = SimpleNamespace(achieved_tcp=lambda _side, pose: pose, target_ee=lambda _side, pose: pose)
+    q = continue_tcp_step(solver, tool, np.array([0.0]), np.r_[0.4, IDENTITY_POSE7[1:]])
+    np.testing.assert_allclose(calls, np.column_stack((np.arange(8), np.arange(1, 9))) * 0.05)
+    np.testing.assert_allclose(q, [0.4])
+    assert solver.config is config
+
+
+@pytest.mark.parametrize("baseline_passes", [True, False])
+def test_initial_recovery_leaves_other_outcomes_on_original_path(monkeypatch, baseline_passes):
+    """原求解通过或后续帧失败时不尝试补救分支。"""
+    args = replay.build_parser(public=True).parse_args(["unused"])
+    args._recover_initial_pose = True
+    original = {"qpos": np.zeros((2, 9))}
+    tried = []
+
+    def solve(attempt):
+        """记录原流程调用，并模拟整段通过或后续失败。"""
+        tried.append(getattr(attempt, "_initial_q_seed", None))
+        if not baseline_passes:
+            raise SystemExit("IK fidelity threshold exceeded: frame 1")
+        return original
+
+    monkeypatch.setattr(replay, "_solve_episode_fixed", solve)
+    if baseline_passes:
+        assert replay.solve_episode(args) is original
+    else:
+        with pytest.raises(SystemExit, match="frame 1"):
+            replay.solve_episode(args)
+    assert tried == [None]
+
+
+@pytest.mark.parametrize("passing_candidate", [2, 7])
+def test_initial_recovery_requires_a_strict_trajectory_within_budget(monkeypatch, passing_candidate):
+    """只接收严格整段通过者，并在六次完整轨迹试跑后结束。"""
+    args = replay.build_parser(public=True).parse_args(["unused"])
+    args._recover_initial_pose = True
+    args.strict_ik = False  # 完整轨迹缓存先关闭严格验收。
+    candidates = [np.full(9, value) for value in range(1, 9)]
+    tried = []
+
+    def solve(attempt):
+        """模拟原首帧超差、候选整段超差和候选整段通过。"""
+        seed = getattr(attempt, "_initial_q_seed", None)
+        if seed is None:
+            assert not getattr(attempt, "_retry_tcp_substeps", False)
+            raise replay._InitialPoseFidelityError("original first-frame error", 16, candidates)
+        assert attempt.strict_ik and not attempt._recover_initial_pose and attempt._retry_tcp_substeps
+        value = int(seed[0])
+        tried.append(value)
+        if value != passing_candidate:
+            raise SystemExit("IK fidelity threshold exceeded: frame 1")
+        return {
+            "qpos": np.stack([seed, seed]), "right_pos_error_m": np.zeros(2),
+            "right_rot_error_deg": np.zeros(2),
+        }
+
+    monkeypatch.setattr(replay, "_solve_episode_fixed", solve)
+    if passing_candidate == 2:
+        rollout = replay.solve_episode(args)
+        assert rollout["qpos"][0, 0] == 2
+        assert json.loads(rollout["initial_pose_recovery_json"].item()) == {
+            "seeds_tried": 16, "feasible_start_poses": 8, "trajectory_attempts": 2,
+        }
+        assert tried == [1, 2]
+    else:
+        with pytest.raises(SystemExit, match="original first-frame error.*6 trajectory attempts"):
+            replay.solve_episode(args)
+        assert tried == list(range(1, 7))
+
+
 def test_nonfinite_source_and_cached_values_rejected(monkeypatch, tmp_path):
     """源姿态和缓存只要包含 NaN 就不能通过 TCP 验收。"""
     args, states, _, _ = _fixture_replay(monkeypatch, tmp_path)

@@ -15,6 +15,29 @@ GRIPPER_NORMALIZED_KEYS = (
 _SIDES = ("left", "right")
 _V2_NORMALIZED_KEYS = tuple(f"observation.gripper.{side}.normalized" for side in _SIDES)
 _FRAME_FIELDS = ("sample_time_ns", "sequence")
+MIN_CLIP_GRIPPER_EXCURSION = 0.10
+MIN_CLIP_GRIPPER_CYCLE_FRACTION = 0.90
+
+
+def gripper_cycle_amplitude(openings: np.ndarray) -> float:
+    """返回先闭合再张开的最大双向幅度，开度采用 [0, 1] 归一化值。"""
+    values = np.asarray(openings, dtype=np.float64)
+    if values.ndim != 1 or not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+        raise ValueError("需要一维有效归一化夹爪开度")
+    if len(values) < 3:
+        return 0.0
+    before = np.maximum.accumulate(values)
+    after = np.maximum.accumulate(values[::-1])[::-1]
+    return float(np.max(np.minimum(before, after) - values))
+
+
+def clip_retains_gripper_cycle(openings: np.ndarray, *, start: int, end: int) -> bool:
+    """以包含两端的源帧区间判断是否保留了源数据的主要夹爪开合。"""
+    if not 0 <= start <= end < len(openings):
+        raise ValueError("夹爪裁剪区间超出源帧范围")
+    original = gripper_cycle_amplitude(openings)
+    retained = gripper_cycle_amplitude(openings[start:end + 1])
+    return retained >= max(MIN_CLIP_GRIPPER_EXCURSION, original * MIN_CLIP_GRIPPER_CYCLE_FRACTION)
 
 
 def normalized_columns(metadata: Mapping[str, Any]) -> list[str]:

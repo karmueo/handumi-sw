@@ -48,7 +48,8 @@ from __future__ import annotations
 import json
 import math
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from handumi.dataset.gripper import clip_retains_gripper_cycle, read_normalized
 from handumi.dataset.jpeg import RIGHT_WRIST, jpeg_stats, read_episode_jpegs
 from handumi.dataset.tabular import column_values, row_scalar
 
@@ -162,6 +164,8 @@ class EpisodeResult:
     source_kind: int = 0
     gripper_normalized: np.ndarray | None = None
     action_gripper_normalized: np.ndarray | None = None
+    # 显式裁剪时记录源起始帧，源末帧对应最后一条动作标签。
+    source_start_frame_index: int | None = None
 
     def __post_init__(self) -> None:
         if self.source_episode_index < 0:
@@ -376,6 +380,10 @@ def _episode_parquet_row(
         "dataset_to_index": dataset_to_index,
     }
 
+    if ep.source_start_frame_index is not None:
+        row["source_start_frame_index"] = ep.source_start_frame_index
+        row["source_end_frame_index"] = ep.source_start_frame_index + episode_length
+
     for vk in video_keys:
         source_ref = source_video_refs.get(ep.source_episode_index, {}).get(vk)
         if source_ref is None:
@@ -575,6 +583,11 @@ def _load_existing_episode_results(root: Path) -> list[EpisodeResult]:
                     task=task_by_index.get(task_index, "task"),
                     calibration_id=calibration_id,
                     source_kind=source_kind,
+                    source_start_frame_index=(
+                        int(row["source_start_frame_index"])
+                        if pd.notna(row.get("source_start_frame_index"))
+                        else None
+                    ),
                 )
             )
     return sorted(results, key=lambda ep: ep.episode_index)
@@ -612,6 +625,7 @@ def write_dataset(
     chunks_size: int = CHUNKS_SIZE,
     resume: bool = False,
     skip_invalid_jpegs: bool = False,
+    image_jobs: int = 1,
 ) -> DatasetWriteResult:
     """将 IK 回合及对应的源图像写入 LeRobot v3，覆盖输出目录中同名文件。
 
@@ -620,6 +634,7 @@ def write_dataset(
     若 JPEG 回合全部失败，仅返回错误信息。输出写入异常由调用方处理。
     ``handumi_metadata`` 可通过回调按实际写入的回合生成附加元数据。
     ``fps`` 的单位为帧/秒，``chunks_size`` 为每个分片目录的最大文件数。
+    ``image_jobs`` 为并行读取 JPEG 及计算图像统计的回合数，数据仍按回合顺序写入。
     """
 
     output_root = Path(output_root)
@@ -640,6 +655,10 @@ def write_dataset(
     camera = source_features.get(RIGHT_WRIST, {})
     jpeg_feature = camera if camera.get("dtype") == "image" else None
     skip_invalid_jpegs = skip_invalid_jpegs and jpeg_feature is not None
+    if image_jobs < 1:
+        raise ValueError("image_jobs 必须大于零")
+    if jpeg_feature is None and any(ep.source_start_frame_index is not None for ep in episodes):
+        raise ValueError("带源帧裁剪的回合需要内嵌 JPEG")
     video_features: dict[str, Any] = {
         k: v
         for k, v in source_features.items()
@@ -675,28 +694,64 @@ def write_dataset(
     output_episode_indices: dict[int, int] = {}
     image_errors: dict[int, str] = {}
 
-    for ep in episodes:
+    def prepare_images(ep: EpisodeResult) -> tuple[list[bytes] | None, dict, Exception | None]:
+        """验证裁剪开合和 JPEG 数据，返回帧、图像统计或错误。"""
+        length = len(ep.states)
+        if jpeg_feature is None or not length:
+            return None, {}, None
+        try:
+            start = ep.source_start_frame_index
+            if start is not None:
+                from handumi.dataset.reader import load_local_episode_state_table
+
+                loaded = load_local_episode_state_table(
+                    source_root, ep.source_episode_index, source="observation.state",
+                )
+                if loaded is None:
+                    raise ValueError("无法读取裁剪回合的源夹爪开度")
+                metadata = loaded[0]["handumi"]
+                openings = read_normalized(loaded[2], metadata)
+                active_sides = metadata.get("active_sides", ["left", "right"])
+                if openings is None or not active_sides or not all(
+                    clip_retains_gripper_cycle(
+                        openings[:, ("left", "right").index(side)], start=start, end=start + length,
+                    )
+                    for side in active_sides
+                ):
+                    raise ValueError("裁剪片段须保留有效的闭合和重新张开")
+            offset = start or 0
+            jpegs = read_episode_jpegs(source_root, ep.source_episode_index)[offset:offset + length]
+            if len(jpegs) != length:
+                raise ValueError(f"源回合 {ep.source_episode_index} 的 JPEG 帧少于 IK 样本")
+            return jpegs, jpeg_stats(jpegs, jpeg_feature["shape"]), None
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            return None, {}, error
+
+    def prepared_episodes() -> Iterator[tuple[EpisodeResult, tuple[list[bytes] | None, dict, Exception | None]]]:
+        """每批最多同时保留 image_jobs 个回合的 JPEG，按输入顺序交付。"""
+        if image_jobs == 1 or jpeg_feature is None:
+            for ep in episodes:
+                yield ep, prepare_images(ep)
+            return
+        with ThreadPoolExecutor(max_workers=image_jobs) as pool:
+            for start in range(0, len(episodes), image_jobs):
+                batch = episodes[start:start + image_jobs]
+                yield from zip(batch, pool.map(prepare_images, batch), strict=True)
+
+    for ep, (jpegs, episode_image_stats, image_error) in prepared_episodes():
         T = len(ep.states)
         assert T == len(ep.actions), "states and actions must have the same length"
         if T == 0:
             continue
 
         requested_episode_index = ep.episode_index
-        jpegs = None
-        episode_image_stats: dict[str, np.ndarray] = {}
-        if jpeg_feature is not None:
-            try:
-                jpegs = read_episode_jpegs(source_root, ep.source_episode_index)[:T]
-                if len(jpegs) != T:
-                    raise ValueError(f"源回合 {ep.source_episode_index} 的 JPEG 帧少于 IK 样本")
-                episode_image_stats = jpeg_stats(jpegs, jpeg_feature["shape"])
-            except (OSError, ValueError, TypeError, KeyError) as error:
-                if not skip_invalid_jpegs:
-                    raise
-                image_errors[requested_episode_index] = str(error) or type(error).__name__
-                continue
-            if skip_invalid_jpegs:
-                ep = replace(ep, episode_index=len(written_episodes))
+        if image_error is not None:
+            if not skip_invalid_jpegs:
+                raise image_error
+            image_errors[requested_episode_index] = str(image_error) or type(image_error).__name__
+            continue
+        if skip_invalid_jpegs:
+            ep = replace(ep, episode_index=len(written_episodes))
 
         chunk_idx, file_idx = chunk_and_file(ep.episode_index, chunks_size)
         data_dir = output_root / "data" / f"chunk-{chunk_idx:03d}"

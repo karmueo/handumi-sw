@@ -959,6 +959,67 @@ class _PlacementContextReady(Exception):
     """首帧上下文已就绪，可以直接搜索仿真摆放。"""
 
 
+class _InitialPoseFidelityError(SystemExit):
+    """携带原首帧超差原因和已筛选的固定基座候选。"""
+
+    def __init__(
+        self, message: str, seeds_tried: int, candidates: list[np.ndarray], *,
+        minimized_max_error: bool = False,
+    ) -> None:
+        """记录恢复预算和满足首帧条件的关节分支。"""
+        super().__init__(message)
+        self.seeds_tried = seeds_tried
+        self.candidates = candidates
+        self.minimized_max_error = minimized_max_error
+
+
+def _solve_fixed_with_initial_recovery(args: argparse.Namespace) -> dict[str, np.ndarray]:
+    """仅在原首帧超差时尝试其他合格首帧，返回第一条通过整段验收的轨迹。"""
+    try:
+        return _solve_episode_fixed(args)
+    except _InitialPoseFidelityError as initial_failure:
+        from handumi.scripts.replay.initial_pose_recovery import MAX_TRAJECTORIES
+
+        details = {
+            "seeds_tried": initial_failure.seeds_tried,
+            "feasible_start_poses": len(initial_failure.candidates),
+            "trajectory_attempts": 0,
+        }
+        last_failure = None
+        for candidate in initial_failure.candidates[:MAX_TRAJECTORIES]:
+            details["trajectory_attempts"] += 1
+            trial = argparse.Namespace(**vars(args))
+            trial._recover_initial_pose = False
+            trial._initial_q_seed = candidate
+            # 普通多初值候选也可能在后续帧换支，失败时统一尝试 TCP 子步。
+            trial._retry_tcp_substeps = True
+            # 缓存求解默认关闭 strict。候选仍须在逐帧求解时严格验收，避免继续试跑超差轨迹。
+            trial.strict_ik = True
+            try:
+                rollout = _solve_episode_fixed(trial)
+            except SystemExit as exc:
+                last_failure = str(exc)
+                continue
+            # 逐帧碰撞重试可能调整首帧，按实际输出再检查首帧门槛。
+            position = rollout["right_pos_error_m"][0]
+            rotation = rollout["right_rot_error_deg"][0]
+            if position > args.initial_position_tolerance_m or rotation > args.max_ik_rotation_error_deg:
+                last_failure = f"First output frame: position={position * 1000:.2f}mm rotation={rotation:.2f}deg"
+                continue
+            if initial_failure.minimized_max_error:
+                details["minimized_max_error"] = True
+            rollout["initial_pose_recovery_json"] = np.asarray([json.dumps(details)])
+            return rollout
+
+        summary = (
+            f"First-frame recovery: {details['feasible_start_poses']}/{details['seeds_tried']} "
+            f"distinct start poses passed; {details['trajectory_attempts']} trajectory attempts."
+        )
+        if last_failure is not None:
+            summary += f" Last trajectory rejected: {last_failure}"
+        raise SystemExit(f"{initial_failure} {summary}") from None
+
+
 def solve_episode(args: argparse.Namespace) -> dict[str, np.ndarray]:
     """按配置选择固定摆放或逐段搜索，再执行完整轨迹求解。"""
     import contextlib
@@ -969,7 +1030,10 @@ def solve_episode(args: argparse.Namespace) -> dict[str, np.ndarray]:
     if policy == "dataset-xy-yaw" and getattr(args, "deployment_selection", None) is None:
         raise SystemExit("Dataset-wide base placement has not been resolved.")
     if args.retarget_mode != "absolute-tcp" or policy in {"fixed", "dataset-xy-yaw"}:
-        return _solve_episode_fixed(argparse.Namespace(**vars(args)))
+        fixed = argparse.Namespace(**vars(args))
+        if getattr(fixed, "_recover_initial_pose", False):
+            return _solve_fixed_with_initial_recovery(fixed)
+        return _solve_episode_fixed(fixed)
 
     attempt = argparse.Namespace(**vars(args))
     attempt._placement_context = {}
@@ -1507,12 +1571,25 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 )
             else:
                 guidance += " Raise --initial-position-tolerance-m for visualization if needed."
-            raise SystemExit(
+            message = (
                 f"{INITIAL_FIDELITY_FAILURE} frame {frame_indices[0]} maximum TCP "
                 f"position and rotation errors are {initial_max_position_error_m * 100:.2f} cm "
                 f"and {initial_max_rotation_error_deg:.2f} deg after {initial_solve_count} IK iterations "
                 f"(required: {limits}). {guidance}"
             )
+            if getattr(args, "_recover_initial_pose", False) and robot_tcp is not None:
+                from handumi.scripts.replay.initial_pose_recovery import find_start_poses
+
+                report(args, "搜索首帧关节分支")
+                seeds_tried, candidates, minimized_max_error = find_start_poses(
+                    runtime, initial_solver, collision_checker, robot_tcp, first_right_target, q,
+                    position_limit_m=args.initial_position_tolerance_m,
+                    rotation_limit_deg=args.max_ik_rotation_error_deg,
+                )
+                raise _InitialPoseFidelityError(
+                    message, seeds_tried, candidates, minimized_max_error=minimized_max_error,
+                )
+            raise SystemExit(message)
 
     start = time.perf_counter()
     for selected_index, frame_index in enumerate(frame_indices):
@@ -1674,17 +1751,36 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 )
                 return candidate
 
-            q = retry_checked_candidate(
-                solver=solver, checker=collision_checker, previous=previous_q,
-                candidate=q, left_pose=(retry_left[:3], retry_left[3:7]),
-                right_pose=(retry_right[:3], retry_right[3:7]),
-                assess=assess_candidate, frame=int(frame_index),
-                check_motion=selected_index > 0,
-                strict_fidelity=args.strict_ik or getattr(args, "_placement_require_fidelity", False),
-                candidate_transform=(
-                    preserve_gripper_opening if gripper_openings is not None else None
-                ),
-            )
+            try:
+                q = retry_checked_candidate(
+                    solver=solver, checker=collision_checker, previous=previous_q,
+                    candidate=q, left_pose=(retry_left[:3], retry_left[3:7]),
+                    right_pose=(retry_right[:3], retry_right[3:7]),
+                    assess=assess_candidate, frame=int(frame_index),
+                    check_motion=selected_index > 0,
+                    strict_fidelity=args.strict_ik or getattr(args, "_placement_require_fidelity", False),
+                    candidate_transform=(
+                        preserve_gripper_opening if gripper_openings is not None else None
+                    ),
+                )
+            except SystemExit:
+                if not (selected_index > 0 and robot_tcp is not None and getattr(args, "_retry_tcp_substeps", False)):
+                    raise
+                from handumi.scripts.replay.initial_pose_recovery import continue_tcp_step
+
+                candidate = preserve_gripper_opening(
+                    continue_tcp_step(solver, robot_tcp, previous_q, retry_right)
+                )
+                # 只检查会真正写入的相邻帧，求解器的中间姿态不进入数据集。
+                if (
+                    not np.isfinite(candidate).all()
+                    or (cfg.max_joint_delta is not None
+                        and np.max(np.abs(candidate - previous_q)) > cfg.max_joint_delta + 1e-6)
+                    or assess_candidate(candidate) is not None
+                    or not collision_checker.check_segment(previous_q, candidate).safe
+                ):
+                    raise
+                q = candidate
         if robot_tcp is not None:
             _require_finite_frame(frame_index, "output joint", q)
         if episode_relative or (validate_candidate_with_retry and args.robot == "rm75b" and robot_tcp is not None):

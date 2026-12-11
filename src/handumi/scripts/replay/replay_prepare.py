@@ -91,6 +91,7 @@ _SETTING_KEYS = (
     "max_frames",
     "stride",
     "raw_controller_debug",
+    "_recover_initial_pose",
 )
 _REQUIRED_ARRAYS = (
     "qpos",
@@ -259,6 +260,7 @@ def episode_identity(
         "retargeting/base_placement.py",
         "retargeting/dataset_placement.py",
         "scripts/replay/replay_in_sim.py",
+        "scripts/replay/initial_pose_recovery.py",
         "scripts/replay/replay_prepare.py",
         "scripts/replay/replay_dataset_placement.py",
         "scripts/replay/replay_placement_cache.py",

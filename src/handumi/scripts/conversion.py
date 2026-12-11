@@ -212,8 +212,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     parser.add_argument(
         "--jobs",
         type=_positive_jobs,
-        default=8,
-        help="Maximum processes solving episodes at once (default: 8); "
+        default=12,
+        help="Maximum episodes solved in parallel (default: 12); "
         "limited by available CPUs and uncached episodes. 1 solves in order.",
     )
     parser.add_argument(
@@ -730,6 +730,15 @@ def _replay_args_for_episode(
     replay_args.table_clearance_warning_m = args.table_clearance_warning_m
     replay_args.strict_ik = not getattr(args, "debug", False)
     replay_args.report_ik_fidelity_warning = replay_args.strict_ik
+    if (
+        replay_args.strict_ik
+        and args.embodiment == "rm75b"
+        and args.retarget_mode == "absolute-tcp"
+        and args.base_placement == "fixed"
+        and args.start_reference == "absolute"
+        and args.approach_seconds == 0.0
+    ):
+        replay_args._recover_initial_pose = True
     replay_args.cache_dir = getattr(args, "cache_dir", None)
     replay_args.no_cache = args.no_solve_cache
     replay_args.refresh_cache = getattr(args, "refresh_cache", False)
@@ -896,6 +905,7 @@ def process_episode(
         )
     runtime = getattr(args, "_runtime", None) or load_embodiment(args.embodiment)
     joint_array = _canonical_command_states_from_rollout(rollout, runtime=runtime)
+    initial_pose_recovery = rollout.get("initial_pose_recovery_json")
     args.ik_reports.append(
         {
             "source_episode_index": source_episode_index,
@@ -929,6 +939,10 @@ def process_episode(
                 rollout["initial_solve_iterations"][0]
             ),
             "gripper_source": str(rollout["gripper_source"][0]),
+            **(
+                {"initial_pose_recovery": json.loads(initial_pose_recovery.item())}
+                if initial_pose_recovery is not None else {}
+            ),
             **{
                 key: rollout[key].tolist()
                 for key in ("joint_smoothing_accepted_frames", "joint_smoothing_rejected_frames")
@@ -1461,6 +1475,7 @@ def _write_conversion(
         fps=int(source_info.get("fps", 30)),
         handumi_metadata=metadata_for_written_episodes,
         skip_invalid_jpegs=True,
+        image_jobs=min(getattr(args, "jobs", None) or 1, 4),
     )
     if not written.output_episode_indices:
         return written

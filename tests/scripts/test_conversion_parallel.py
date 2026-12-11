@@ -19,7 +19,7 @@ from handumi.scripts.replay import replay_prepare
 def test_jobs_parser_defaults_overrides_and_rejects_invalid_values() -> None:
     """默认八并发，显式参数和无效值在解析时生效。"""
     parser = conversion.build_parser()
-    assert parser.parse_args(["dataset", "--robot", "rm75b"]).jobs == 8
+    assert parser.parse_args(["dataset", "--robot", "rm75b"]).jobs == 12
     assert parser.parse_args(["dataset", "--robot", "rm75b", "--jobs", "1"]).jobs == 1
     assert parser.parse_args(["dataset", "--robot", "rm75b", "--jobs", "12"]).jobs == 12
     for value in ("0", "-2", "abc"):

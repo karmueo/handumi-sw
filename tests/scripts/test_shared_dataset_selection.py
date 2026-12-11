@@ -108,10 +108,10 @@ def test_absent_or_invalid_shared_layout(shared_root):
 
 
 @pytest.mark.parametrize("convert_tolerance", [None, "0.005"])
-def test_local_entrypoints_share_cache_with_matching_ik_thresholds(
+def test_local_entrypoints_separate_cache_by_ik_policy_and_thresholds(
     shared_root, monkeypatch, convert_tolerance,
 ):
-    """回放和转换在标定、起点及误差阈值一致时复用逐段缓存。"""
+    """仅当首帧补救策略及误差阈值均匹配时复用逐段缓存。"""
     from handumi.calibration import robot_tcp
     from handumi.robots import registry
 
@@ -154,4 +154,9 @@ def test_local_entrypoints_share_cache_with_matching_ik_thresholds(
     replay_identity = replay_prepare.episode_identity(default, loaded)
     conversion_args = conversion._replay_args_for_episode(converted, 0)
     convert_identity = replay_prepare.episode_identity(conversion_args, loaded)
-    assert (replay_identity == convert_identity) is (convert_tolerance is not None)
+    assert conversion_args._recover_initial_pose
+    assert replay_identity != convert_identity
+
+    del conversion_args._recover_initial_pose
+    same_policy = replay_prepare.episode_identity(conversion_args, loaded)
+    assert (replay_identity == same_policy) is (convert_tolerance is not None)
