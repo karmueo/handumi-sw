@@ -137,22 +137,11 @@ def _raw_only_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class EpisodeResult:
-    """IK-solved data for one episode.
+    """一个输出回合的关节数据及其源媒体定位。
 
-    Attributes
-    ----------
-    episode_index:
-        Original episode index (used to locate the source video files).
-    states:
-        Joint angles at time *t*, shape ``(T, N_joints)`` float32.
-        Already has the last frame removed (T = source_frames - 1).
-    actions:
-        Joint angles at time *t+1*, shape ``(T, N_joints)`` float32.
-    task:
-        Natural-language task description for this episode.
-    source_episode_index:
-        Episode index in the *source* dataset.  Defaults to ``episode_index``
-        when the output dataset preserves the original numbering.
+    ``states`` 和 ``actions`` 按帧配对，分别表示当前状态和下一帧动作。
+    ``source_episode_index`` 默认与输出回合编号相同。
+    ``source_start_frame_index`` 是裁剪后第一条观测在源回合中的零基行号。
     """
 
     episode_index: int
@@ -168,8 +157,11 @@ class EpisodeResult:
     source_start_frame_index: int | None = None
 
     def __post_init__(self) -> None:
+        """补全源回合号并检查源帧偏移。"""
         if self.source_episode_index < 0:
             self.source_episode_index = self.episode_index
+        if self.source_start_frame_index is not None and self.source_start_frame_index < 0:
+            raise ValueError("source_start_frame_index must be non-negative")
 
 
 @dataclass(frozen=True)
@@ -364,14 +356,16 @@ def _episode_parquet_row(
     source_video_refs: dict[int, dict[str, dict[str, float | int]]],
     chunks_size: int = CHUNKS_SIZE,
 ) -> dict[str, Any]:
-    """Build one row for the episodes meta parquet."""
+    """构造单个回合的索引及裁剪后的源媒体时间范围。"""
 
     chunk_idx, file_idx = chunk_and_file(ep.episode_index, chunks_size)
     meta_chunk_idx, meta_file_idx = chunk_and_file(ep.episode_index, chunks_size)
+    source_frame_start = ep.source_start_frame_index or 0
 
     row: dict[str, Any] = {
         "episode_index": ep.episode_index,
         "source_episode_index": ep.source_episode_index,
+        "source_frame_start": source_frame_start,
         "tasks": [ep.task],
         "length": episode_length,
         "data/chunk_index": chunk_idx,
@@ -388,12 +382,12 @@ def _episode_parquet_row(
         source_ref = source_video_refs.get(ep.source_episode_index, {}).get(vk)
         if source_ref is None:
             src_chunk, src_file = chunk_and_file(ep.source_episode_index, chunks_size)
-            from_ts = 0.0
-            to_ts = float(episode_length) / fps
+            from_ts = float(source_frame_start) / fps
+            to_ts = float(source_frame_start + episode_length) / fps
         else:
             src_chunk = int(source_ref["chunk_index"])
             src_file = int(source_ref["file_index"])
-            from_ts = float(source_ref["from_timestamp"])
+            from_ts = float(source_ref["from_timestamp"]) + source_frame_start / fps
             to_ts = min(
                 float(source_ref["to_timestamp"]),
                 from_ts + float(episode_length) / fps,
@@ -533,7 +527,7 @@ def _copy_video_files(
 
 
 def _load_existing_episode_results(root: Path) -> list[EpisodeResult]:
-    """Load already-written vector episodes for ``--resume`` workflows."""
+    """加载已写入的关节回合及其源帧偏移，供恢复写入使用。"""
 
     root = Path(root)
     episodes_dir = root / "meta" / "episodes"
@@ -586,7 +580,7 @@ def _load_existing_episode_results(root: Path) -> list[EpisodeResult]:
                     source_start_frame_index=(
                         int(row["source_start_frame_index"])
                         if pd.notna(row.get("source_start_frame_index"))
-                        else None
+                        else int(row_scalar(row, "source_frame_start", 0)) or None
                     ),
                 )
             )
@@ -966,16 +960,14 @@ def write_dataset(
     )
 
     print(
-        f"Dataset written to {output_root}\n"
-        f"  Episodes: {total_episodes}  Frames: {total_frames}  "
-        f"Tasks: {total_tasks}  Video keys: {len(video_keys)}  "
-        f"Video files copied: {copied_videos}"
+        f"数据集已写入 {output_root}\n"
+        f"  回合 {total_episodes}，帧 {total_frames}，任务 {total_tasks}，"
+        f"视频字段 {len(video_keys)}，已复制视频文件 {copied_videos}"
     )
     if missing_videos:
         print(
-            f"  WARNING: {missing_videos} video file(s) missing in source. "
-            "Reload the source dataset with handumi.dataset.open_dataset "
-            "(videos are always downloaded).",
+            f"  警告：源数据缺少 {missing_videos} 个视频文件。"
+            "请用 handumi.dataset.open_dataset 重新加载源数据以下载视频。",
             flush=True,
         )
     return result

@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from handumi.config import SIDES, dataset_active_sides
 from handumi.dataset.gripper import clip_retains_gripper_cycle
 from handumi.dataset.jpeg import RIGHT_WRIST
 from handumi.dataset.raw import RIGHT_POSE_SLICE
@@ -25,6 +26,7 @@ FRAME_FAILURE_PREFIXES = (
 )
 RECOVERABLE_FAILURE_PREFIXES = (
     INITIAL_FIDELITY_FAILURE, *FRAME_FAILURE_PREFIXES, "首个保留帧的 TCP 超差",
+    "IK endpoint crop rejected:", "IK fidelity threshold exceeded;",
 )
 
 
@@ -95,8 +97,10 @@ def solve_contiguous_trajectory(
     loaded: tuple,
     solve: Callable[[argparse.Namespace, Callable], dict[str, np.ndarray]],
     solve_fixed: Callable[[argparse.Namespace], dict[str, np.ndarray]],
+    *,
+    recover_endpoints: Callable[[argparse.Namespace], dict[str, np.ndarray]] | None = None,
 ) -> dict[str, np.ndarray]:
-    """先严格求解完整回合，失败后搜索连续片段并验收保留段。"""
+    """优先严格求解整段，失败后尝试修复首尾，再搜索可保留的连续片段。"""
     states, _, source_info, openings = loaded
     context: dict[str, Any] = {}
     failed_frames: list[int] = []
@@ -142,6 +146,26 @@ def solve_contiguous_trajectory(
         full_failure = str(error)
     if openings is None:
         raise SystemExit(f"无法裁剪缺少录制夹爪开度的回合。整段失败原因：{full_failure}")
+
+    if recover_endpoints is not None:
+        trial = argparse.Namespace(**vars(args))
+        trial._episode_loaded = loaded
+        trial._recover_initial_pose = False  # 整段求解已试过常规首帧恢复。
+        trial.start_frame = 0
+        trial.max_frames = len(states)
+        trial.strict_ik = True  # 缓存首次求解会关闭外层 strict 开关。
+        try:
+            rollout = recover_endpoints(trial)
+        except SystemExit as error:
+            if not str(error).startswith(RECOVERABLE_FAILURE_PREFIXES):
+                raise
+        else:
+            frames = rollout["frame_indices"]
+            if len(frames) == len(states) or all(
+                clip_retains_gripper_cycle(openings[:, SIDES.index(side)], start=int(frames[0]), end=int(frames[-1]))
+                for side in dataset_active_sides(source_info.get("handumi", {}))
+            ):
+                return rollout
 
     report(args, "搜索保留夹爪开合的连续片段")
     lower_bounds = _position_lower_bounds(context, args.max_ik_rotation_error_deg)

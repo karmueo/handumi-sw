@@ -74,8 +74,21 @@ from handumi.robots.kinematics import (
 )
 from handumi.robots.registry import EMBODIMENT_NAMES, load_embodiment, load_robot_config
 from handumi.robots.utils import pose7_to_mat, pose_inv, pose_mul
+from handumi.scripts.replay.endpoint_crop import (
+    ENDPOINT_IK_MAX_ITERATIONS,
+    ENDPOINT_IK_ROUNDS,
+    EndpointPose,
+    find_crop_end,
+    find_crop_start,
+    gripper_motion_bounds,
+    solve_endpoint,
+)
 from handumi.scripts.replay.ik_debug import INITIAL_FIDELITY_FAILURE
-from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOTS, check_local_tcp_input
+from handumi.scripts.replay.local_tcp import (
+    LOCAL_TCP_DEFAULTS,
+    LOCAL_TCP_ROBOTS,
+    check_local_tcp_input,
+)
 from handumi.scripts.replay.replay_progress import report
 
 DEFAULT_OUT_DIR = Path("outputs/replay_in_sim")
@@ -1022,6 +1035,41 @@ def _solve_fixed_with_initial_recovery(args: argparse.Namespace, solve_fixed=Non
         raise SystemExit(f"{initial_failure} {summary}") from None
 
 
+def _solve_fixed_with_endpoint_crop(args: argparse.Namespace) -> dict[str, np.ndarray]:
+    """保留原流程通过的整段，发现端点超差时再试保留夹爪动作的连续子段。"""
+    trial = argparse.Namespace(**vars(args))
+    # 允许读取安全关节轨迹的逐帧误差，以确定是否确实存在端点超差。
+    trial.strict_ik = False
+    trial.report_ik_fidelity_warning = False
+    try:
+        solve = (
+            _solve_fixed_with_initial_recovery
+            if getattr(trial, "_recover_initial_pose", False)
+            else _solve_episode_fixed
+        )
+        rollout = solve(trial)
+    except SystemExit as exc:
+        if not str(exc).startswith(INITIAL_FIDELITY_FAILURE):
+            raise
+    else:
+        endpoints = [0, -1]
+        position = rollout["right_pos_error_m"][endpoints]
+        rotation = rollout["right_rot_error_deg"][endpoints]
+        valid = (position <= args.max_ik_position_error_m) & (rotation <= args.max_ik_rotation_error_deg)
+        valid[0] &= position[0] <= args.initial_position_tolerance_m
+        if valid.all():
+            from handumi.scripts.replay.replay_prepare import _strict_gate
+
+            _strict_gate(args, rollout)
+            return rollout
+        if valid[0]:
+            trial._qualified_start_rollout = rollout
+
+    trial._endpoint_crop_trial = True
+    trial._recover_initial_pose = False
+    return _solve_episode_fixed(trial)
+
+
 def solve_episode(args: argparse.Namespace) -> dict[str, np.ndarray]:
     """按配置选择固定摆放或逐段搜索，再执行完整轨迹求解。"""
     import contextlib
@@ -1034,12 +1082,23 @@ def solve_episode(args: argparse.Namespace) -> dict[str, np.ndarray]:
     if args.retarget_mode != "absolute-tcp" or policy in {"fixed", "dataset-xy-yaw"}:
         fixed = argparse.Namespace(**vars(args))
         if getattr(fixed, "_recover_contiguous_trajectory", False):
-            from handumi.scripts.replay.rm75b_trajectory_recovery import solve_contiguous_trajectory
+            from handumi.scripts.replay.rm75b_trajectory_recovery import (
+                solve_contiguous_trajectory,
+            )
 
             loaded = getattr(fixed, "_episode_loaded", None)
             if loaded is None:
                 loaded = load_episode_states(fixed)
-            return solve_contiguous_trajectory(fixed, loaded, _solve_fixed_with_initial_recovery, _solve_episode_fixed)
+            recover_endpoints = (
+                _solve_fixed_with_endpoint_crop
+                if getattr(fixed, "_crop_failed_ik_endpoints", False) else None
+            )
+            return solve_contiguous_trajectory(
+                fixed, loaded, _solve_fixed_with_initial_recovery, _solve_episode_fixed,
+                recover_endpoints=recover_endpoints,
+            )
+        if getattr(fixed, "_crop_failed_ik_endpoints", False):
+            return _solve_fixed_with_endpoint_crop(fixed)
         if getattr(fixed, "_recover_initial_pose", False):
             return _solve_fixed_with_initial_recovery(fixed)
         return _solve_episode_fixed(fixed)
@@ -1239,14 +1298,15 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     if runtime.config.replay_gripper_mode == "physical-width":
         from handumi.dataset.gripper import require_physical_width
         require_physical_width(source_metadata)
+    gripper_max_width_m = (
+        runtime.config.gripper_max_width_m
+        if args.gripper_max_width_m is None
+        else args.gripper_max_width_m
+    )
     gripper_openings, gripper_source = _resolve_gripper_openings(
         states,
         recorded_gripper_openings,
-        max_width_m=(
-            runtime.config.gripper_max_width_m
-            if args.gripper_max_width_m is None
-            else args.gripper_max_width_m
-        ),
+        max_width_m=gripper_max_width_m,
         mode=runtime.config.replay_gripper_mode,
     )
     if args.raw_controller_debug:
@@ -1386,6 +1446,9 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
     initial_fidelity_exceeded = False
     initial_max_position_error_m = 0.0
     initial_max_rotation_error_deg = 0.0
+    crop_endpoints = getattr(args, "_endpoint_crop_trial", False)
+    qualified_start = None
+    crop_metadata = {}
     if retarget_mode == "anchored":
         anchors = retarget_anchors_from_raw_state(
             states_for_retarget[frame_indices[0]],
@@ -1505,7 +1568,51 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             home_from_start = pose_mul(home_right_ee, pose_inv(first_right_ee))
             target_robot_from_table = pose_mul(home_from_start, robot_from_table)
 
-    if robot_from_table is not None and not episode_relative:
+    if crop_endpoints:
+        initial_position_limit_m = min(args.initial_position_tolerance_m, args.max_ik_position_error_m)
+        gripper_bounds = gripper_motion_bounds(
+            gripper_openings, (1,), epsilon=args._gripper_motion_epsilon_m / gripper_max_width_m,
+        )
+        endpoint_solver = runtime.solver_cls(
+            config=replace(cfg, max_joint_delta=None, max_iterations=ENDPOINT_IK_MAX_ITERATIONS),
+            locked_joint_indices=locked_joint_indices,
+        )
+        if collision_checker is not None:
+            endpoint_solver.robot_collision = collision_checker.model
+        qualified_start = getattr(args, "_qualified_start_rollout", None)
+        if qualified_start is not None:
+            # 仅修补结尾时沿用通过验收的首帧，保持前段关节分支。
+            q = qualified_start["qpos"][0].copy()
+            initial_solve_count = int(qualified_start["initial_solve_iterations"].item())
+        else:
+            first_limit = frame_indices[0] if gripper_bounds is None else gripper_bounds[0]
+            report(args, "从回合开头查找合格首帧")
+            seed = q.copy()
+            workers = getattr(args, "_endpoint_workers", None)
+
+            def solve_start(frame: int) -> EndpointPose | None:
+                """从相同初值验证一个候选，隔离并行碰撞检查的可变缓存。"""
+                _, target_tcp = absolute_table_robot_target_pose7(states_for_retarget[frame], robot_from_table)
+                opening = None if gripper_openings is None else gripper_openings[frame]
+                checker = collision_checker
+                if workers is not None and checker is not None:
+                    checker = checker.clone()
+                return solve_endpoint(
+                    runtime, endpoint_solver, checker, robot_tcp, target_tcp, seed, opening,
+                    position_limit_m=initial_position_limit_m,
+                    rotation_limit_deg=args.max_ik_rotation_error_deg,
+                )
+
+            start, pose = find_crop_start(
+                frame_indices,
+                solve_start,
+                latest_start_frame=first_limit,
+                workers=workers,
+            )
+            q = pose.qpos
+            initial_solve_count = ENDPOINT_IK_ROUNDS
+            frame_indices = frame_indices[start:]
+    elif robot_from_table is not None and not episode_relative:
         initial_solver = runtime.solver_cls(
             config=replace(cfg, max_joint_delta=None),
             locked_joint_indices=locked_joint_indices,
@@ -1601,7 +1708,18 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             raise SystemExit(message)
 
     start = time.perf_counter()
-    for selected_index, frame_index in enumerate(frame_indices):
+    frames_to_solve = frame_indices
+    if qualified_start is not None:
+        # 首帧及后续候选均已用相同初值逐帧验收，尾部修复只替换列表元素。
+        qs = list(qualified_start["qpos"])
+        raw_left_gt = list(qualified_start["raw_left_pose7_ground_truth"])
+        raw_right_gt = list(qualified_start["raw_right_pose7_ground_truth"])
+        left_targets = list(qualified_start["target_left_pose7_robot_world"])
+        right_targets = list(qualified_start["target_right_pose7_robot_world"])
+        left_achieved = list(qualified_start["achieved_left_pose7_robot_world"])
+        right_achieved = list(qualified_start["achieved_right_pose7_robot_world"])
+        frames_to_solve = []
+    for selected_index, frame_index in enumerate(frames_to_solve):
         episode_home_frame = episode_relative and selected_index == 0
         placement_score = getattr(args, "_placement_score", None)
         if placement_score is not None:
@@ -1884,6 +2002,56 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         right_targets.append(right_pose7)
         left_achieved.append(fk_left_pose7)
         right_achieved.append(fk_right_pose7)
+    if crop_endpoints:
+        terminal_errors = pose_error_arrays(left_targets, right_targets, left_achieved, right_achieved)
+        # 逐帧验收可能调整首帧关节，诊断和门槛均以最终输出为准。
+        initial_max_position_error_m = float(terminal_errors["right_pos_error_m"][0])
+        initial_max_rotation_error_deg = float(terminal_errors["right_rot_error_deg"][0])
+        if not (
+            initial_max_position_error_m <= initial_position_limit_m
+            and initial_max_rotation_error_deg <= args.max_ik_rotation_error_deg
+        ):
+            raise SystemExit(
+                f"{INITIAL_FIDELITY_FAILURE} first retained frame {frame_indices[0]} "
+                f"position={initial_max_position_error_m * 1000:.2f}mm "
+                f"rotation={initial_max_rotation_error_deg:.2f}deg"
+            )
+        valid = (
+            (terminal_errors["right_pos_error_m"] <= args.max_ik_position_error_m)
+            & (terminal_errors["right_rot_error_deg"] <= args.max_ik_rotation_error_deg)
+        )
+        end_limit = frame_indices[-1] if gripper_bounds is None else gripper_bounds[1]
+
+        def retry_end(end: int) -> EndpointPose | None:
+            """从末帧现有关节解重试，并检查与前帧之间的关节步长和碰撞。"""
+            frame = frame_indices[end]
+            opening = None if gripper_openings is None else gripper_openings[frame]
+            return solve_endpoint(
+                runtime, endpoint_solver, collision_checker, robot_tcp,
+                right_targets[end], qs[end], opening,
+                position_limit_m=args.max_ik_position_error_m,
+                rotation_limit_deg=args.max_ik_rotation_error_deg,
+                previous=qs[end - 1], max_joint_delta=cfg.max_joint_delta,
+            )
+
+        end, replacement = find_crop_end(
+            frame_indices, valid, retry_end, earliest_end_frame=end_limit,
+        )
+        if replacement is not None:
+            qs[end] = replacement.qpos
+            right_achieved[end] = replacement.tcp
+        kept = slice(0, end + 1)
+        frame_indices, qs = frame_indices[kept], qs[kept]
+        raw_left_gt, raw_right_gt = raw_left_gt[kept], raw_right_gt[kept]
+        left_targets, right_targets = left_targets[kept], right_targets[kept]
+        left_achieved, right_achieved = left_achieved[kept], right_achieved[kept]
+        crop_metadata["endpoint_crop_json"] = np.asarray([json.dumps({
+            "source_start_frame_index": frame_indices[0],
+            "source_end_frame_index": frame_indices[-1],
+            "gripper_motion_frames": gripper_bounds,
+            "ik_rounds": ENDPOINT_IK_ROUNDS,
+            "max_solver_iterations": ENDPOINT_IK_MAX_ITERATIONS,
+        })])
     report(args, "逐帧求解", current=len(frame_indices), total=len(frame_indices),
            candidate=getattr(args, "_placement_candidate", None))
     elapsed = time.perf_counter() - start
@@ -1984,7 +2152,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             f"rotation {all_rot_err.max():.2f}deg > "
             f"{args.max_ik_rotation_error_deg:.2f}deg"
         )
-    if violations and (args.strict_ik or getattr(args, "report_ik_fidelity_warning", True)):
+    if violations and (crop_endpoints or args.strict_ik or getattr(args, "report_ik_fidelity_warning", True)):
         message = "IK fidelity threshold exceeded: " + "; ".join(violations)
         if robot_tcp is not None:
             frame_errors = []
@@ -1994,7 +2162,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                 if pos > args.max_ik_position_error_m or rot > args.max_ik_rotation_error_deg:
                     frame_errors.append(f"{frame}: {pos * 1000:.2f}mm/{rot:.2f}deg")
             message += "; frames (position/rotation): " + ", ".join(frame_errors)
-        if args.strict_ik:
+        if crop_endpoints or args.strict_ik:
             raise SystemExit(message)
         print(f"[replay] warning: {message}")
     if collision_checker is not None:
@@ -2019,6 +2187,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         collision_summary = {}
     return {
         "qpos": np.asarray(qs, dtype=np.float32),
+        **crop_metadata,
         **collision_summary,
         # Render-only lead-in; kept out of qpos so every per-frame array stays
         # index-aligned with the solved episode.

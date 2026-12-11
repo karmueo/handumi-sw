@@ -93,6 +93,8 @@ _SETTING_KEYS = (
     "raw_controller_debug",
     "_recover_initial_pose",
     "_recover_contiguous_trajectory",
+    "_crop_failed_ik_endpoints",
+    "_gripper_motion_epsilon_m",
 )
 _REQUIRED_ARRAYS = (
     "qpos",
@@ -261,6 +263,7 @@ def episode_identity(
         "retargeting/handumi_to_robot.py",
         "retargeting/base_placement.py",
         "retargeting/dataset_placement.py",
+        "scripts/replay/endpoint_crop.py",
         "scripts/replay/replay_in_sim.py",
         "scripts/replay/initial_pose_recovery.py",
         "scripts/replay/rm75b_trajectory_recovery.py",

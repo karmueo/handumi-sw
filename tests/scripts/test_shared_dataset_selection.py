@@ -111,7 +111,7 @@ def test_absent_or_invalid_shared_layout(shared_root):
 def test_local_entrypoints_separate_cache_by_ik_policy_and_thresholds(
     shared_root, monkeypatch, convert_tolerance,
 ):
-    """只有 IK 恢复策略及误差阈值均匹配时才复用逐段缓存。"""
+    """仅当首帧补救、首尾裁剪及误差阈值均匹配时复用逐段缓存。"""
     from handumi.calibration import robot_tcp
     from handumi.robots import registry
 
@@ -156,10 +156,14 @@ def test_local_entrypoints_separate_cache_by_ik_policy_and_thresholds(
     convert_identity = replay_prepare.episode_identity(conversion_args, loaded)
     assert conversion_args._recover_initial_pose
     assert conversion_args._recover_contiguous_trajectory
+    assert conversion_args._crop_failed_ik_endpoints
     assert replay_identity != convert_identity
 
     del conversion_args._recover_initial_pose
     assert replay_identity != replay_prepare.episode_identity(conversion_args, loaded)
     del conversion_args._recover_contiguous_trajectory
+    assert replay_identity != replay_prepare.episode_identity(conversion_args, loaded)
+    del conversion_args._crop_failed_ik_endpoints
+    del conversion_args._gripper_motion_epsilon_m
     same_policy = replay_prepare.episode_identity(conversion_args, loaded)
     assert (replay_identity == same_policy) is (convert_tolerance is not None)

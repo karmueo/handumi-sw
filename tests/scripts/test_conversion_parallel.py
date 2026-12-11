@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import os
 import threading
-import time
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from rich.progress import Progress
 
 from handumi.dataset import parallel
 from handumi.scripts import conversion
@@ -17,7 +16,7 @@ from handumi.scripts.replay import replay_prepare
 
 
 def test_jobs_parser_defaults_overrides_and_rejects_invalid_values() -> None:
-    """默认八并发，显式参数和无效值在解析时生效。"""
+    """默认十二并发，显式参数和无效值在解析时生效。"""
     parser = conversion.build_parser()
     assert parser.parse_args(["dataset", "--robot", "rm75b"]).jobs == 12
     assert parser.parse_args(["dataset", "--robot", "rm75b", "--jobs", "1"]).jobs == 1
@@ -81,6 +80,15 @@ def test_thread_pool_presolve_preserves_order_isolates_stdout_and_continues_afte
     )
     seen_threads: set[int] = set()
     lock = threading.Lock()
+    progress_advanced = threading.Event()
+    advance = Progress.advance
+
+    def observe_progress(display, task, *args, **kwargs):
+        """记录进度已经刷新，允许队列中的第一个慢回合结束。"""
+        progress_advanced.set()
+        advance(display, task, *args, **kwargs)
+
+    monkeypatch.setattr(Progress, "advance", observe_progress)
 
     def solve(replay_args):
         """模拟乱序耗时、独立 stdout 打印与局部异常/确定性失败。"""
@@ -89,7 +97,7 @@ def test_thread_pool_presolve_preserves_order_isolates_stdout_and_continues_afte
             seen_threads.add(threading.get_ident())
         print(f"noisy worker log episode={episode}")
         if episode == 3:
-            time.sleep(0.08)
+            assert progress_advanced.wait(timeout=5), "进度不能等待首个慢回合完成"
         if episode == 1:
             raise ValueError("invalid segment")
         if episode == 4:
@@ -105,14 +113,14 @@ def test_thread_pool_presolve_preserves_order_isolates_stdout_and_continues_afte
 
     monkeypatch.setattr(replay_prepare, "prepare_episode", solve)
     result = conversion.presolve_episodes(args, [3, 1, 2, 4], jobs=4)
-    out = capsys.readouterr().out
-    assert "4 episodes across 4 workers" in out
-    assert "noisy worker log" not in out
+    captured = capsys.readouterr()
+    assert "使用 4 个线程预求解" in captured.out
+    assert "noisy worker log" not in captured.out
+    assert "已完成 4/4 个回合" in captured.err
     assert list(result) == [3, 2]
     np.testing.assert_array_equal(result[3]["qpos"], [[17, 3]])
     np.testing.assert_array_equal(result[2]["qpos"], [[17, 2]])
     assert len(seen_threads) >= 2
-    assert os.getpid() == os.getpid()
     assert args._presolve_failures == {4: "deterministic failure"}
 
 
@@ -156,7 +164,10 @@ def test_presolve_mixed_cache_and_in_memory_reuse(monkeypatch, capsys) -> None:
     assert list(args.presolved) == [3]
     assert args._cached_rollouts == {2: cached_ep2}
     assert args._presolve_failures == {1: "ik failed"}
-    assert "2 episodes across 2 workers" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "使用 2 个线程预求解" in captured.out
+    assert "缓存已处理 1 个" in captured.out
+    assert "已完成 3/3 个回合" in captured.err
 
     # 主循环消费时不得再次读取磁盘缓存或调用 prepare_episode。
     monkeypatch.setattr(
@@ -237,8 +248,61 @@ def test_probe_cached_solve_skips_known_failures_without_resolving(monkeypatch, 
     assert args.presolved == {}
     assert args._cached_rollouts == {0: ok_rollout}
     assert args._presolve_failures == {1: "IK fidelity threshold exceeded: frame 114"}
-    assert "0 episodes; no worker pool needed" in capsys.readouterr().out
+    assert "预求解已完成 2/2 个回合，无需启动求解线程" in capsys.readouterr().out
 
     assert conversion._solve_with_replay_pipeline(args=args, source_episode_index=0) is ok_rollout
     with pytest.raises(SystemExit, match="IK fidelity threshold exceeded: frame 114"):
         conversion._solve_with_replay_pipeline(args=args, source_episode_index=1)
+
+
+def test_convert_quiets_jaxls_info_and_restores_logger_after_error() -> None:
+    """仅屏蔽 JaxLS 分析阶段的 INFO，保留警告并在异常后恢复。"""
+    from jaxls import _problem
+
+    original = _problem.logger
+    messages: list[str] = []
+    sink = original.add(lambda message: messages.append(str(message)), format="{message}")
+    try:
+        with pytest.raises(RuntimeError), conversion._quiet_jaxls_info():
+            _problem.logger.info("隐藏的建模日志")
+            _problem.logger.warning("可见的求解器警告")
+            original.info("其他模块的日志")
+            raise RuntimeError("转换失败")
+        assert _problem.logger is original
+        _problem.logger.info("转换后的建模日志")
+    finally:
+        original.remove(sink)
+
+    assert messages == ["可见的求解器警告\n", "其他模块的日志\n", "转换后的建模日志\n"]
+
+
+def test_endpoint_workers_take_first_match_and_return_slots():
+    """较晚的成功或异常先完成时仍采用最早合格帧，并回收所有配额。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from handumi.scripts.replay.endpoint_crop import EndpointPose, EndpointWorkers
+
+    later_finished = threading.Event()
+
+    def solve(frame):
+        """让后方候选先结束以验证有序选择。"""
+        if frame == 0:
+            assert later_finished.wait(5)
+            return None
+        if frame == 2:
+            later_finished.set()
+            raise ValueError("later failure")
+        return EndpointPose(np.array([frame]), np.zeros(7))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        workers = EndpointWorkers(pool, 4)
+        with workers.slots:
+            index, pose = workers.first_qualified(range(10), solve)
+            assert index == 1
+            np.testing.assert_array_equal(pose.qpos, [1])
+            assert workers.first_qualified(range(8), lambda _: None) is None
+            with pytest.raises(ValueError, match="later failure"):
+                workers.first_qualified([2], solve)
+    for _ in range(4):
+        assert workers.slots.acquire(blocking=False)
+    assert not workers.slots.acquire(blocking=False)

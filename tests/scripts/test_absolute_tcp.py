@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -533,6 +534,223 @@ def test_start_rotation_failure_and_strict_later_frame(monkeypatch, tmp_path):
     args.strict_ik = True
     with pytest.raises(SystemExit, match=r"1: .*mm/.*deg"):
         replay.solve_episode(args)
+
+
+def _endpoint_replay_fixture(monkeypatch, tmp_path, right_openings):
+    """提供固定基座的单臂录制和可按 X 坐标识别的源帧。"""
+    from handumi.dataset.jpeg import RIGHT_WRIST
+
+    args, _, _, _ = _fixture_replay(monkeypatch, tmp_path)
+    template, fps, info, _ = replay.load_episode_states(args)
+    args.deployment_selection = DeploymentCalibration(
+        "rm75b", IDENTITY_POSE7, None, "assumed", "test", False, "identity", None,
+    )
+    args.strict_ik = True
+    args.max_ik_position_error_m = 0.020
+    info.update(total_episodes=1, features={RIGHT_WRIST: {"dtype": "image"}})
+    states = np.repeat(template[:1], len(right_openings), axis=0)
+    states[:, 7] = 0.2 + np.arange(len(states)) * 0.01
+    openings = np.column_stack((np.zeros(len(states)), right_openings)).astype(np.float32)
+    monkeypatch.setattr(replay, "load_episode_states", lambda args: (states, fps, info, openings))
+    return args, states, info, openings
+
+
+@pytest.mark.parametrize(
+    ("bad_frames", "gripper_moves", "failure"),
+    [
+        ((0, 1, 8, 9), True, None),
+        ((8, 9), True, None),
+        ((0, 1, 2, 3), True, "Moving the start would discard recorded gripper motion"),
+        ((7, 8, 9), True, "no qualified last frame preserving recorded gripper motion"),
+        ((0,), False, "recording contains no gripper motion"),
+        ((5,), True, r"IK fidelity threshold exceeded.*5:"),
+    ],
+)
+def test_conversion_endpoint_crop_preserves_gripper_and_interior(
+    monkeypatch, tmp_path, bad_frames, gripper_moves, failure,
+) -> None:
+    """按三轮迭代筛选首尾并保留夹爪动作，保护区超差或中间帧超差时拒绝。"""
+    right_openings = [1, 1, 1, 1, 0.45, 0.45, 0.75, 1, 1, 1] if gripper_moves else [1] * 10
+    args, states, _, openings = _endpoint_replay_fixture(monkeypatch, tmp_path, right_openings)
+    args._crop_failed_ik_endpoints = True
+    args._gripper_motion_epsilon_m = 0.00005
+
+    runtime = replay.load_embodiment("rm75b")
+    original = runtime.solver_cls
+    retries = []
+    ordinary = []
+
+    class FrameSolver(original):
+        """使指定源帧持续偏离目标，记录端点求解的三次热启动。"""
+
+        def ik(self, q, *, left_pose=None, right_pose=None):
+            """用目标 X 坐标识别源帧并只对指定帧添加位置误差。"""
+            result = np.concatenate(right_pose).astype(np.float32)
+            frame = round((float(result[0]) - 0.2) / 0.01)
+            if frame in bad_frames:
+                result[2] += 0.06
+            if self.config.max_iterations == 300:
+                retries.append((frame, q.copy(), result.copy()))
+            else:
+                ordinary.append(frame)
+            return result
+
+    runtime.solver_cls = FrameSolver
+    if failure is not None:
+        with pytest.raises(SystemExit, match=failure):
+            replay.solve_episode(args)
+        return
+
+    rollout = replay.solve_episode(args)
+    start = 2 if 0 in bad_frames else 0
+    if start == 0:
+        assert ordinary.count(3) == 1
+    np.testing.assert_array_equal(rollout["frame_indices"], np.arange(start, 8))
+    np.testing.assert_array_equal(rollout["gripper_normalized"], openings[start:8])
+    np.testing.assert_allclose(rollout["target_right_pose7_robot_world"][:, 0], states[start:8, 7])
+    assert rollout["right_pos_error_m"].max() <= 0.020
+    details = json.loads(rollout["endpoint_crop_json"].item())
+    assert details == {
+        "source_start_frame_index": start, "source_end_frame_index": 7,
+        "gripper_motion_frames": [3, 7], "ik_rounds": 3, "max_solver_iterations": 300,
+    }
+    assert [item[0] for item in retries] == np.repeat([0, 1, 2, 9, 8] if start else [9, 8], 3).tolist()
+    for group in range(0, len(retries), 3):
+        np.testing.assert_allclose(retries[group + 1][1], retries[group][2], atol=1e-6)
+        np.testing.assert_allclose(retries[group + 2][1], retries[group + 1][2], atol=1e-6)
+
+
+@pytest.mark.parametrize("jobs,use_cache", [(1, False), (2, False), (2, True)])
+def test_conversion_cli_parallelizes_first_frame_candidates_for_one_episode(monkeypatch, tmp_path, jobs, use_cache):
+    """从转换 CLI 求解单个未缓存回合，按并发配置找到最早合格帧。"""
+    import handumi.cache
+    import handumi.dataset
+    from handumi.dataset import parallel, selection
+    from handumi.dataset.writer import DatasetWriteResult
+    from handumi.robots import registry
+    from handumi.scripts.replay import (
+        initial_pose_recovery,
+        replay_prepare,
+        rm75b_trajectory_recovery,
+    )
+    from handumi.scripts.replay.endpoint_crop import ENDPOINT_IK_MAX_ITERATIONS
+
+    replay_args, states, info, _ = _endpoint_replay_fixture(monkeypatch, tmp_path, [1, 1, 1, 0.4, 0.8, 1])
+    runtime = replay.load_embodiment("rm75b")
+    candidate_threads = {}
+    first_two_candidates = threading.Barrier(2, timeout=5)
+
+    class FrameSolver(runtime.solver_cls):
+        """前两帧持续超差，并要求两次端点求解同时开始。"""
+
+        def ik(self, q, *, left_pose=None, right_pose=None):
+            """使用位姿替代关节计算，记录有实际重叠的候选线程。"""
+            pose = np.concatenate(right_pose).astype(np.float32)
+            frame = round((float(pose[0]) - 0.2) / 0.01)
+            if frame < 2:
+                pose[2] += 0.06
+                if self.config.max_iterations == ENDPOINT_IK_MAX_ITERATIONS and frame not in candidate_threads:
+                    candidate_threads[frame] = threading.get_ident()
+                    if jobs > 1:
+                        first_two_candidates.wait()
+            return pose
+
+    def check_calibration(args, source_info):
+        """提供测试录制对应的固定基座标定。"""
+        args.deployment_selection = replay_args.deployment_selection
+        return None, None
+
+    def share_runtime(args):
+        """让预求解和后续转换共用笛卡尔测试模型。"""
+        args._runtime = runtime
+
+    written = []
+
+    def write(root, repo_id, *, results, **kwargs):
+        """记录真实转换主循环送出的回合。"""
+        written.extend(results)
+        return DatasetWriteResult({0: 0}, {})
+
+    monkeypatch.setattr(runtime, "solver_cls", FrameSolver)
+    monkeypatch.setattr(initial_pose_recovery, "find_start_poses", lambda *_a, **_kw: (1, [], False))
+    monkeypatch.setattr(rm75b_trajectory_recovery, "_position_lower_bounds", lambda *_: np.zeros(len(states)))
+    monkeypatch.setattr(parallel.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(
+        selection, "resolve_dataset_selection",
+        lambda *_a, **_kw: SimpleNamespace(root=tmp_path, repo_id="local/source"),
+    )
+    monkeypatch.setattr(handumi.dataset, "ensure_metadata", lambda **_kw: info)
+    monkeypatch.setattr(handumi.dataset, "load_raw_episode", lambda **_kw: SimpleNamespace(states=states))
+    monkeypatch.setattr(handumi.cache, "configure_jax_runtime", lambda **_kw: None)
+    monkeypatch.setattr(conversion, "check_local_tcp_input", check_calibration)
+    monkeypatch.setattr(conversion, "_resolve_conversion_tcp_calibration", lambda *_: SimpleNamespace(source="test"))
+    monkeypatch.setattr(conversion, "_shared_conversion_runtime", share_runtime)
+    monkeypatch.setattr(conversion, "_canonical_command_states_from_rollout", lambda rollout, **_kw: rollout["qpos"])
+    monkeypatch.setattr(conversion, "_write_conversion", write)
+    if use_cache:
+        monkeypatch.setattr(replay_prepare, "episode_identity", lambda *_: ("a" * 64, {}))
+        monkeypatch.setattr(registry, "load_robot_config", lambda *_: runtime.config)
+    output = tmp_path / "converted"
+    monkeypatch.setattr("sys.argv", [
+        "convert", str(tmp_path), "--robot", "rm75b", "--output", str(output),
+        "--robot-tcp-calibration", str(replay_args.robot_tcp_calibration),
+        "--skip-quality-filter", "--jobs", str(jobs),
+        *([] if use_cache else ["--no-solve-cache"]),
+    ])
+
+    conversion.main()
+
+    assert set(candidate_threads) == {0, 1}
+    assert len(set(candidate_threads.values())) == jobs
+    assert len(written) == 1
+    assert written[0].source_start_frame_index == 2
+    np.testing.assert_allclose(written[0].states[:, 0], states[2:-1, 7])
+
+
+def test_endpoint_crop_checks_actual_first_output_pose(monkeypatch, tmp_path):
+    """逐帧门槛内的较早解不能代替满足首帧门槛的关节解。"""
+    from handumi.scripts.replay.endpoint_crop import ENDPOINT_IK_MAX_ITERATIONS
+
+    args, _, _, _ = _endpoint_replay_fixture(monkeypatch, tmp_path, [1, 1, 0.4, 0.4, 1, 1])
+    args._crop_failed_ik_endpoints = True
+    args._gripper_motion_epsilon_m = 0.00005
+    args.initial_position_tolerance_m = 0.005
+    runtime = replay.load_embodiment("rm75b")
+    endpoint_errors = []
+
+    class FrameSolver(runtime.solver_cls):
+        """首轮仅满足逐帧门槛，后续迭代才满足首帧门槛。"""
+
+        def ik(self, q, *, left_pose=None, right_pose=None):
+            """对首个源帧依次生成 10 mm 和 4 mm 的位置误差。"""
+            pose = np.concatenate(right_pose).astype(np.float32)
+            if np.isclose(pose[0], 0.2):
+                offset = 0.010
+                if self.config.max_iterations == ENDPOINT_IK_MAX_ITERATIONS:
+                    offset = 0.004 if endpoint_errors else offset
+                    endpoint_errors.append(offset)
+                pose[2] += offset
+            return pose
+
+    monkeypatch.setattr(runtime, "solver_cls", FrameSolver)
+    rollout = replay.solve_episode(args)
+    assert 0.0 < rollout["right_pos_error_m"][0] <= args.initial_position_tolerance_m
+    assert rollout["initial_max_position_error_m"].item() == pytest.approx(rollout["right_pos_error_m"][0])
+    assert rollout["frame_indices"][0] == 0
+
+
+def test_protected_gripper_motion_includes_slow_actuation() -> None:
+    """逐帧变化不足死区的慢速闭合和张开仍能形成受保护区间。"""
+    from handumi.scripts.replay.endpoint_crop import gripper_motion_bounds
+
+    closing = np.linspace(1.0, 0.6, 50)
+    opening = closing[::-1]
+    right = np.r_[np.ones(6), closing, opening, np.ones(6)]
+    left = np.linspace(0, 1, len(right))  # 未激活侧的变化不影响裁剪范围。
+    assert np.max(np.abs(np.diff(right))) < 0.02
+    first, last = gripper_motion_bounds(np.column_stack((left, right)), (1,), epsilon=0.02)
+    assert 6 < first < len(right) // 2 < last < len(right) - 6
+    assert gripper_motion_bounds(np.ones((len(right), 2)), (1,), epsilon=0.02) is None
 
 
 def test_debug_retains_finite_solution_after_first_pose_error(monkeypatch, tmp_path):

@@ -1085,7 +1085,7 @@ handumi convert \
 | `--output` | 输出目录或 Hub repo ID | 输出目录或标识 | 默认在 `outputs/datasets/` 下生成带 `-<robot>-joints` 后缀的数据集 |
 | `--episodes` | 用逗号分隔的源回合编号，例如 `0,2,5` | 输入值 | 默认处理全部回合，编号从 0 开始 |
 | `--task` | 覆盖所有回合的任务描述 | 输入值 | 默认使用源数据集的任务描述 |
-| `--jobs` | 并行求解的最多进程数 | 输入值 | 默认 `8`，受 CPU 和待求解回合数限制，`1` 为顺序求解 |
+| `--jobs` | 回合求解与 RM75B 起点候选共享的并发上限 | 输入值 | 默认 `12`，受 CPU 数限制；每个回合最多同时尝试 4 个起点，`1` 为顺序求解 |
 | `--cache-dir` | 完整回放求解缓存目录 | 输入兼输出目录 | 默认 `<dataset>/.handumi/solve_cache` |
 | `--no-solve-cache` | 直接求解，禁用缓存读写 | 行为控制项 | 默认关闭，与 `--refresh-cache` 互斥 |
 | `--refresh-cache` | 重新求解并更新缓存 | 行为控制项 | 默认关闭，与 `--no-solve-cache` 互斥 |

@@ -219,23 +219,21 @@ def print_deployment_calibration(
     *,
     prefix: str = "[replay]",
 ) -> None:
-    """Print the resolved placement provenance and its safety caveat."""
+    """显示桌面到机器人基座的标定来源及相应状态。"""
     print(
-        f"{prefix} deployment calibration: "
-        f"profile={calibration.profile} scope={calibration.scope} "
-        f"verified={str(calibration.verified).lower()} source={calibration.source} "
-        f"lab={calibration.lab or '-'} path={calibration.path}"
+        f"{prefix} 部署标定：配置={calibration.profile}，范围={calibration.scope}，"
+        f"已验证={'是' if calibration.verified else '否'}，来源={calibration.source}，"
+        f"实验室={calibration.lab or '-'}，文件={calibration.path}"
     )
     if calibration.scope == "physical" and not calibration.verified:
         print(
-            f"{prefix} warning: lab-local physical calibration is not verified; "
-            "measure the real robot/table installation before hardware use."
+            f"{prefix} 警告：本机实物标定尚未验证。使用硬件前请测量机器人和桌面的实际安装位姿。"
         )
     elif calibration.scope == "assumed":
-        print(f"{prefix} assumption: table and robot base frames coincide.")
+        print(f"{prefix} 当前假设桌面坐标系与机器人基座坐标系重合。")
     elif calibration.scope == "simulation":
         print(
-            f"{prefix} note: simulation placement is not a physical lab calibration."
+            f"{prefix} 当前使用仿真摆放标定。"
         )
 
 

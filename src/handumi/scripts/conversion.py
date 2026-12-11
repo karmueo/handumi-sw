@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +24,8 @@ from dotenv import load_dotenv
 
 from handumi.calibration.control_tcp import (
     DEFAULT_DEVICE as DEFAULT_CONTROLLER_DEVICE,
+)
+from handumi.calibration.control_tcp import (
     ControllerTcpCalibration,
     controller_tcp_calibration_metadata,
 )
@@ -37,10 +39,22 @@ from handumi.dataset.canonical import (
 )
 from handumi.dataset.reader import dataset_root_from_repo_id, handumi_metadata
 from handumi.dataset.tabular import row_scalar
-from handumi.robots.registry import load_embodiment, load_robot_config, robot_config_metadata
+from handumi.robots.registry import (
+    load_embodiment,
+    load_robot_config,
+    robot_config_metadata,
+)
 from handumi.scripts.replay import ik_debug
-from handumi.scripts.replay.joint_smoothing import JOINT_SMOOTHING_VERSION, smooth_rm75b_rollout
-from handumi.scripts.replay.local_tcp import LOCAL_TCP_DEFAULTS, LOCAL_TCP_ROBOTS, check_local_tcp_input
+from handumi.scripts.replay.endpoint_crop import GRIPPER_MOTION_EPSILON_M
+from handumi.scripts.replay.joint_smoothing import (
+    JOINT_SMOOTHING_VERSION,
+    smooth_rm75b_rollout,
+)
+from handumi.scripts.replay.local_tcp import (
+    LOCAL_TCP_DEFAULTS,
+    LOCAL_TCP_ROBOTS,
+    check_local_tcp_input,
+)
 
 if TYPE_CHECKING:
     from handumi.dataset import EpisodeResult
@@ -213,8 +227,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "--jobs",
         type=_positive_jobs,
         default=12,
-        help="Maximum episodes solved in parallel (default: 12); "
-        "limited by available CPUs and uncached episodes. 1 solves in order.",
+        help="Maximum concurrent solves across episodes and RM75B start candidates; "
+        "limited by available CPUs. 1 solves in order.",
     )
     parser.add_argument(
         "--no-solve-cache",
@@ -520,6 +534,34 @@ def _capture_thread_stdout(buffer: io.StringIO) -> Iterator[None]:
         yield
 
 
+class _JaxlsLogger:
+    """屏蔽求解器建模的 INFO 输出，转发其他级别和日志方法。"""
+
+    def __init__(self, logger: Any) -> None:
+        """保存求解器原有日志对象及其输出配置。"""
+        self._logger = logger
+
+    def info(self, *_args: Any, **_kwargs: Any) -> None:
+        """忽略逐次分析最小二乘问题时的 INFO 消息。"""
+
+    def __getattr__(self, name: str) -> Any:
+        """把其余方法和级别交给原日志对象。"""
+        return getattr(self._logger, name)
+
+
+@contextmanager
+def _quiet_jaxls_info() -> Iterator[None]:
+    """转换期间仅替换 JaxLS 问题分析模块的日志对象，退出时恢复。"""
+    from jaxls import _problem
+
+    original = _problem.logger
+    _problem.logger = _JaxlsLogger(original)
+    try:
+        yield
+    finally:
+        _problem.logger = original
+
+
 def _shared_conversion_runtime(args: argparse.Namespace) -> None:
     """预加载转换共享的机器人模型与基准自碰撞检查器，避免每段重复构建。"""
     collision_kind = (
@@ -626,7 +668,14 @@ def presolve_episodes(
     jobs: int | None,
 ) -> dict[int, dict[str, np.ndarray]]:
     """多线程预求解没有完整回放缓存的回合，返回按源回合编号索引的轨迹。"""
-    from handumi.dataset.parallel import describe_jobs, resolve_jobs
+    from rich.console import Console
+    from rich.progress import BarColumn, Progress, TextColumn
+
+    from handumi.dataset.parallel import resolve_jobs
+    from handumi.scripts.replay.endpoint_crop import (
+        MAX_ENDPOINT_CANDIDATES,
+        EndpointWorkers,
+    )
 
     cached_rollouts: dict[int, dict[str, np.ndarray]] = {}
     presolve_failures: dict[int, str] = {}
@@ -666,20 +715,47 @@ def presolve_episodes(
     except Exception:
         pass
     workers = resolve_jobs(jobs, len(missing), min_episodes_per_job=1)
+    budget = workers
+    if getattr(args, "embodiment", None) == "rm75b" and not getattr(args, "debug", False):
+        budget = resolve_jobs(jobs, MAX_ENDPOINT_CANDIDATES * len(missing), min_episodes_per_job=1)
     if not missing:
-        print("[convert] pre-solving: 0 episodes; no worker pool needed")
+        print(f"[转换] 预求解已完成 {len(episodes)}/{len(episodes)} 个回合，无需启动求解线程。")
         return {}
-    print(f"[convert] pre-solving {describe_jobs(workers, len(missing))}")
-    if workers <= 1:
+    if budget <= 1:
+        print(f"[转换] 将逐个求解 {len(missing)} 个未缓存回合。")
         return {}
 
-    state = _presolve_worker_state(args=args)
-    with _thread_local_stdout_proxy(), ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_presolve_one, episode, state) for episode in missing]
-        results = [future.result() for future in futures]
+    cached_count = len(episodes) - len(missing)
+    print(f"[转换] 使用 {workers} 个线程预求解，总并发上限 {budget}，待求解 {len(missing)} 个回合，缓存已处理 {cached_count} 个。")
+    progress = Progress(
+        TextColumn("预求解"), BarColumn(),
+        TextColumn("已完成 {task.completed:.0f}/{task.total:.0f} 个回合"),
+        console=Console(file=sys.stderr), redirect_stdout=False, redirect_stderr=False,
+    )
+    with (
+        progress, _thread_local_stdout_proxy(),
+        ThreadPoolExecutor(max_workers=budget) as helpers,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
+        task = progress.add_task("预求解", total=len(episodes), completed=cached_count)
+        endpoints = EndpointWorkers(helpers, budget)
+        worker_args = argparse.Namespace(**vars(args))
+        worker_args._endpoint_workers = endpoints
+        state = _presolve_worker_state(args=worker_args)
+
+        def run_episode(episode: int) -> dict[str, object]:
+            """回合和推测执行的候选共用并发配额。"""
+            with endpoints.slots:
+                return _presolve_one(episode, state)
+
+        futures = [pool.submit(run_episode, episode) for episode in missing]
+        for _ in as_completed(futures):
+            progress.advance(task)
+            progress.refresh()
 
     solved: dict[int, dict[str, np.ndarray]] = {}
-    for item in results:
+    for future in futures:
+        item = future.result()
         ep = int(item["episode"])
         if "rollout" in item:
             solved[ep] = item["rollout"]
@@ -740,6 +816,9 @@ def _replay_args_for_episode(
     ):
         replay_args._recover_initial_pose = True
         replay_args._recover_contiguous_trajectory = True
+        replay_args._crop_failed_ik_endpoints = True
+        replay_args._gripper_motion_epsilon_m = GRIPPER_MOTION_EPSILON_M
+        replay_args._endpoint_workers = getattr(args, "_endpoint_workers", None)
     replay_args.cache_dir = getattr(args, "cache_dir", None)
     replay_args.no_cache = args.no_solve_cache
     replay_args.refresh_cache = getattr(args, "refresh_cache", False)
@@ -790,7 +869,7 @@ def _solve_with_replay_pipeline(
     cached_mem = getattr(args, "_cached_rollouts", {}).get(source_episode_index)
     if cached_mem is not None:
         _require_absolute_tcp_fidelity(args, cached_mem)
-        print(f"[convert] reusing complete replay cache for episode {source_episode_index}")
+        print(f"[转换] 回合 {source_episode_index} 复用完整回放缓存。")
         return cached_mem
     presolve_failure = getattr(args, "_presolve_failures", {}).get(source_episode_index)
     if presolve_failure is not None:
@@ -808,7 +887,7 @@ def _solve_with_replay_pipeline(
         else:
             if complete is not None:
                 _require_absolute_tcp_fidelity(args, complete)
-                print(f"[convert] reusing complete replay cache for episode {source_episode_index}")
+                print(f"[转换] 回合 {source_episode_index} 复用完整回放缓存。")
                 return complete
     return _prepare_conversion_rollout(args, replay_args, initial_failed=initial_failed)
 
@@ -849,6 +928,56 @@ def _output_joint_names(
     return canonical_joint_layout(runtime).names
 
 
+def _validated_source_range(
+    rollout: dict[str, np.ndarray],
+    *,
+    frame_count: int,
+    source_frame_count: int,
+    source_episode_index: int,
+) -> tuple[int | None, dict[str, Any]]:
+    """验证连续的零基源帧闭区间，返回图像偏移和统一的裁剪报告字段。"""
+    range_error = f"Replay solver returned an invalid contiguous source frame range for episode {source_episode_index}."
+    frames = np.asarray(rollout.get("frame_indices"))
+    if frame_count < 2 or frames.shape != (frame_count,) or not np.issubdtype(frames.dtype, np.integer):
+        raise RuntimeError(range_error)
+
+    first = int(frames[0])
+    last = first + frame_count - 1
+    if first < 0 or last >= source_frame_count or not np.array_equal(frames, np.arange(first, last + 1)):
+        raise RuntimeError(range_error)
+
+    endpoint_crop = rollout.get("endpoint_crop_json")
+    is_cropped = frame_count != source_frame_count
+    if endpoint_crop is None:
+        if is_cropped:
+            raise RuntimeError(range_error)
+        return None, {}
+
+    metadata_error = f"Replay solver returned inconsistent endpoint crop metadata for episode {source_episode_index}."
+    try:
+        metadata = json.loads(np.asarray(endpoint_crop).item())
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(metadata_error) from exc
+    if not isinstance(metadata, dict):
+        raise TypeError(metadata_error)
+
+    declared_ranges = [
+        (metadata.get(start_key), metadata.get(end_key))
+        for start_key, end_key in (
+            ("source_start_frame_index", "source_end_frame_index"),
+            ("source_frame_start", "source_frame_end"),
+        )
+        if start_key in metadata or end_key in metadata
+    ]
+    if not declared_ranges or any(
+        type(start) is not int or type(end) is not int or (start, end) != (first, last)
+        for start, end in declared_ranges
+    ):
+        raise RuntimeError(metadata_error)
+    metadata.update(source_start_frame_index=first, source_end_frame_index=last)
+    return first if is_cropped else None, metadata
+
+
 def process_episode(
     *,
     args: argparse.Namespace,
@@ -857,7 +986,7 @@ def process_episode(
     source_episode_index: int,
     task: str,
 ) -> EpisodeResult:
-    """求解完整回合或连续保留段，并配对相邻帧关节状态和动作。"""
+    """求解回合，并按保留的连续源帧配对图像、关节状态和下一帧动作。"""
     from handumi.dataset import EpisodeResult
 
     if len(states) < 2:
@@ -887,7 +1016,7 @@ def process_episode(
             )
             rejected = rollout["joint_smoothing_rejected_frames"].tolist()
             if rejected:
-                print(f"[convert] episode {source_episode_index} retained original joints near frames {rejected}")
+                print(f"[转换] 回合 {source_episode_index} 在帧 {rejected} 附近保留原关节解。")
         debug_data = (
             ik_debug.diagnostics(
                 rollout,
@@ -899,29 +1028,18 @@ def process_episode(
     except SystemExit as exc:
         raise RuntimeError(str(exc)) from exc
     qpos = np.asarray(rollout["qpos"], dtype=np.float32)
-    source_start = None
-    crop = rollout.get("endpoint_crop_json")
-    crop_metadata = {}
-    if crop is not None:
-        crop_metadata = json.loads(crop.item())
-        source_start = crop_metadata["source_start_frame_index"]
-        source_end = crop_metadata["source_end_frame_index"]
-        if (
-            not 0 <= source_start < source_end < len(states)
-            or source_end - source_start + 1 != len(qpos)
-            or not np.array_equal(rollout["frame_indices"], np.arange(source_start, source_end + 1))
-        ):
-            raise RuntimeError(f"源回合 {source_episode_index} 的 IK 裁剪区间无效。")
-    elif len(qpos) != len(states):
-        raise RuntimeError(
-            "Replay-parity solver returned "
-            f"{len(qpos)} frames for {len(states)} source frames."
-        )
+    source_start, crop_metadata = _validated_source_range(
+        rollout,
+        frame_count=len(qpos),
+        source_frame_count=len(states),
+        source_episode_index=source_episode_index,
+    )
     runtime = getattr(args, "_runtime", None) or load_embodiment(args.embodiment)
     joint_array = _canonical_command_states_from_rollout(rollout, runtime=runtime)
     initial_pose_recovery = rollout.get("initial_pose_recovery_json")
     args.ik_reports.append(
         {
+            **crop_metadata,
             "source_episode_index": source_episode_index,
             "qpos_sha256": hashlib.sha256(qpos.tobytes()).hexdigest(),
             "output_state_sha256": hashlib.sha256(
@@ -953,7 +1071,6 @@ def process_episode(
                 rollout["initial_solve_iterations"][0]
             ),
             "gripper_source": str(rollout["gripper_source"][0]),
-            **crop_metadata,
             **(
                 {"initial_pose_recovery": json.loads(initial_pose_recovery.item())}
                 if initial_pose_recovery is not None else {}
@@ -986,17 +1103,17 @@ def process_episode(
         failures = debug_data["source_frame_indices"][ik_debug.failed_frames(debug_data)]
         report["failed_frames"] = len(failures)
         report["initial_fidelity_exceeded"] = bool(debug_data["initial_fidelity_exceeded"].item())
-        first = f", first source frame={failures[0]}" if len(failures) else ""
+        first = f"，首个超差源帧为 {failures[0]}" if len(failures) else ""
         print(
-            f"  DEBUG: {len(failures)}/{len(qpos)} frames exceeded TCP limits{first}, "
-            f"peak={report['max_position_error_m'] * 1000:.2f}mm/"
-            f"{report['max_rotation_error_deg']:.2f}deg"
+            f"  调试：{len(failures)}/{len(qpos)} 帧 TCP 超差{first}，"
+            f"最大位置误差 {report['max_position_error_m'] * 1000:.2f} mm，"
+            f"最大朝向误差 {report['max_rotation_error_deg']:.2f}°"
         )
         if report["initial_fidelity_exceeded"]:
             print(
-                "  DEBUG: initial TCP preparation exceeded limits, "
-                f"error={debug_data['initial_max_position_error_m'].item() * 1000:.2f}mm/"
-                f"{debug_data['initial_max_rotation_error_deg'].item():.2f}deg"
+                "  调试：首帧 TCP 超差，"
+                f"位置误差 {debug_data['initial_max_position_error_m'].item() * 1000:.2f} mm，"
+                f"朝向误差 {debug_data['initial_max_rotation_error_deg'].item():.2f}°"
             )
     return result
 
@@ -1028,7 +1145,7 @@ def push_to_hub(
         repo_id=repo_id,
         repo_type="dataset",
     )
-    print(f"Pushed dataset to https://huggingface.co/datasets/{repo_id}")
+    print(f"数据集已上传至 https://huggingface.co/datasets/{repo_id}")
 
 
 _DEFAULT_DATASET_CARD_TEMPLATE = """---
@@ -1150,6 +1267,7 @@ def _write_converted_dataset_readme(
 # ---------------------------------------------------------------------------
 
 
+@_quiet_jaxls_info()
 def main() -> None:
     """校验本机标定，逐段转换合格数据并保存成功及失败报告。"""
     raw_argv = list(sys.argv[1:])
@@ -1206,27 +1324,27 @@ def main() -> None:
 
     robot_cfg = load_robot_config(args.embodiment)
     layout_summary = {
-        "normalized": "canonical (radians + normalized gripper [0, 1])",
-        "width_m": "canonical (radians + meters)",
-        "none": "canonical (radians only)",
-    }.get(robot_cfg.canonical_gripper_column, "canonical (radians + meters)")
+        "normalized": "关节角（弧度）和归一化夹爪开度 [0, 1]",
+        "width_m": "关节角（弧度）和夹爪开度（米）",
+        "none": "关节角（弧度）",
+    }.get(robot_cfg.canonical_gripper_column, "关节角（弧度）和夹爪开度（米）")
     print(
-        "Conversion plan\n"
-        f"  Source: {source_root} ({source_repo_id})\n"
-        f"  Output: {output_root} ({output_repo_id})\n"
-        f"  Robot profile: {args.embodiment}\n"
-        f"  Retargeting: {args.retarget_mode} ({args.start_reference})\n"
-        f"  Base placement: {args.base_placement}\n"
-        f"  Placement file: {args.deployment_selection.path}\n"
-        f"  Episodes: {args.episodes or 'all'}\n"
-        f"  Output layout: {layout_summary}"
+        "转换计划\n"
+        f"  源数据：{source_root}（{source_repo_id}）\n"
+        f"  输出目录：{output_root}（{output_repo_id}）\n"
+        f"  机器人型号：{args.embodiment}\n"
+        f"  重定向模式：{args.retarget_mode}（起始参考 {args.start_reference}）\n"
+        f"  基座放置方式：{args.base_placement}\n"
+        f"  基座标定文件：{args.deployment_selection.path}\n"
+        f"  回合范围：{args.episodes or '全部'}\n"
+        f"  输出格式：{layout_summary}",
     )
     if args.debug:
-        print("  Debug: keep TCP precision failures for simulation")
+        print("  调试：保留 TCP 超差结果供仿真查看。")
     if args.dry_run:
         return
 
-    print(f"Controller->TCP: {args.controller_tcp_selection.source}")
+    print(f"控制器到 TCP 标定来源：{args.controller_tcp_selection.source}")
     total_source_episodes = int(source_info.get("total_episodes", 0))
 
     if total_source_episodes <= 0:
@@ -1242,8 +1360,7 @@ def main() -> None:
         parser.error(str(exc))
 
     print(
-        f"Source episodes: {total_source_episodes}  "
-        f"Processing: {len(episode_indices)}  "
+        f"源数据共 {total_source_episodes} 个回合，本次处理 {len(episode_indices)} 个："
         f"{episode_indices[:5]}{'…' if len(episode_indices) > 5 else ''}"
     )
 
@@ -1273,7 +1390,6 @@ def main() -> None:
             quality_config = EpisodeQualityConfig.from_yaml(args.quality_config)
         except (OSError, ValueError) as exc:
             parser.error(f"Could not load quality config: {exc}")
-
     from handumi.cache import configure_jax_runtime
 
     configure_jax_runtime(force_cpu=True, single_thread_ops=True)
@@ -1281,7 +1397,7 @@ def main() -> None:
     args.presolved = presolve_episodes(args, list(episode_indices), jobs=args.jobs)
 
     for position, src_idx in enumerate(episode_indices, start=1):
-        print(f"\nEpisode {position}/{len(episode_indices)}  (source ep {src_idx})")
+        print(f"\n处理回合 {position}/{len(episode_indices)}（源回合 {src_idx}）")
         try:
             raw_episode = load_raw_episode(
                 repo_id=source_repo_id,
@@ -1296,7 +1412,7 @@ def main() -> None:
                 "source_episode_index": src_idx, "status": "failed",
                 "stage": "load", "reason": str(exc) or type(exc).__name__,
             })
-            print(f"  SKIP: failed to load — {exc}", file=sys.stderr)
+            print(f"  已跳过，读取失败：{exc}", file=sys.stderr)
             continue
 
         raw_states = raw_episode.states
@@ -1321,7 +1437,7 @@ def main() -> None:
                     "stage": "quality", "reason": f"Recording quality rejected: {reasons}",
                     "quality": report.to_dict(),
                 })
-                print(f"  SKIP: recording quality rejected — {reasons}", file=sys.stderr)
+                print(f"  已跳过，录制质量未通过：{reasons}", file=sys.stderr)
                 continue
 
         task = get_task(src_idx)
@@ -1338,7 +1454,7 @@ def main() -> None:
                 "source_episode_index": src_idx, "status": "failed",
                 "stage": "conversion", "reason": str(exc) or type(exc).__name__,
             })
-            print(f"  SKIP: IK failed — {exc}", file=sys.stderr)
+            print(f"  已跳过，IK 转换失败：{exc}", file=sys.stderr)
             continue
 
         episode_reports.append({
@@ -1354,8 +1470,7 @@ def main() -> None:
             )
         results.append(result)
         print(
-            f"  IK solved: {len(result.states)} frames, "
-            f"task={result.task!r}"
+            f"  IK 求解通过：{len(result.states)} 帧，任务 {result.task!r}"
         )
 
     from handumi.scripts.conversion_report import print_report, write_report
@@ -1386,7 +1501,7 @@ def main() -> None:
     print_report(report, output_root / "meta" / "conversion_report.json")
     if report["summary"]["succeeded"] == 0:
         raise SystemExit(1)
-    print(f"Wrote {output_repo_id} to {output_root}")
+    print(f"已将 {output_repo_id} 写入 {output_root}")
 
     if args.push_to_hub:
         push_to_hub(output_root, output_repo_id, token=args.hub_token)
