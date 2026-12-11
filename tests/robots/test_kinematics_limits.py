@@ -1,5 +1,6 @@
 """验证 IK 在迭代约束未完全收敛时仍输出限位内的关节角。"""
 
+from collections import OrderedDict
 from dataclasses import replace
 
 import numpy as np
@@ -104,3 +105,33 @@ def test_ik_host_and_device_inputs_match(rm75b):
     )
     actual = kinematics.solve_bimanual(runtime.robot, indices, pos, wxyz, q)
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_ik_memo_reuses_only_exact_inputs_and_keeps_output_independent(rm75b, monkeypatch):
+    """相同数值请求跨实例仅求解一次，夹爪赋值和配置切换互不影响。"""
+    memo = OrderedDict()
+    first = rm75b.solver_cls()
+    second = rm75b.solver_cls()
+    first.ik_result_memo = second.ik_result_memo = memo
+    q = rm75b.config.home_q.copy()
+    target = (np.zeros(3, dtype=np.float32), np.array([0, 0, 0, 1], dtype=np.float32))
+    calls = []
+
+    def solve(*args, q_prev, config, **kwargs):
+        """以初值作为可追踪的数值解，重复计算时记录当前预算。"""
+        calls.append(config.max_iterations)
+        return q_prev.copy()
+
+    monkeypatch.setattr(kinematics, "solve_bimanual", solve)
+    original = first.ik(q, right_pose=target)
+    original[-1] = 0.01
+    np.testing.assert_array_equal(second.ik(q.copy(), right_pose=target), q)
+    assert len(calls) == 1
+
+    changed = q.copy()
+    changed[0] += 0.01
+    second.ik(changed, right_pose=target)
+    second.ik(q, right_pose=(target[0] + 0.01, target[1]))
+    second.config = replace(second.config, max_iterations=300)
+    second.ik(q, right_pose=target)
+    assert calls == [100, 100, 100, 300]

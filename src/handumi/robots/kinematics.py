@@ -20,6 +20,14 @@ _COMPILED_SOLVE_KEYS: set[tuple] = set()
 _DEFAULT_IK_MAX_ITERATIONS = jaxls.TerminationConfig().max_iterations
 _BOUND_FK_CACHE: OrderedDict[tuple[int, int, int], tuple[pk.Robot, Any]] = OrderedDict()
 _BOUND_GATE_CACHE: OrderedDict[tuple[int, int], tuple[pk.Robot, Any, Any]] = OrderedDict()
+# 限制单回合在多次恢复中保留的优化结果数量。
+_IK_RESULT_MEMO_SIZE = 8192
+
+
+def _array_key(values: np.ndarray) -> tuple[tuple[int, ...], str, bytes]:
+    """按数组的形状、类型和精确字节区分优化输入。"""
+    array = np.asarray(values)
+    return array.shape, array.dtype.str, array.tobytes()
 
 
 def _get_bound_fk(robot: pk.Robot, l_ee_idx: int, r_ee_idx: int):
@@ -548,6 +556,8 @@ class BimanualKinematicsSolver:
         self.right_joint_indices = self.right_indices
         self.l_elbow_idx = -1
         self.r_elbow_idx = -1
+        # 离线恢复可在同一回合内共享，默认逐次执行优化器。
+        self.ik_result_memo: OrderedDict[tuple, tuple[pk.Robot, Any, np.ndarray]] | None = None
 
     @property
     def num_joints(self) -> int:
@@ -651,24 +661,48 @@ class BimanualKinematicsSolver:
                     _pose_rotation_to_wxyz(np.asarray(rot, dtype=np.float32))
                 )
 
-        q_target = solve_bimanual(
-            self.robot,
-            tuple(target_indices),
-            np.asarray(tgt_pos, dtype=np.float32),
-            np.asarray(tgt_wxyz, dtype=np.float32),
-            q_prev=q_prev,
-            pos_weight=self.config.pos_weight,
-            ori_weight=self.config.ori_weight,
-            rest_weight=self.config.rest_weight,
-            robot_collision=self.robot_collision,
-            config=self.config,
-            collision_active=self._collision_active(q_prev),
-            posture_q=self.posture_q,
-            posture_weight=self.config.posture_weight,
-            limit_margin=self.limit_margin,
-        )
+        indices = tuple(target_indices)
+        positions = np.asarray(tgt_pos, dtype=np.float32)
+        rotations = np.asarray(tgt_wxyz, dtype=np.float32)
+        collision_active = self._collision_active(q_prev)
+        q_target = None
+        memo = self.ik_result_memo
+        if memo is not None:
+            key = (
+                id(self.robot), id(self.robot_collision), self.config, collision_active,
+                indices, _array_key(q_prev), _array_key(positions), _array_key(rotations),
+                _array_key(self.posture_q) if self.config.posture_weight > 0.0 else None,
+                None if self.limit_margin is None else tuple(map(_array_key, self.limit_margin)),
+            )
+            cached = memo.get(key)
+            if cached is not None:
+                q_target = cached[2]
+                memo.move_to_end(key)
+        if q_target is None:
+            q_target = solve_bimanual(
+                self.robot,
+                indices,
+                positions,
+                rotations,
+                q_prev=q_prev,
+                pos_weight=self.config.pos_weight,
+                ori_weight=self.config.ori_weight,
+                rest_weight=self.config.rest_weight,
+                robot_collision=self.robot_collision,
+                config=self.config,
+                collision_active=collision_active,
+                posture_q=self.posture_q,
+                posture_weight=self.config.posture_weight,
+                limit_margin=self.limit_margin,
+            )
+            if memo is not None:
+                # 保留模型引用，避免对象释放后 id 被其他模型重用。
+                memo[key] = (self.robot, self.robot_collision, q_target)
+                if len(memo) > _IK_RESULT_MEMO_SIZE:
+                    memo.popitem(last=False)
         # 迭代限位约束可能尚未完全收敛；先投影到模型限位，再限制每帧步长。
         # 上一帧在限位内时，两步处理可同时保证限位与步长约束。
+        # np.clip 创建独立输出，后续夹指赋值不会改动缓存的数值解。
         q_target = np.clip(
             q_target,
             np.asarray(self.robot.joints.lower_limits),

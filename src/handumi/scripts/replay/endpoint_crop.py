@@ -121,15 +121,16 @@ def find_crop_end(
     """返回保留末帧的下标及可用的替换解，至少保留两帧。
 
     ``valid`` 与 ``frame_indices`` 对齐，``retry`` 接收超差帧的下标。
-    只重试连续超差的尾帧，保留段的最终验收由调用方负责。
+    只在此前各帧均合格时尝试修复当前尾帧，保留段的最终验收由调用方负责。
     """
     end = len(frame_indices) - 1
     while end > 0 and frame_indices[end] >= earliest_end_frame:
         if valid[end]:
             return end, None
-        replacement = retry(end)
-        if replacement is not None and valid[:end].all():
-            return end, replacement
+        if valid[:end].all():
+            replacement = retry(end)
+            if replacement is not None:
+                return end, replacement
         end -= 1
     raise SystemExit(
         "IK endpoint crop rejected: no qualified last frame preserving recorded gripper motion."

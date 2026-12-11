@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import jax
@@ -15,7 +15,7 @@ from scipy.spatial.transform import Rotation
 from scipy.stats import qmc
 
 from handumi.retargeting.handumi_to_robot import pose7_to_wxyz
-from handumi.robots.kinematics import rotation_error_deg
+from handumi.robots.kinematics import _array_key, rotation_error_deg
 
 if TYPE_CHECKING:
     from handumi.calibration.robot_tcp import RobotTcpCalibration
@@ -30,6 +30,16 @@ MAX_FUNCTION_EVALUATIONS = 80
 CONTINUATION_STEPS = 8
 # 相差不足该角度的首帧解通常收敛到同一分支，优先把全段预算留给不同解。
 MIN_BRANCH_DISTANCE_RAD = 0.20
+_START_POSE_MEMO_SIZE = 64
+
+
+@dataclass
+class _StartPoseProposals:
+    """保存首帧的数值候选，模型引用使键中的对象 id 保持有效。"""
+
+    robot: object
+    least_squares: list[np.ndarray]
+    minimax: list[np.ndarray] | None = None
 
 
 @jax.jit
@@ -90,23 +100,38 @@ def find_start_poses(
     *,
     position_limit_m: float,
     rotation_limit_deg: float,
+    proposal_memo: dict[tuple, _StartPoseProposals] | None = None,
 ) -> tuple[int, list[np.ndarray], bool]:
-    """返回初值数、按 TCP 误差排序的合格关节角，以及是否使用最大误差优化。"""
+    """返回初值数、按 TCP 误差排序的合格关节角，以及是否使用最大误差优化。
+
+    同一回合可复用优化器产生的数值候选，每次仍用当次 FK 和碰撞检查器验收。
+    """
     free = np.setdiff1d(runtime.arm_joint_indices("right"), solver.locked_joint_indices)
     if not len(free):
         return 0, [], False
 
     lower = np.asarray(runtime.robot.joints.lower_limits)[free]
     upper = np.asarray(runtime.robot.joints.upper_limits)[free]
-    # 先从原解补偿残余误差，再在可动关节限位内均匀覆盖其他分支。
-    samples = qmc.Halton(d=len(free), scramble=True, rng=2026).random(MAX_SEEDS - 1)
-    seeds = np.vstack((np.clip(failed_q[free], lower, upper), qmc.scale(samples, lower, upper)))
+    ee_index = runtime.arms["right"].ee_index
+    tool_matrix = tool.matrices["right"]
+    proposals = None
+    if proposal_memo is not None:
+        key = (
+            id(runtime.robot), ee_index, tuple(free), position_limit_m, rotation_limit_deg,
+            _array_key(lower), _array_key(upper), _array_key(tool_matrix),
+            _array_key(target_tcp), _array_key(failed_q),
+        )
+        proposals = proposal_memo.get(key)
+    if proposals is None:
+        # 先从原解补偿残余误差，再在可动关节限位内均匀覆盖其他分支。
+        samples = qmc.Halton(d=len(free), scramble=True, rng=2026).random(MAX_SEEDS - 1)
+        seeds = np.vstack((np.clip(failed_q[free], lower, upper), qmc.scale(samples, lower, upper)))
     target = jaxlie.SE3.from_rotation_and_translation(
         jaxlie.SO3(jnp.asarray(pose7_to_wxyz(target_tcp))), jnp.asarray(target_tcp[:3]),
     )
-    flange_from_tcp = jaxlie.SE3.from_matrix(jnp.asarray(tool.matrices["right"], dtype=jnp.float32))
+    flange_from_tcp = jaxlie.SE3.from_matrix(jnp.asarray(tool_matrix, dtype=jnp.float32))
     fk_args = (
-        runtime.robot, runtime.arms["right"].ee_index, jnp.asarray(failed_q, dtype=jnp.float32),
+        runtime.robot, ee_index, jnp.asarray(failed_q, dtype=jnp.float32),
         jnp.asarray(free), target, flange_from_tcp,
         jnp.asarray([position_limit_m, np.deg2rad(rotation_limit_deg)], dtype=jnp.float32),
     )
@@ -136,25 +161,41 @@ def find_start_poses(
                 and (checker is None or checker.check_pose(candidate).safe)):
             eligible.append((score, candidate))
 
-    solved = []
-    for seed in seeds:
-        result = least_squares(
-            lambda q: evaluate(q)[0], seed, jac=lambda q: evaluate(q)[1],
-            bounds=(lower, upper), max_nfev=MAX_FUNCTION_EVALUATIONS,
-        )
-        solved.append(result.x)
-        assess(result.x)
+    if proposals is None:
+        proposals = _StartPoseProposals(runtime.robot, [])
+        for seed in seeds:
+            result = least_squares(
+                lambda q: evaluate(q)[0], seed, jac=lambda q: evaluate(q)[1],
+                bounds=(lower, upper), max_nfev=MAX_FUNCTION_EVALUATIONS,
+            )
+            proposals.least_squares.append(result.x)
+            assess(result.x)
+        if proposal_memo is not None:
+            if len(proposal_memo) >= _START_POSE_MEMO_SIZE:
+                del proposal_memo[next(iter(proposal_memo))]
+            proposal_memo[key] = proposals
+    else:
+        for joints in proposals.least_squares:
+            assess(joints)
 
     minimized_max_error = not eligible
     if minimized_max_error:
-        for joints in solved:
-            assess(_minimize_worst_tcp_error(joints, lower, upper, evaluate))
+        if proposals.minimax is None:
+            minimax = []
+            for joints in proposals.least_squares:
+                candidate = _minimize_worst_tcp_error(joints, lower, upper, evaluate)
+                minimax.append(candidate)
+                assess(candidate)
+            proposals.minimax = minimax
+        else:
+            for joints in proposals.minimax:
+                assess(joints)
 
     distinct: list[np.ndarray] = []
     for _, candidate in sorted(eligible, key=lambda item: item[0]):
         if all(np.max(np.abs(candidate[free] - q[free])) >= MIN_BRANCH_DISTANCE_RAD for q in distinct):
             distinct.append(candidate)
-    return len(seeds), distinct, minimized_max_error
+    return len(proposals.least_squares), distinct, minimized_max_error
 
 
 def continue_tcp_step(

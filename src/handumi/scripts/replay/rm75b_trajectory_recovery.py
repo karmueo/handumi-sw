@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import OrderedDict
 from collections.abc import Callable
 from itertools import groupby
 from typing import Any
@@ -104,6 +105,8 @@ def solve_contiguous_trajectory(
     states, _, source_info, openings = loaded
     context: dict[str, Any] = {}
     failed_frames: list[int] = []
+    ik_result_memo = OrderedDict()
+    start_pose_proposal_memo = {}
 
     def observe_fixed(trial: argparse.Namespace) -> dict[str, np.ndarray]:
         """记录各条关节分支首个失败的绝对源帧。"""
@@ -121,6 +124,8 @@ def solve_contiguous_trajectory(
         """求解指定闭区间，并用实际输出的起点复核首帧门槛。"""
         trial = argparse.Namespace(**vars(args))
         trial._episode_loaded = loaded
+        trial._ik_result_memo = ik_result_memo
+        trial._start_pose_proposal_memo = start_pose_proposal_memo
         if not context:
             trial._placement_context = context
         trial.start_frame = first
@@ -150,6 +155,7 @@ def solve_contiguous_trajectory(
     if recover_endpoints is not None:
         trial = argparse.Namespace(**vars(args))
         trial._episode_loaded = loaded
+        trial._ik_result_memo = ik_result_memo
         trial._recover_initial_pose = False  # 整段求解已试过常规首帧恢复。
         trial.start_frame = 0
         trial.max_frames = len(states)

@@ -1396,6 +1396,9 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
         config=cfg,
         locked_joint_indices=locked_joint_indices,
     )
+    ik_result_memo = getattr(args, "_ik_result_memo", None)
+    if ik_result_memo is not None:
+        solver.ik_result_memo = ik_result_memo
     collision_checker = None
     if args.robot == "rm75b" and cfg.collision_enabled:
         from handumi.robots.self_collision import CollisionChecker, require_clear
@@ -1617,6 +1620,8 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             config=replace(cfg, max_joint_delta=None),
             locked_joint_indices=locked_joint_indices,
         )
+        if ik_result_memo is not None:
+            initial_solver.ik_result_memo = ik_result_memo
         if collision_checker is not None:
             initial_solver.config = replace(initial_solver.config, self_collision_weight=0.0)
             if retarget_mode == "absolute-tcp":
@@ -1701,6 +1706,7 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
                     runtime, initial_solver, collision_checker, robot_tcp, first_right_target, q,
                     position_limit_m=args.initial_position_tolerance_m,
                     rotation_limit_deg=args.max_ik_rotation_error_deg,
+                    proposal_memo=getattr(args, "_start_pose_proposal_memo", None),
                 )
                 raise _InitialPoseFidelityError(
                     message, seeds_tried, candidates, minimized_max_error=minimized_max_error,

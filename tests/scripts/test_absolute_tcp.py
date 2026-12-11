@@ -614,7 +614,8 @@ def test_conversion_endpoint_crop_preserves_gripper_and_interior(
         "source_start_frame_index": start, "source_end_frame_index": 7,
         "gripper_motion_frames": [3, 7], "ik_rounds": 3, "max_solver_iterations": 300,
     }
-    assert [item[0] for item in retries] == np.repeat([0, 1, 2, 9, 8] if start else [9, 8], 3).tolist()
+    # 第 8 帧超差，单独修复第 9 帧无法让区间通过验收。
+    assert [item[0] for item in retries] == np.repeat([0, 1, 2, 8] if start else [8], 3).tolist()
     for group in range(0, len(retries), 3):
         np.testing.assert_allclose(retries[group + 1][1], retries[group][2], atol=1e-6)
         np.testing.assert_allclose(retries[group + 2][1], retries[group + 1][2], atol=1e-6)
