@@ -92,6 +92,7 @@ _SETTING_KEYS = (
     "stride",
     "raw_controller_debug",
     "_recover_initial_pose",
+    "_recover_contiguous_trajectory",
 )
 _REQUIRED_ARRAYS = (
     "qpos",
@@ -131,6 +132,7 @@ _REQUIRED_ARRAYS = (
 )
 _FAILURE_PREFIXES = (
     INITIAL_FIDELITY_FAILURE,
+    "没有同时保留主要夹爪开合并通过 IK 的连续片段。",
     "Unable to find strict episode XY placement:",
 )
 
@@ -261,6 +263,7 @@ def episode_identity(
         "retargeting/dataset_placement.py",
         "scripts/replay/replay_in_sim.py",
         "scripts/replay/initial_pose_recovery.py",
+        "scripts/replay/rm75b_trajectory_recovery.py",
         "scripts/replay/replay_prepare.py",
         "scripts/replay/replay_dataset_placement.py",
         "scripts/replay/replay_placement_cache.py",

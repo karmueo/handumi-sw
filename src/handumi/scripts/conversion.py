@@ -739,6 +739,7 @@ def _replay_args_for_episode(
         and args.approach_seconds == 0.0
     ):
         replay_args._recover_initial_pose = True
+        replay_args._recover_contiguous_trajectory = True
     replay_args.cache_dir = getattr(args, "cache_dir", None)
     replay_args.no_cache = args.no_solve_cache
     replay_args.refresh_cache = getattr(args, "refresh_cache", False)
@@ -856,7 +857,7 @@ def process_episode(
     source_episode_index: int,
     task: str,
 ) -> EpisodeResult:
-    """求解完整回合，平滑合格的 RM75B 轨迹，再配对相邻帧关节状态和动作。"""
+    """求解完整回合或连续保留段，并配对相邻帧关节状态和动作。"""
     from handumi.dataset import EpisodeResult
 
     if len(states) < 2:
@@ -898,7 +899,20 @@ def process_episode(
     except SystemExit as exc:
         raise RuntimeError(str(exc)) from exc
     qpos = np.asarray(rollout["qpos"], dtype=np.float32)
-    if len(qpos) != len(states):
+    source_start = None
+    crop = rollout.get("endpoint_crop_json")
+    crop_metadata = {}
+    if crop is not None:
+        crop_metadata = json.loads(crop.item())
+        source_start = crop_metadata["source_start_frame_index"]
+        source_end = crop_metadata["source_end_frame_index"]
+        if (
+            not 0 <= source_start < source_end < len(states)
+            or source_end - source_start + 1 != len(qpos)
+            or not np.array_equal(rollout["frame_indices"], np.arange(source_start, source_end + 1))
+        ):
+            raise RuntimeError(f"源回合 {source_episode_index} 的 IK 裁剪区间无效。")
+    elif len(qpos) != len(states):
         raise RuntimeError(
             "Replay-parity solver returned "
             f"{len(qpos)} frames for {len(states)} source frames."
@@ -939,6 +953,7 @@ def process_episode(
                 rollout["initial_solve_iterations"][0]
             ),
             "gripper_source": str(rollout["gripper_source"][0]),
+            **crop_metadata,
             **(
                 {"initial_pose_recovery": json.loads(initial_pose_recovery.item())}
                 if initial_pose_recovery is not None else {}
@@ -959,6 +974,7 @@ def process_episode(
         actions=actions,
         task=task,
         source_episode_index=source_episode_index,
+        source_start_frame_index=source_start,
         calibration_id=0,
         source_kind=0,
         gripper_normalized=np.asarray(rollout["gripper_normalized"][:-1], dtype=np.float32) if getattr(args, "umi_v2", False) else None,
@@ -1329,6 +1345,13 @@ def main() -> None:
             "source_episode_index": src_idx, "status": "success",
             "output_episode_index": len(results),
         })
+        if getattr(result, "source_start_frame_index", None) is not None:
+            start = result.source_start_frame_index
+            episode_reports[-1].update(
+                source_start_frame_index=start,
+                source_end_frame_index=start + len(result.states),
+                source_retained_frame_count=len(result.states) + 1,
+            )
         results.append(result)
         print(
             f"  IK solved: {len(result.states)} frames, "

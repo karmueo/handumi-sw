@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -181,3 +182,41 @@ def continue_tcp_step(
     finally:
         solver.config = config
     return q
+
+
+def bounded_tcp_candidates(
+    solver: BimanualKinematicsSolver,
+    tool: RobotTcpCalibration,
+    previous: np.ndarray,
+    candidate: np.ndarray,
+    target_flange: np.ndarray,
+    *,
+    position_limit_m: float,
+    rotation_limit_deg: float,
+) -> Iterator[np.ndarray]:
+    """以当前候选和上一帧为初值，在原相邻帧步长内减小 TCP 最大归一化误差。"""
+    free = np.setdiff1d(solver.right_indices, solver.locked_joint_indices)
+    delta = solver.config.max_joint_delta
+    if delta is None or not len(free):
+        return
+    lower = np.maximum(np.asarray(solver.robot.joints.lower_limits)[free], previous[free] - delta)
+    upper = np.minimum(np.asarray(solver.robot.joints.upper_limits)[free], previous[free] + delta)
+    target_tcp = tool.achieved_tcp("right", target_flange)
+    target = jaxlie.SE3.from_rotation_and_translation(
+        jaxlie.SO3(jnp.asarray(pose7_to_wxyz(target_tcp))), jnp.asarray(target_tcp[:3]),
+    )
+    fk_args = (
+        solver.robot, solver.r_ee_idx, jnp.asarray(previous), jnp.asarray(free), target,
+        jaxlie.SE3.from_matrix(jnp.asarray(tool.matrices["right"], dtype=jnp.float32)),
+        jnp.asarray([position_limit_m, np.deg2rad(rotation_limit_deg)], dtype=jnp.float32),
+    )
+
+    def evaluate(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """返回 TCP 残差和自由关节雅可比。"""
+        error, jacobian = _residual_and_jacobian(*fk_args, jnp.asarray(joints, dtype=jnp.float32))
+        return np.asarray(error, dtype=float), np.asarray(jacobian, dtype=float)
+
+    for seed in (candidate[free], previous[free]):
+        q = previous.copy()
+        q[free] = _minimize_worst_tcp_error(seed, lower, upper, evaluate)
+        yield q

@@ -973,10 +973,12 @@ class _InitialPoseFidelityError(SystemExit):
         self.minimized_max_error = minimized_max_error
 
 
-def _solve_fixed_with_initial_recovery(args: argparse.Namespace) -> dict[str, np.ndarray]:
+def _solve_fixed_with_initial_recovery(args: argparse.Namespace, solve_fixed=None) -> dict[str, np.ndarray]:
     """仅在原首帧超差时尝试其他合格首帧，返回第一条通过整段验收的轨迹。"""
+    if solve_fixed is None:
+        solve_fixed = _solve_episode_fixed
     try:
-        return _solve_episode_fixed(args)
+        return solve_fixed(args)
     except _InitialPoseFidelityError as initial_failure:
         from handumi.scripts.replay.initial_pose_recovery import MAX_TRAJECTORIES
 
@@ -996,7 +998,7 @@ def _solve_fixed_with_initial_recovery(args: argparse.Namespace) -> dict[str, np
             # 缓存求解默认关闭 strict。候选仍须在逐帧求解时严格验收，避免继续试跑超差轨迹。
             trial.strict_ik = True
             try:
-                rollout = _solve_episode_fixed(trial)
+                rollout = solve_fixed(trial)
             except SystemExit as exc:
                 last_failure = str(exc)
                 continue
@@ -1031,6 +1033,13 @@ def solve_episode(args: argparse.Namespace) -> dict[str, np.ndarray]:
         raise SystemExit("Dataset-wide base placement has not been resolved.")
     if args.retarget_mode != "absolute-tcp" or policy in {"fixed", "dataset-xy-yaw"}:
         fixed = argparse.Namespace(**vars(args))
+        if getattr(fixed, "_recover_contiguous_trajectory", False):
+            from handumi.scripts.replay.rm75b_trajectory_recovery import solve_contiguous_trajectory
+
+            loaded = getattr(fixed, "_episode_loaded", None)
+            if loaded is None:
+                loaded = load_episode_states(fixed)
+            return solve_contiguous_trajectory(fixed, loaded, _solve_fixed_with_initial_recovery, _solve_episode_fixed)
         if getattr(fixed, "_recover_initial_pose", False):
             return _solve_fixed_with_initial_recovery(fixed)
         return _solve_episode_fixed(fixed)
@@ -1766,21 +1775,38 @@ def _solve_episode_fixed(args: argparse.Namespace) -> dict[str, np.ndarray]:
             except SystemExit:
                 if not (selected_index > 0 and robot_tcp is not None and getattr(args, "_retry_tcp_substeps", False)):
                     raise
-                from handumi.scripts.replay.initial_pose_recovery import continue_tcp_step
+                from handumi.scripts.replay.initial_pose_recovery import bounded_tcp_candidates, continue_tcp_step
 
-                candidate = preserve_gripper_opening(
-                    continue_tcp_step(solver, robot_tcp, previous_q, retry_right)
-                )
-                # 只检查会真正写入的相邻帧，求解器的中间姿态不进入数据集。
-                if (
-                    not np.isfinite(candidate).all()
-                    or (cfg.max_joint_delta is not None
-                        and np.max(np.abs(candidate - previous_q)) > cfg.max_joint_delta + 1e-6)
-                    or assess_candidate(candidate) is not None
-                    or not collision_checker.check_segment(previous_q, candidate).safe
-                ):
-                    raise
-                q = candidate
+                # 只验收真正写入的相邻帧，求解器的中间姿态不进入数据集。
+                def passes_retry(candidate: np.ndarray) -> bool:
+                    """复核补救解的数值、相邻帧步长、精度及连续自碰撞。"""
+                    return (
+                        np.isfinite(candidate).all()
+                        and (cfg.max_joint_delta is None
+                             or np.max(np.abs(candidate - previous_q)) <= cfg.max_joint_delta + 1e-6)
+                        and assess_candidate(candidate) is None
+                        and collision_checker.check_segment(previous_q, candidate).safe
+                    )
+
+                if getattr(args, "_recover_contiguous_trajectory", False):
+                    for candidate in bounded_tcp_candidates(
+                        solver, robot_tcp, previous_q, q, retry_right,
+                        position_limit_m=args.max_ik_position_error_m,
+                        rotation_limit_deg=args.max_ik_rotation_error_deg,
+                    ):
+                        candidate = preserve_gripper_opening(candidate)
+                        if passes_retry(candidate):
+                            q = candidate
+                            break
+                    else:
+                        candidate = None
+                else:
+                    candidate = None
+                if candidate is None:
+                    candidate = preserve_gripper_opening(continue_tcp_step(solver, robot_tcp, previous_q, retry_right))
+                    if not passes_retry(candidate):
+                        raise
+                    q = candidate
         if robot_tcp is not None:
             _require_finite_frame(frame_index, "output joint", q)
         if episode_relative or (validate_candidate_with_retry and args.robot == "rm75b" and robot_tcp is not None):
