@@ -58,7 +58,7 @@ import numpy as np
 import pandas as pd
 
 from handumi.dataset.gripper import clip_retains_gripper_cycle, read_normalized
-from handumi.dataset.jpeg import RIGHT_WRIST, jpeg_stats, read_episode_jpegs
+from handumi.dataset.jpeg import RIGHT_WRIST, cached_jpeg_stats, read_episode_jpegs
 from handumi.dataset.tabular import column_values, row_scalar
 
 # ---------------------------------------------------------------------------
@@ -717,7 +717,7 @@ def write_dataset(
             jpegs = read_episode_jpegs(source_root, ep.source_episode_index)[offset:offset + length]
             if len(jpegs) != length:
                 raise ValueError(f"源回合 {ep.source_episode_index} 的 JPEG 帧少于 IK 样本")
-            return jpegs, jpeg_stats(jpegs, jpeg_feature["shape"]), None
+            return jpegs, cached_jpeg_stats(jpegs, jpeg_feature["shape"]), None
         except (OSError, ValueError, TypeError, KeyError) as error:
             return None, {}, error
 
