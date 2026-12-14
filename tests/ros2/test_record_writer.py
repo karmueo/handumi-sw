@@ -33,21 +33,32 @@ def writer(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("record_dataset")
 
 
-def _sample(index: int, offset: float = 0.0) -> tuple[int, list[float], list[float], bytes]:
+def _sample(
+    index: int, offset: float = 0.0, gripper: float | None = None,
+) -> tuple[int, list[float], list[float], bytes]:
     """生成独立颜色的腕部图像和随帧变化的实测开度，使其与夹爪指令可区分。"""
     bgr = np.full((64, 96, 3), (45 + index * 35, 60, 200), dtype=np.uint8)
     ok, jpeg = cv2.imencode(".jpg", bgr)
     assert ok
-    state = [offset + index / 10 + joint / 100 for joint in range(7)] + [0.8 - index / 10]
+    default_openings = (0.9, 0.5, 0.85, 0.95)
+    opening = (
+        default_openings[index]
+        if gripper is None and index < len(default_openings)
+        else (0.9 if gripper is None else gripper)
+    )
+    state = [offset + index / 10 + joint / 100 for joint in range(7)] + [opening]
     command = [offset + index / 10 + 0.5 + joint / 100 for joint in range(7)] + [0.2]
     return 1 + 33_333_333 * index, state, command, jpeg.tobytes()
 
 
-def _write_episode(session: object, offset: float = 0.0) -> None:
-    """送入四个采样点并保存三个具备下一拍动作的观测。"""
+def _write_episode(
+    session: object, offset: float = 0.0, openings: list[float] | None = None,
+) -> None:
+    """送入采样点并保存具备下一拍动作的观测，默认写入 4 帧完整开合回合。"""
     episode = session.episode()
-    for index in range(4):
-        episode.add(*_sample(index, offset))
+    values = [None] * 4 if openings is None else openings
+    for index, gripper in enumerate(values):
+        episode.add(*_sample(index, offset, gripper=gripper))
     episode.finish()
 
 
@@ -330,3 +341,169 @@ def test_inherited_ipc_cancels_bad_frame_and_accepts_next_episode(tmp_path: Path
 
     data = pq.read_table(output / "episodes/000000/samples.parquet")
     assert data["frame_index"].to_pylist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("openings", "expected"),
+    [
+        ([0.9, 0.5, 0.9], True),
+        ([0.8, 0.79, 0.8], True),
+        ([0.5, 0.9, 0.5, 0.9], True),
+        ([0.9, 0.5, 0.9, 0.4, 0.85], True),
+        ([0.9, 0.8, 0.9], False),
+        ([0.95, 0.95, 0.95], False),
+        ([0.4, 0.4, 0.4], False),
+        ([0.9, 0.5, 0.5], False),
+        ([0.5, 0.9, 0.9], False),
+        ([0.75, 0.4, 0.95], False),
+        ([0.5, 0.9, 0.5], False),
+        ([], False),
+        ([0.9], False),
+        ([0.9, 0.5], False),
+    ],
+)
+def test_has_complete_gripper_cycle(
+    writer: ModuleType, openings: list[float], expected: bool,
+) -> None:
+    """检查完整夹爪开合判定及 0.8 阈值边界。"""
+    converter = importlib.import_module("convert_record")
+    assert converter._has_complete_gripper_cycle(openings) is expected
+
+
+@pytest.mark.parametrize("action_source", [None, "command", "future_state"])
+def test_convert_skips_incomplete_gripper_episodes(
+    writer: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, action_source: str | None,
+) -> None:
+    """三种调用方式保留相同的回合、观测与 JPEG，按动作来源核对全部标签及映射。"""
+    source, output = tmp_path / "raw", tmp_path / "converted"
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        _write_episode(session, 0.0, [0.9, 0.5, 0.6, 0.85])
+        _write_episode(session, 1.0, [0.95, 0.9, 0.88, 0.92])
+        _write_episode(session, 2.0, [0.9, 0.4, 0.5, 0.7])
+        _write_episode(session, 3.0, [0.85, 0.3, 0.9, 0.95])
+
+    converter = importlib.import_module("convert_record")
+    argv = ["convert", str(source), "--output", str(output), "--workers", "2"]
+    if action_source is not None:
+        argv.extend(["--action-source", action_source])
+    monkeypatch.setattr(sys, "argv", argv)
+    converter.main()
+
+    stderr = capsys.readouterr().err
+    assert "跳过夹爪开合不完整的回合（2/4）：000001, 000002" in stderr
+    dataset = LeRobotDataset("local/test", root=output, video_backend="pyav")
+    assert (dataset.num_episodes, dataset.num_frames) == (2, 6)
+    for episode, raw_index in enumerate([0, 3]):
+        table = pq.read_table(source / f"episodes/{raw_index:06d}/samples.parquet")
+        states = np.asarray(table["state"].to_pylist(), dtype=np.float32)
+        actions = np.asarray(table["command"].to_pylist(), dtype=np.float32)[1:]
+        actions[:, 7] = states[1:, 7]
+        if action_source == "future_state":
+            actions = states[1:]
+        assert read_episode_jpegs(output, episode) == [_sample(i)[3] for i in range(3)]
+        for frame_index in range(3):
+            frame = dataset[episode * 3 + frame_index]
+            np.testing.assert_array_equal(frame["observation.state"], states[frame_index])
+            np.testing.assert_array_equal(frame["action"], actions[frame_index])
+    convert_meta = json.loads((output / "meta/handumi_convert.json").read_text(encoding="utf-8"))
+    assert convert_meta == {
+        "schema_version": 2,
+        "action_source": action_source or "command",
+        "arm_action": "feedback[t+1]" if action_source == "future_state" else "command[t+1]",
+        "gripper_action": "feedback[t+1]",
+        "gripper_cycle_threshold": 0.8,
+        "total_raw_episodes": 4,
+        "source_episode_indices": [0, 3],
+        "skipped_episodes": [
+            {"source_episode_index": 1, "reason": "incomplete_gripper_cycle"},
+            {"source_episode_index": 2, "reason": "incomplete_gripper_cycle"},
+        ],
+    }
+
+
+def test_convert_rejects_unknown_action_source(writer: ModuleType, tmp_path: Path) -> None:
+    """直接调用转换接口时也拒绝未知标签，避免静默生成错误数据。"""
+    converter = importlib.import_module("convert_record")
+    with pytest.raises(ValueError, match="--action-source"):
+        converter.convert(tmp_path / "raw", tmp_path / "converted", action_source="unknown")
+    assert not (tmp_path / "converted").exists()
+
+
+def test_convert_raises_when_all_episodes_incomplete(
+    writer: ModuleType, tmp_path: Path,
+) -> None:
+    """全部回合都缺少完整夹爪开合时报错且不生成输出目录。"""
+    source, output = tmp_path / "raw", tmp_path / "converted"
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        _write_episode(session, 0.0, [0.95, 0.9, 0.85, 0.92])
+        _write_episode(session, 1.0, [0.9, 0.5, 0.4, 0.3])
+
+    converter = importlib.import_module("convert_record")
+    with pytest.raises(ValueError, match="没有包含完整夹爪开合的回合"):
+        converter.convert(source, output)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".converted.convert-*"))
+
+
+@pytest.mark.parametrize("mode", ["command", "future_state"])
+def test_return_samples_preserve_feedback_without_fabricating_commands(
+    writer: ModuleType, tmp_path: Path, mode: str,
+) -> None:
+    """回位段完成张爪，指令模式在边界截断，反馈模式保留回位和末拍。"""
+    source, output = tmp_path / "raw", tmp_path / "converted"
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        episode = session.episode()
+        for index in range(4):
+            stamp, state, command, jpeg = _sample(index)
+            episode.add(stamp, state, command if index < 2 else None, jpeg)
+        episode.finish()
+    raw = pq.read_table(source / "episodes/000000/samples.parquet")
+    assert raw["command_source"].to_pylist() == ["published", "published", "return", "return"]
+    assert raw["command"].to_pylist()[2:] == [None, None]
+    info = json.loads((source / "meta/info.json").read_text())
+    assert info["command_semantics"] == "published_or_null_during_return"
+    converter = importlib.import_module("convert_record")
+    converter.convert(source, output, action_source=mode)
+    table = pq.read_table(sorted(output.glob("data/*/*.parquet")))
+    expected = raw["state"].to_pylist()[1:]
+    if mode == "command":
+        expected = [raw["command"][1].as_py()[:7] + [expected[0][7]]]
+    assert table["action"].to_pylist() == expected
+    assert read_episode_jpegs(output, 0) == [_sample(i)[3] for i in range(len(expected))]
+
+
+def test_return_requires_two_published_samples_for_command(writer: ModuleType, tmp_path: Path) -> None:
+    """过早回位时没有下一拍指令，拒绝发布空回合，反馈模式仍可用。"""
+    source = tmp_path / "raw"
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        episode = session.episode()
+        for index in range(3):
+            stamp, state, command, jpeg = _sample(index)
+            episode.add(stamp, state, command if index == 0 else None, jpeg)
+        episode.finish()
+    converter = importlib.import_module("convert_record")
+    with pytest.raises(ValueError, match="遥操指令不足两帧"):
+        converter.convert(source, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    converter.convert(source, tmp_path / "feedback", action_source="future_state")
+
+
+def test_resume_legacy_commands(writer: ModuleType, tmp_path: Path) -> None:
+    """旧数据只读转换不改清单，续录后旧回合和带来源的新回合均可转换。"""
+    source = tmp_path / "raw"
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        _write_episode(session)
+    samples = source / "episodes/000000/samples.parquet"
+    pq.write_table(pq.read_table(samples).drop(["command_source"]), samples)
+    info = source / "meta/info.json"
+    meta = json.loads(info.read_text())
+    meta["command_semantics"] = "same_sample_published_command"
+    info.write_text(json.dumps(meta))
+    converter = importlib.import_module("convert_record")
+    converter.convert(source, tmp_path / "old")
+    assert json.loads(info.read_text()) == meta
+    with writer.RecordDataset(source, "local/test", "pick", resume=True) as session:
+        _write_episode(session)
+    assert json.loads(info.read_text())["command_semantics"] == "published_or_null_during_return"
+    converter.convert(source, tmp_path / "both")

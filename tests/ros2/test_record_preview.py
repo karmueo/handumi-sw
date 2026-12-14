@@ -36,6 +36,19 @@ def test_status_shows_valid_battery_and_saved_episodes() -> None:
     assert "追踪正常" in charging
 
 
+def test_umi_camera_status_is_independent_of_wrist_and_gripper() -> None:
+    """手持相机等待首帧、出图、超时和恢复均独立于腕相机和夹爪反馈。"""
+    status = runpy.run_path(str(PREVIEW))["_status_markdown"]
+    assert "UMI 相机 等待画面" in status({}, 0, True)
+    streaming = status({"umi_camera_ok": True}, 0, False)
+    assert "UMI 相机 正常" in streaming and "末端相机 等待画面" in streaming
+    assert "夹爪 等待反馈" in streaming
+    timeout = status({"umi_camera_ok": False, "gripper_ok": True}, 0, True)
+    assert "UMI 相机 画面超时" in timeout and "末端相机 正常" in timeout
+    assert "夹爪 正常" in timeout
+    assert "UMI 相机 正常" in status({"umi_camera_ok": True}, 0, True)
+
+
 @pytest.mark.parametrize(
     ("root", "first", "second", "second_length"),
     [("umi", "umi_tcp", "tracker", 0.075), ("robot", "actual_tcp", "target_tcp", 0.055)],

@@ -90,7 +90,7 @@ private:
 struct GripperFrame
 {
   int64_t stamp_ns;  ///< V4L2 驱动帧单调时间戳，单位纳秒。
-  double opening;  ///< 归一化开度，负值表示漏检。
+  double opening;  ///< 归一化开度，-1 表示标签漏检，-2 表示图像解码失败。
 };
 
 /** @brief 管理复用 HandUMI 双 ArUco 的 Python 子进程及最新结果非阻塞通道。 */

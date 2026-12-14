@@ -15,6 +15,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <umi_teleop/msg/teleop_command.hpp>
@@ -42,6 +43,7 @@ using SetBool = std_srvs::srv::SetBool;
 using Trigger = std_srvs::srv::Trigger;
 using Jointpos = rm_ros_interfaces::msg::Jointpos;
 using Float32 = std_msgs::msg::Float32;
+using Header = std_msgs::msg::Header;  ///< 手持相机已解码帧的采集时间。
 using Empty = std_msgs::msg::Empty;
 using TeleopCommand = msg::TeleopCommand;
 using TeleopStatus = msg::TeleopStatus;
@@ -169,6 +171,7 @@ public:
       "/umi/teleop/status", rclcpp::QoS(1).reliable().transient_local());
     tracker_pub_ = create_publisher<PoseStamped>("/umi/teleop/tracker", 1);
     battery_pub_ = create_publisher<Battery>("/umi/teleop/tracker_battery", 1);
+    umi_camera_pub_ = create_publisher<Header>("/umi/teleop/umi_camera_frame", live_feedback);
     umi_tcp_pub_ = create_publisher<PoseStamped>("/umi/teleop/umi_tcp", 1);
     target_tcp_pub_ = create_publisher<PoseStamped>("/umi/teleop/target_tcp", 1);
     actual_tcp_pub_ = create_publisher<PoseStamped>("/umi/teleop/actual_tcp", 1);
@@ -286,13 +289,23 @@ private:
     joints_ns_ = monotonic_ns();
   }
 
-  /** @brief 更新手持夹爪结果，返回超出漏检上限的新旧有效识别间隔（纳秒），否则返回零。 */
+  /**
+   * @brief 更新手持夹爪结果，向预览端发布成功解码的帧时间，标签漏检仍上报。
+   * @return 超出漏检上限的新旧有效识别间隔（纳秒），否则返回零。
+   */
   int64_t update_gripper()
   {
-    const auto frame = gripper_worker_->latest();
+    const auto frame = gripper_worker_->latest();  // 视觉进程返回的最新一帧。
     int64_t gap_ns = 0;  // 防止控制循环卡顿后用迟到的新帧掩盖超长漏检。
     if (frame && frame->stamp_ns > vision_.frame_ns && frame->stamp_ns <= monotonic_ns()) {
       vision_.frame_ns = frame->stamp_ns;
+      if (frame->opening != -2.0 && umi_camera_pub_->get_subscription_count() > 0) {
+        // 保留采集到解码的延迟，避免积压的旧帧在发布时被当成新画面。
+        const auto age_ns = monotonic_ns() - frame->stamp_ns;  // V4L2 单调帧龄，单位 ns。
+        Header header;  // 只发送采集时刻，不传输手持相机图像。
+        header.stamp = now() - rclcpp::Duration::from_nanoseconds(age_ns);
+        umi_camera_pub_->publish(header);
+      }
       if (std::isfinite(frame->opening) && frame->opening >= 0 && frame->opening <= 1) {
         if (vision_.last_valid_ns > 0 && frame->stamp_ns - vision_.last_valid_ns > gripper_loss_ns_) {
           gap_ns = frame->stamp_ns - vision_.last_valid_ns;
@@ -683,6 +696,7 @@ private:
   rclcpp::Publisher<TeleopStatus>::SharedPtr status_pub_;  ///< 接合状态和异常原因。
   rclcpp::Publisher<PoseStamped>::SharedPtr tracker_pub_;  ///< 桌面系 Tracker 原始定位。
   rclcpp::Publisher<Battery>::SharedPtr battery_pub_;  ///< 预览专用 Tracker 电量。
+  rclcpp::Publisher<Header>::SharedPtr umi_camera_pub_;  ///< 预览专用手持相机帧时间。
   rclcpp::Publisher<PoseStamped>::SharedPtr umi_tcp_pub_;  ///< 桌面坐标系 UMI TCP 位姿。
   rclcpp::Publisher<PoseStamped>::SharedPtr target_tcp_pub_;  ///< 机器人基座系目标 TCP 位姿。
   rclcpp::Publisher<PoseStamped>::SharedPtr actual_tcp_pub_;  ///< 机器人基座系实测 TCP 位姿。

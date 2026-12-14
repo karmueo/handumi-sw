@@ -17,6 +17,7 @@ import numpy as np
 import pyarrow.parquet as pq
 from PIL import Image
 
+from handumi.dataset.ros2_actions import COMMAND_SEMANTICS, LEGACY_COMMAND_SEMANTICS
 from handumi.dataset.umi_raw import FPS, MjpegAvi, _ParquetRows, write_json
 
 RAW_FORMAT = "handumi_ros2_raw_v1"
@@ -73,7 +74,7 @@ class RecordDataset:
             "fps": FPS,
             "robot_type": ROBOT_TYPE,
             "names": JOINT_NAMES,
-            "command_semantics": "same_sample_published_command",
+            "command_semantics": COMMAND_SEMANTICS,
         }
         self.output.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.output.with_name(f".{self.output.name}.lock")
@@ -108,6 +109,8 @@ class RecordDataset:
         if info.get("format") != RAW_FORMAT:
             raise ValueError("仅支持续录 ROS 原始 MJPEG 目录，旧 LeRobot 数据请保留并另选新目录")
         size = info.pop("resolution")
+        if info.get("command_semantics") == LEGACY_COMMAND_SEMANTICS:
+            self._metadata["command_semantics"] = LEGACY_COMMAND_SEMANTICS
         if info != self._metadata or len(size) != 2 or any(type(v) is not int or v <= 0 for v in size):
             raise ValueError("原始录制配置、repo-id 或 task 不匹配")
         self.size = tuple(size)
@@ -125,6 +128,11 @@ class RecordDataset:
             write_json(stage / "meta/info.json", {**self._metadata, "resolution": size})
             _atomic_publish(stage, self.output)
         else:
+            if self._metadata["command_semantics"] == LEGACY_COMMAND_SEMANTICS:
+                # 新语义兼容旧回合；先更新清单，避免中断后空指令被旧版读取器误用。
+                updated = {**self._metadata, "command_semantics": COMMAND_SEMANTICS}
+                write_json(self.output / "meta/info.json", {**updated, "resolution": size})
+                self._metadata = updated
             _atomic_publish(stage / "episodes" / f"{self.saved_episodes:06d}",
                             self.output / "episodes" / f"{self.saved_episodes:06d}")
         self.size = size
@@ -164,7 +172,7 @@ class RecordEpisode:
         self, stamp_ns: int, state: object, command: object, jpeg: bytes, *,
         image_stamp_ns: int | None = None,
     ) -> None:
-        """保存一张原始 JPEG 和纳秒时间戳，补图时保留上一张的原始时间。"""
+        """保存 JPEG 和纳秒时间戳，补图保留原始时间，回位段以 None 表示没有遥操指令。"""
         if self.closed:
             raise RuntimeError("回合已结束")
         if image_stamp_ns is None:
@@ -185,7 +193,9 @@ class RecordEpisode:
             ))
         self.rows.append({
             "frame_index": self.video.count, "stamp_ns": stamp_ns, "image_stamp_ns": image_stamp_ns,
-            "state": _robot_vector(state).tolist(), "command": _robot_vector(command).tolist(),
+            "state": _robot_vector(state).tolist(),
+            "command": None if command is None else _robot_vector(command).tolist(),
+            "command_source": "return" if command is None else "published",
         })
         self.video.append(jpeg)
         self.last_stamp = stamp_ns

@@ -19,22 +19,30 @@ namespace umi_record
 {
 using Timestamp = std::int64_t;  ///< 同一 ROS 时钟的时间戳，单位 ns。
 
-/** @brief 封口时等待晚到的接合状态，只接受保存按键之前有效的回合。 */
+/** @brief 封口时等待晚到的接合状态，区分普通保存与回位保存的脱开边界。 */
 struct SaveCutoff
 {
   Timestamp capture_started;  ///< 开始录制的 ROS 时间，单位 ns。
-  Timestamp save_requested;  ///< 按下保存的 ROS 时间，单位 ns。
+  Timestamp save_requested;  ///< 按下保存或回位保存完成的 ROS 时间，单位 ns。
   std::chrono::steady_clock::time_point grace_until;  ///< 等待晚到状态的单调时钟截止时刻。
+  std::optional<Timestamp> teleop_ended{};  ///< 录制中按 H 主动脱开遥操的 ROS 时间，单位 ns；普通保存为空。
 
   /**
-   * @brief 判断一条状态是否证明录制期间在要求保存之前已脱开。
+   * @brief 判断一条状态是否证明录制期间在允许范围内异常脱开或切换接合。
    * @param stamp 状态发布的 ROS 时间，单位 ns。
    * @param enabled 遥操是否仍接合。
    * @param same_engagement 状态是否属于录制对应的接合编号。
    */
   bool invalidated_by(Timestamp stamp, bool enabled, bool same_engagement) const
   {
-    return stamp >= capture_started && stamp <= save_requested && (!enabled || !same_engagement);
+    if (stamp < capture_started || stamp > save_requested) {
+      return false;
+    }
+    if (!same_engagement) {
+      return true;
+    }
+    const Timestamp enabled_until = teleop_ended.value_or(save_requested);  // 计划脱开后允许处于脱开状态。
+    return stamp <= enabled_until && !enabled;
   }
 
   /** @brief 判断晚到状态的等待窗口是否已经结束。 */

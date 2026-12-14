@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 def _status_markdown(header: dict, saved: int, camera_ok: bool) -> str:
-    """用大标题显示已落盘回合、当前采集时长、设备健康和电量。"""
+    """显示已保存回合、采集时长、电量和设备状态，分别判断手持与末端相机。"""
     from handumi.tracking.battery import TrackerBatteryStatus, format_battery_status_markdown
 
     battery = TrackerBatteryStatus(
@@ -32,13 +32,17 @@ def _status_markdown(header: dict, saved: int, camera_ok: bool) -> str:
     if duration is not None:
         progress += f"　·　{duration:.1f} s"
     tracking = "追踪正常" if header.get("tracker") is not None else "等待定位"
-    camera = "正常" if camera_ok else "等待画面"
+    wrist_camera = "正常" if camera_ok else "等待画面"
+    umi_camera = "等待画面"
+    if "umi_camera_ok" in header:
+        umi_camera = "正常" if header["umi_camera_ok"] else "画面超时"
     arm = "正常" if header.get("actual_tcp") is not None else "等待反馈"
     gripper = "正常" if header.get("gripper_ok") else "等待反馈"
     lines = [
         progress,
         f"Vive Tracker　{tracking}　·　电量 {format_battery_status_markdown(battery)}",
-        f"末端相机 {camera}　·　机械臂 {arm}　·　夹爪 {gripper}",
+        f"UMI 相机 {umi_camera}　·　末端相机 {wrist_camera}",
+        f"机械臂 {arm}　·　夹爪 {gripper}",
         detail,
     ]
     return "\n\n".join(f"# {line}" for line in lines if line)

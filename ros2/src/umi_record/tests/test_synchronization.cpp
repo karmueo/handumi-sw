@@ -95,4 +95,22 @@ TEST(Synchronization, LateStatusCannotInvalidateBeyondSaveCutoff)
   EXPECT_TRUE(cutoff.invalidated_by(200, false, false));
   EXPECT_FALSE(cutoff.invalidated_by(201, false, false));
 }
+
+/** @brief 录制中按 H 回位保存时，计划脱开之后同一接合的脱开状态有效，但仍拒绝脱开前故障或切换接合。 */
+TEST(Synchronization, SaveCutoffAllowsPlannedDisengageDuringReturnToSave)
+{
+  using namespace std::chrono_literals;
+  const auto time = std::chrono::steady_clock::time_point{};  // 以单调零点构造测试边界。
+  const SaveCutoff cutoff{100, 300, time + 40ms, Timestamp{200}};  // 200 ns 为按 H 主动脱开的时刻。
+
+  EXPECT_FALSE(cutoff.invalidated_by(99, false, false));
+  EXPECT_FALSE(cutoff.invalidated_by(150, true, true));
+  EXPECT_TRUE(cutoff.invalidated_by(150, false, true));
+  EXPECT_TRUE(cutoff.invalidated_by(200, false, true));
+  EXPECT_TRUE(cutoff.invalidated_by(200, true, false));
+  EXPECT_FALSE(cutoff.invalidated_by(201, false, true));
+  EXPECT_FALSE(cutoff.invalidated_by(300, false, true));
+  EXPECT_TRUE(cutoff.invalidated_by(250, false, false));
+  EXPECT_FALSE(cutoff.invalidated_by(301, false, false));
+}
 }  // namespace umi_record

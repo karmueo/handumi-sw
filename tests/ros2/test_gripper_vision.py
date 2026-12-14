@@ -1,5 +1,7 @@
 """验证遥操双标签局部搜索、原图坐标恢复及漏检回退。"""
 
+import runpy
+from pathlib import Path
 from unittest.mock import patch
 
 import cv2
@@ -27,6 +29,19 @@ def _frame(left: int, right: int | None) -> np.ndarray:
         if x is not None:
             gray[270:330, x:x + 60] = cv2.aruco.generateImageMarker(dictionary, tag, 60)
     return gray
+
+
+def test_worker_distinguishes_decode_failure_from_missing_tags() -> None:
+    """坏帧不计入相机出图，标签被遮挡仍算出图，后续正常帧能恢复开度。"""
+    script = Path(__file__).resolve().parents[2] / "ros2/src/umi_teleop/scripts/gripper_worker.py"
+    opening = runpy.run_path(str(script))["_frame_opening"]
+    detector = _estimator()
+    assert opening(b"", detector) == -2.0
+    assert opening(b"broken jpeg", detector) == -2.0
+    ok, missed = cv2.imencode(".jpg", _frame(300, None))
+    assert ok and opening(missed.tobytes(), detector) == -1.0
+    ok, valid = cv2.imencode(".jpg", _frame(300, 430))
+    assert ok and 0.0 <= opening(valid.tobytes(), detector) <= 1.0
 
 
 def test_local_search_and_same_frame_recovery():

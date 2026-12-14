@@ -4,12 +4,16 @@ import argparse
 import signal
 import time
 from pathlib import Path
+from threading import Event
 from types import FrameType
 
 import rclpy
+from geometry_msgs.msg import PoseStamped
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CompressedImage, JointState
+from sensor_msgs.msg import BatteryState, CompressedImage, JointState
 from std_msgs.msg import Empty, Float32, Header
 from std_srvs.srv import SetBool, Trigger
 from umi_teleop.msg import TeleopCommand, TeleopStatus
@@ -19,12 +23,13 @@ class MockRobot(Node):
     """在隔离的 ROS 域中模拟录制器所需的话题与服务。"""
 
     def __init__(self, jpeg: bytes, *, reliable: bool = False) -> None:
-        """用固定 JPEG 启动指定可靠性的 30 Hz 相机和独立的遥操反馈时钟。"""
+        """启动 30 Hz 腕部相机、手持相机帧时间和独立的遥操反馈时钟。"""
         super().__init__("handumi_mock_robot")
         self.jpeg = jpeg
         self.frame = 0
         self.enabled = False
         self.engagement_id = 0
+        self.home_stopped = Event()
         self.stop_at = 0.0
         self.withhold_stop = False
         self.heartbeat_seen = False
@@ -36,18 +41,37 @@ class MockRobot(Node):
         self.gripper = self.create_publisher(Float32, "/motion_control/gripper_state", 10)
         self.commands = self.create_publisher(TeleopCommand, "/umi/teleop/command", 10)
         self.status = self.create_publisher(TeleopStatus, "/umi/teleop/status", 10)
+        self.tracker = self.create_publisher(PoseStamped, "/umi/teleop/tracker", qos_profile_sensor_data)
+        self.actual_tcp = self.create_publisher(PoseStamped, "/umi/teleop/actual_tcp", qos_profile_sensor_data)
+        self.battery = self.create_publisher(BatteryState, "/umi/teleop/tracker_battery", qos_profile_sensor_data)
+        self.umi_camera = self.create_publisher(Header, "/umi/teleop/umi_camera_frame", qos_profile_sensor_data)
         self.camera = self.create_publisher(
             CompressedImage, "/usb_camera/image_raw/compressed", 20 if reliable else qos_profile_sensor_data
         )
+        self.timer_group = MutuallyExclusiveCallbackGroup()
+        self.service_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(
-            Empty, "/umi/teleop/operator_heartbeat", self._heartbeat, 10
+            Empty, "/umi/teleop/operator_heartbeat", self._heartbeat, 10,
+            callback_group=self.timer_group,
         )
-        self.create_service(SetBool, "/umi/teleop/set_enabled", self._enable)
-        self.create_service(Trigger, "/umi/teleop/set_initial_pose", self._save)
-        self.create_service(Trigger, "/umi/teleop/return_home", self._home)
-        self.create_service(Trigger, "/umi/teleop/return_home_and_open", self._home_and_open)
-        self.create_timer(0.01, self._feedback)
-        self.create_timer(1 / 30, self._camera)
+        self.create_service(
+            SetBool, "/umi/teleop/set_enabled", self._enable,
+            callback_group=self.service_group,
+        )
+        self.create_service(
+            Trigger, "/umi/teleop/set_initial_pose", self._save,
+            callback_group=self.service_group,
+        )
+        self.create_service(
+            Trigger, "/umi/teleop/return_home", self._home,
+            callback_group=self.service_group,
+        )
+        self.create_service(
+            Trigger, "/umi/teleop/return_home_and_open", self._home_and_open,
+            callback_group=MutuallyExclusiveCallbackGroup() if Path("hold_home").exists() else self.service_group,
+        )
+        self.create_timer(0.01, self._feedback, callback_group=self.timer_group)
+        self.create_timer(1 / 30, self._camera, callback_group=self.timer_group)
 
     def _save(self, _request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
         """模拟控制器保存当前关节角。"""
@@ -62,7 +86,26 @@ class MockRobot(Node):
         return self._home(request, response)
 
     def _home(self, _request: Trigger.Request, response: Trigger.Response) -> Trigger.Response:
-        """拒绝在模拟二次停止确认前回位，并记录所有请求用于检查重复调用。"""
+        """拒绝在模拟二次停止确认前回位，支持慢速回位和失败回位测试标记。"""
+        if Path("hold_home").exists():
+            self.home_stopped.clear()
+            print("MOCK_MOVING", flush=True)
+            if self.home_stopped.wait(timeout=4):
+                print("MOCK_STOP_DURING_HOME", flush=True)
+                time.sleep(0.5)  # 保持请求在途，以便检查停止后是否仍在续发心跳。
+            response.success = False
+            return response
+        if Path("slow_home").exists():
+            Path("slow_home").unlink()
+            time.sleep(0.35)
+        if Path("fail_home").exists():
+            Path("fail_home").unlink()
+            response.success = False
+            response.message = "mock home failed"
+            with Path("home_calls.log").open("a", encoding="utf-8") as log:
+                log.write(f"{self.engagement_id} False\n")
+            print("MOCK_HOME_FAIL", flush=True)
+            return response
         response.success = not self.enabled and (
             not self.engagement_id or self._stopped()
         )
@@ -73,6 +116,8 @@ class MockRobot(Node):
 
     def _heartbeat(self, _message: Empty) -> None:
         """让测试端确认操作终端已建立 ROS 通信。"""
+        if self.home_stopped.is_set() and Path("hold_home").exists():
+            Path("late_heartbeat").touch()
         if not self.heartbeat_seen:
             print("MOCK_HEARTBEAT", flush=True)
             self.heartbeat_seen = True
@@ -85,6 +130,8 @@ class MockRobot(Node):
             return response
         if request.data and not self.enabled:
             self.engagement_id += 1
+        if not request.data and not self.enabled:
+            self.home_stopped.set()
         if not request.data and self.enabled:
             self.stop_at = time.monotonic() + 0.25
         elif request.data:
@@ -117,7 +164,8 @@ class MockRobot(Node):
             name=[f"joint{index}" for index in range(7, 0, -1)],
             position=[angle + index * 0.01 for index in range(7)][::-1],
         ))
-        self.gripper.publish(Float32(data=0.35))
+        opening = 0.35 if (self.frame % 6) in (2, 3) else 0.95
+        self.gripper.publish(Float32(data=opening))
         if self.fault_requested:
             self.fault_requested = False
             self.enabled = False
@@ -145,7 +193,20 @@ class MockRobot(Node):
             ))
 
     def _camera(self) -> None:
-        """发布一帧并推进合成轨迹，按测试请求注入一次延迟或丢帧。"""
+        """模拟两路相机、定位、机械臂位姿以及低电量和充电状态。"""
+        header = Header(stamp=self.get_clock().now().to_msg())
+        self.tracker.publish(PoseStamped(header=header))
+        self.actual_tcp.publish(PoseStamped(header=header))
+        self.battery.publish(BatteryState(
+            header=header, present=True, percentage=0.09,
+            power_supply_status=(BatteryState.POWER_SUPPLY_STATUS_CHARGING
+                                 if Path("charging").exists() else BatteryState.POWER_SUPPLY_STATUS_DISCHARGING),
+        ))
+        if not Path("pause_umi_camera").exists():
+            stamp = self.get_clock().now().to_msg()
+            if Path("stale_umi_camera").exists():
+                stamp.sec -= 1
+            self.umi_camera.publish(Header(stamp=stamp))
         if not self.subscriber_seen and self.camera.get_subscription_count():
             self.subscriber_seen = True
             print("MOCK_STREAMS", flush=True)
@@ -157,8 +218,11 @@ class MockRobot(Node):
         if Path("delay_frame").exists():
             Path("delay_frame").unlink()
             time.sleep(0.022)
+        if Path("pause_wrist").exists():
+            return
+        jpeg = b"\xff\xd8bad" if Path("bad_wrist").exists() else self.jpeg
         self.camera.publish(CompressedImage(
-            header=Header(stamp=self.get_clock().now().to_msg()), format="jpeg", data=self.jpeg,
+            header=Header(stamp=self.get_clock().now().to_msg()), format="jpeg", data=jpeg,
         ))
 
 
@@ -172,11 +236,14 @@ def main() -> None:
     robot = MockRobot(args.jpeg.read_bytes(), reliable=args.reliable)
     signal.signal(signal.SIGUSR1, robot.request_fault)
     signal.signal(signal.SIGUSR2, robot.suppress_stop)
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(robot)
     try:
-        rclpy.spin(robot)
+        executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        executor.shutdown()
         robot.destroy_node()
         rclpy.try_shutdown()
 

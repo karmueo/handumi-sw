@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
@@ -30,7 +31,11 @@ from record_dataset import (
 from tqdm import tqdm
 
 from handumi.dataset.jpeg import RIGHT_WRIST, decode_jpeg_bgr
+from handumi.dataset.ros2_actions import ACTION_SOURCES, convert_action_metadata, training_sample_count
 from handumi.dataset.umi_raw import iter_mjpeg_packets
+
+# 判定一次完整夹爪开合动作的归一化开度阈值（0 全闭、1 全开）。
+GRIPPER_CYCLE_THRESHOLD = 0.8
 
 
 @dataclass(frozen=True)
@@ -56,10 +61,48 @@ def _features(image_shape: tuple[int, ...]) -> dict:
     }
 
 
+def _has_complete_gripper_cycle(
+    openings: Iterable[float], threshold: float = GRIPPER_CYCLE_THRESHOLD,
+) -> bool:
+    """检查夹爪开度序列是否包含一次从张开（>= threshold）降至闭合（< threshold）再恢复张开（>= threshold）的完整过程。"""
+    limit = np.float32(threshold)
+    seen_open = False
+    seen_closed = False
+    for value in openings:
+        opening = np.float32(value)
+        if opening >= limit:
+            if seen_closed:
+                return True
+            seen_open = True
+        elif seen_open:
+            seen_closed = True
+    return False
+
+
+def _select_episodes(
+    raw: RecordDataset, action_source: str,
+) -> tuple[list[tuple[int, int]], dict[int, str]]:
+    """按完整录制检查开合，按动作来源计算可用帧数，记录跳过原因。"""
+    kept: list[tuple[int, int]] = []
+    skipped: dict[int, str] = {}
+    for index in range(raw.saved_episodes):
+        sample_path = raw.output / "episodes" / f"{index:06d}" / "samples.parquet"
+        table = pq.read_table(sample_path)
+        count = training_sample_count(table, action_source)
+        openings = [_robot_vector(state)[-1] for state in table["state"].to_pylist()]
+        if not _has_complete_gripper_cycle(openings):
+            skipped[index] = "incomplete_gripper_cycle"
+        elif count < 2:
+            skipped[index] = "insufficient_commands"
+        else:
+            kept.append((index, count))
+    return kept, skipped
+
+
 def _episode_samples(
-    path: Path, rows: list[dict], size: tuple[int, int],
+    path: Path, rows: list[dict], size: tuple[int, int], action_source: str,
 ) -> Iterator[tuple[np.ndarray, np.ndarray, bytes]]:
-    """逐包核对时序和帧数，将当前状态和 JPEG 配对到下一拍关节指令及实测夹爪开度。"""
+    """核对时序和帧数，为当前状态和 JPEG 配对下一拍关节目标或反馈，夹爪均取实测开度。"""
     previous_stamp = 0
     state = _robot_vector(rows[0]["state"])
     width, height = size
@@ -75,21 +118,28 @@ def _episode_samples(
             if index + 1 < len(rows):
                 next_row = rows[index + 1]
                 next_state = _robot_vector(next_row["state"])
-                action = _robot_vector(next_row["command"])
-                action[-1] = next_state[-1]
+                if action_source == "command":
+                    if next_row["command"] is None:
+                        # 已在筛选时确认空指令只出现在回位后缀，继续校验剩余图像和时间戳。
+                        continue
+                    action = _robot_vector(next_row["command"])
+                    action[-1] = next_state[-1]
+                else:
+                    action = next_state
                 yield state, action, jpeg
                 state = next_state
 
 
 def _prepare_episode(
     path: Path, work: Path, size: tuple[int, int], advance: Callable[[int], None],
+    action_source: str,
 ) -> _Episode:
     """为保留的 N−1 条样本暂存原始字节，末帧仅提供动作标签。"""
     advance(0)
     work.mkdir()
     rows = pq.read_table(path / "samples.parquet").to_pylist()
     states, actions, images = [], [], []
-    with closing(_episode_samples(path, rows, size)) as samples:
+    with closing(_episode_samples(path, rows, size, action_source)) as samples:
         for index, (state, action, jpeg) in enumerate(samples):
             advance(0)
             frame = work / f"{index:06d}.jpg"
@@ -119,13 +169,15 @@ def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None
 
 
 def _convert_episodes(
-    raw: RecordDataset, dataset: LeRobotDataset, workers: int, work: Path, progress: tqdm,
+    raw: RecordDataset, dataset: LeRobotDataset, episode_indices: list[int],
+    workers: int, work: Path, progress: tqdm, action_source: str,
 ) -> None:
-    """并行准备有限数量的回合，按原顺序写入并在中止时回收任务。"""
+    """并行准备筛选保留的回合，按原顺序写入并在中止时回收任务。"""
     assert raw.size is not None
     size = raw.size
     stopped, progress_lock = Event(), Lock()
-    progress.set_postfix_str(f"并行 {workers}，已保存 0/{raw.saved_episodes}")
+    total_episodes = len(episode_indices)
+    progress.set_postfix_str(f"并行 {workers}，已保存 0/{total_episodes}")
 
     def advance(count: int) -> None:
         """累加已准备的图像帧数，收到中止请求时退出工作线程。"""
@@ -136,32 +188,35 @@ def _convert_episodes(
                 progress.update(count)
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="umi-convert") as pool:
-        def submit(index: int) -> Future[_Episode]:
+        def submit(raw_index: int) -> Future[_Episode]:
             """为原始回合分配独立的媒体暂存目录。"""
             return pool.submit(
-                _prepare_episode, raw.output / "episodes" / f"{index:06d}", work / f"episode-{index:06d}",
-                size, advance,
+                _prepare_episode, raw.output / "episodes" / f"{raw_index:06d}",
+                work / f"episode-{raw_index:06d}", size, advance, action_source,
             )
 
         pending: deque[Future[_Episode]] = deque()
         try:
-            pending.extend(submit(index) for index in range(workers))
-            for index in range(raw.saved_episodes):
+            pending.extend(submit(raw_index) for raw_index in episode_indices[:workers])
+            for pos, raw_index in enumerate(episode_indices):
                 episode = pending.popleft().result()
                 _save_episode(dataset, episode, raw.task)
-                rmtree(work / f"episode-{index:06d}")
-                if index + workers < raw.saved_episodes:
-                    pending.append(submit(index + workers))
+                rmtree(work / f"episode-{raw_index:06d}")
+                if pos + workers < total_episodes:
+                    pending.append(submit(episode_indices[pos + workers]))
                 with progress_lock:
-                    progress.set_postfix_str(f"并行 {workers}，已保存 {index + 1}/{raw.saved_episodes}")
+                    progress.set_postfix_str(f"并行 {workers}，已保存 {pos + 1}/{total_episodes}")
         finally:
             stopped.set()
             for future in pending:
                 future.cancel()
 
 
-def convert(source: Path, output: Path, *, workers: int | None = None) -> None:
-    """锁定原始录制，保留原始 JPEG 并在全部回合校验后原子发布。"""
+def convert(
+    source: Path, output: Path, *, workers: int | None = None, action_source: str = "command",
+) -> None:
+    """锁定并筛选录制，按指定来源生成下一拍标签，保留原始 JPEG 并原子发布。"""
+    action_metadata = convert_action_metadata(action_source)
     source = source.expanduser().resolve()
     output = output.expanduser().absolute()
     if workers is not None and workers < 1:
@@ -173,25 +228,53 @@ def convert(source: Path, output: Path, *, workers: int | None = None) -> None:
     with RecordDataset(source, info["repo_id"], info["task"], resume=True) as raw, TemporaryDirectory(
         prefix=f".{output.name}.convert-", dir=output.parent,
     ) as work:
+        kept, skipped = _select_episodes(raw, action_source)
+        for reason, label in (
+            ("incomplete_gripper_cycle", "夹爪开合不完整"),
+            ("insufficient_commands", "遥操指令不足两帧"),
+        ):
+            indices = [f"{index:06d}" for index, cause in skipped.items() if cause == reason]
+            if indices:
+                print(f"跳过{label}的回合（{len(indices)}/{raw.saved_episodes}）：{', '.join(indices)}",
+                      file=sys.stderr, flush=True)
+        if not kept:
+            if "insufficient_commands" in skipped.values():
+                raise ValueError("没有可用回合，遥操指令不足两帧，请使用 --action-source future_state")
+            raise ValueError(f"没有包含完整夹爪开合的回合（已跳过全部 {raw.saved_episodes} 个回合）")
+        episode_indices = [index for index, _ in kept]
         work_dir = Path(work)
         stage = work_dir / "dataset"
         assert raw.size is not None
         width, height = raw.size
-        worker_count = min(2 if workers is None else workers, raw.saved_episodes)
-        total_frames = raw.saved_frames - raw.saved_episodes
+        worker_count = min(2 if workers is None else workers, len(episode_indices))
+        total_frames = sum(count - 1 for _, count in kept)
         dataset = LeRobotDataset.create(
             repo_id=raw.repo_id, root=stage, fps=FPS, features=_features((height, width, 3)),
             robot_type=ROBOT_TYPE, use_videos=False, video_backend="pyav",
         )
         with tqdm(total=total_frames, desc="转换", unit="帧", dynamic_ncols=True) as progress:
             try:
-                _convert_episodes(raw, dataset, worker_count, work_dir, progress)
+                _convert_episodes(raw, dataset, episode_indices, worker_count, work_dir, progress, action_source)
                 progress.set_postfix_str("发布数据集")
             finally:
                 dataset.finalize()
             summary = json.loads((stage / "meta/info.json").read_text(encoding="utf-8"))
-            if summary["total_episodes"] != raw.saved_episodes or summary["total_frames"] != total_frames:
+            if summary["total_episodes"] != len(episode_indices) or summary["total_frames"] != total_frames:
                 raise ValueError("转换结果的回合数或帧数不一致")
+            convert_meta = {
+                "schema_version": 2,
+                **action_metadata,
+                "gripper_cycle_threshold": GRIPPER_CYCLE_THRESHOLD,
+                "total_raw_episodes": raw.saved_episodes,
+                "source_episode_indices": episode_indices,
+                "skipped_episodes": [
+                    {"source_episode_index": index, "reason": reason}
+                    for index, reason in skipped.items()
+                ],
+            }
+            (stage / "meta/handumi_convert.json").write_text(
+                json.dumps(convert_meta, indent=2) + "\n", encoding="utf-8",
+            )
             _atomic_publish(stage, output)
             progress.set_description_str("转换完成", refresh=False)
             progress.set_postfix_str("", refresh=False)
@@ -202,6 +285,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="已封口的 ROS 原始目录或含 raw/ 的推理录制会话")
     parser.add_argument("--output", type=Path, help="新建的 LeRobot 目录，默认为输入目录同级的 lerobot_<输入目录名>")
+    parser.add_argument(
+        "--action-source", choices=ACTION_SOURCES, default="command",
+        help="七轴取下一拍指令（默认 command）或实测反馈（future_state），夹爪均取下一拍实测开度",
+    )
     parser.add_argument(
         "--workers", type=int, metavar="N",
         help="并行准备回合数（默认 2）",
@@ -220,7 +307,7 @@ def main() -> None:
         raw_source = source
         if not (source / "meta/info.json").is_file() and (source / "raw/meta/info.json").is_file():
             raw_source = source / "raw"
-        convert(raw_source, output, workers=args.workers)
+        convert(raw_source, output, workers=args.workers, action_source=args.action_source)
     except BlockingIOError:
         parser.error("原始目录正在使用，请先退出 record")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error, av.error.FFmpegError) as exc:

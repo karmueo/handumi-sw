@@ -15,10 +15,23 @@ import yaml
 
 from handumi.calibration.umi import estimator, verify
 from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
+from handumi.grippers.aruco import GripperOpennessEstimator
+
+
+def _frame_opening(jpeg: bytes, detector: GripperOpennessEstimator) -> float:
+    """返回归一化开度，标签漏检用 -1，图像解码失败用 -2，供预览区分两种情况。"""
+    try:
+        gray = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+    except cv2.error:
+        return -2.0
+    if gray is None:
+        return -2.0
+    estimate = detector.estimate(gray, track_roi=True)
+    return -1.0 if estimate is None else estimate.openness
 
 
 def stream(calibration: Path, write_fd: int) -> None:
-    """持续处理最新相机帧，发送单调纳秒采集时间和归一化开度；漏检用 -1。"""
+    """通过私有管道发送单调纳秒采集时间和开度，负值表示该帧无可用开度。"""
     config = verify(yaml.safe_load(calibration.read_text()), require_time=False)
     if config["fourcc"].upper() != "MJPG" or not float(config["fps"]).is_integer():
         raise ValueError("手持 UMI 相机需要 MJPG 和整数 FPS")
@@ -38,9 +51,7 @@ def stream(calibration: Path, write_fd: int) -> None:
                 continue
             frame = samples[-1]
             sequence = frame.sequence
-            gray = cv2.imdecode(np.frombuffer(frame.jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
-            estimate = detector.estimate(gray, track_roi=True) if gray is not None else None
-            opening = -1.0 if estimate is None else estimate.openness
+            opening = _frame_opening(frame.jpeg, detector)
             try:
                 os.write(write_fd, struct.pack("=qd", frame.capture_time_ns, opening))
             except BlockingIOError:
