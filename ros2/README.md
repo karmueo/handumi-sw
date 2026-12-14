@@ -356,7 +356,14 @@ ros2 run umi_record convert \
 
 ### 1.5.2 混合 UMI 与 ROS2 遥操数据
 
-从仓库根目录执行。准备 `handumi convert` 输出的 RM75B 关节数据集、第 1.5.1 节转换后的 ROS2 数据集及其对应的原始录制。两份 LeRobot v3.0 数据集须使用相同的八维关节字段、腕相机格式、分辨率和帧率。生成 JPEG 训练集时，从各自的原始录制转换到新目录。两路旧视频源也可沿用原有的混合方式。[混合实现](../src/handumi/dataset/act_mix.py)
+从仓库根目录执行。准备 `handumi convert` 输出的 RM75B 关节数据集和第 1.5.1 节转换后的 ROS2 数据集。两份 LeRobot v3.0 数据集须使用相同的八维关节字段、腕相机格式、分辨率和帧率。两路旧视频源也可沿用原有的混合方式。[混合实现](../src/handumi/dataset/act_mix.py)
+
+| `--action-source` | UMI 动作 | ROS2 七轴动作 | ROS2 夹爪动作 | `--ros2-raw` |
+| --- | --- | --- | --- | --- |
+| `command`（默认） | 下一拍 IK 轨迹 | 下一拍指令 | 下一拍指令 | 必填，用于恢复完整指令 |
+| `future_state` | 下一拍 IK 轨迹 | 下一拍实测关节角 | 下一拍实测开度 | 可选，用于核对含末帧的实测反馈 |
+
+**默认指令模式**兼容旧版转换数据。混合时按转换所用的回位边界截取遥操段，从原始录制恢复完整的 `command[t+1]`，其中夹爪指令可能与单独转换时的实测开度不同。
 
 ```bash
 # 从 UMI 关节数据和 ROS2 遥操数据创建 ACT 训练集
@@ -367,7 +374,17 @@ uv run --no-sync handumi dataset prepare-act-mix \
   --output outputs/umi-act-mixed-jpeg
 ```
 
-输出保留 UMI 的 IK 状态与动作和 ROS2 的实测观测。ROS2 动作的七轴目标与右夹爪目标开度均取原始 `command[t+1]`。混合时按回合复制 JPEG 字节，并重建回合索引和归一化统计。`meta/handumi_act_mix.json` 记录各来源的回合范围，上界不包含在内。[命令参数](../src/handumi/scripts/prepare_act_mix.py)
+**未来轨迹模式**要求 ROS2 数据集已用 `--action-source future_state` 转换。旧版数据集需从原始录制重新转换。混合时逐回合核对两路 `action[:-1] == observation.state[1:]`，保留原有动作和最后一条标签。若需独立核对最后一条 ROS2 标签，可追加 `--ros2-raw` 指向对应录制。
+
+```bash
+uv run --no-sync handumi dataset prepare-act-mix \
+  --umi outputs/umi-joints-jpeg \
+  --ros2 outputs/ros2-future-state \
+  --action-source future_state \
+  --output outputs/umi-act-mixed-future-state
+```
+
+两种模式均保留 UMI 的 IK 观测和 ROS2 的实测观测，按回合复制 JPEG 字节，重建回合索引和归一化统计。`meta/handumi_act_mix.json` 版本 2 记录动作来源、各来源的动作语义、总帧数和回合范围（上界不包含在内）。仅在提供原始目录时记录 `raw_path`。[命令参数](../src/handumi/scripts/prepare_act_mix.py)
 
 表 13 ACT 混合数据集参数
 
@@ -376,7 +393,8 @@ uv run --no-sync handumi dataset prepare-act-mix \
 | `--no-sync`（`uv run`） | 使用已有环境运行 | 行为控制项 | 省略时由 uv 检查并同步环境 |
 | `--umi` | 读取 RM75B 关节数据集 | 输入目录 | 必填，使用 `handumi convert` 的输出 |
 | `--ros2` | 读取 ROS2 转换数据集 | 输入目录 | 必填，使用第 1.5.1 节的输出 |
-| `--ros2-raw` | 读取对应 ROS2 录制的原始指令 | 输入目录 | 必填，须与 `--ros2` 对应 |
+| `--action-source` | 指定与 ROS2 转换一致的动作来源 | 输入字符串 | 默认 `command`，可选 `future_state` |
+| `--ros2-raw` | 读取对应 ROS2 录制的原始样本 | 输入目录 | `command` 必填，`future_state` 可选，须与 `--ros2` 对应 |
 | `--output` | 保存混合训练集 | 输出目录 | 必填，须尚不存在 |
 | `--repo-id` | 设置训练集标识 | 输入字符串 | 默认 `local/<输出目录名>` |
 | `-h`、`--help` | 显示命令帮助 | 行为控制项 | 省略时准备混合数据集 |

@@ -150,6 +150,10 @@ def test_act_mix_cli_keeps_feedback_and_writes_all_next_commands(
     assert np.asarray(stats[_CAMERA]["std"]).shape == (3, 1, 1)
     assert stats[_CAMERA]["count"] == [9] and np.all(np.asarray(stats[_CAMERA]["std"]) > 0)
     report = json.loads((output / "meta/handumi_act_mix.json").read_text())
+    assert report["schema_version"] == 2
+    assert report["action_source"] == "command"
+    assert report["action"]["ros2"] == "command[t+1]"
+    assert "raw_path" in report["sources"]["ros2"]
     assert report["sources"]["ros2"]["episode_range"] == [2, 3]
 
     dataset = make_dataset(TrainPipelineConfig(
@@ -178,6 +182,130 @@ def _attach_jpegs(root: Path, levels: list[int]) -> list[bytes]:
     column = pa.array([{"bytes": jpeg, "path": None} for jpeg in frames])
     pq.write_table(data.append_column(_CAMERA, column), root / _DATA)
     return frames
+
+
+@pytest.fixture
+def future_inputs(mix_inputs: tuple[Path, Path, Path]) -> tuple[Path, Path, Path]:
+    """将 ROS2 样本设为下一拍实测反馈，末帧只出现在动作中。"""
+    umi, ros, raw = mix_inputs
+    table = pq.read_table(ros / _DATA)
+    states = pq.read_table(raw / _RAW)["state"].to_pylist()
+    actions = pa.array(states[1:], type=table.schema.field("action").type)
+    pq.write_table(table.set_column(table.schema.get_field_index("action"), "action", actions), ros / _DATA)
+    (ros / "meta/handumi_convert.json").write_text(json.dumps({
+        "schema_version": 2, "source_episode_indices": [0], "action_source": "future_state",
+        "arm_action": "feedback[t+1]", "gripper_action": "feedback[t+1]",
+    }), encoding="utf-8")
+    return umi, ros, raw
+
+
+def test_act_mix_future_state_without_raw(
+    future_inputs: tuple[Path, Path, Path], tmp_path: Path,
+) -> None:
+    """仅用两份 JPEG 数据集合并，核对原始动作、回合边界、ACT 窗口和统计。"""
+    umi, ros, raw = future_inputs
+    umi_images = _attach_jpegs(umi, [12, 24, 36, 48, 64, 72])
+    ros_images = _attach_jpegs(ros, [110, 130, 150])
+    raw.rename(tmp_path / "offline")
+    output = tmp_path / "mixed"
+    handumi_main(["dataset", "prepare-act-mix", "--umi", str(umi), "--ros2", str(ros),
+                  "--action-source", "future_state", "--output", str(output)])
+
+    table = pq.read_table(sorted(output.glob("data/*/*.parquet")))
+    for key in (_STATE, "action"):
+        expected = pq.read_table(umi / _DATA)[key].to_pylist() + pq.read_table(ros / _DATA)[key].to_pylist()
+        assert table[key].to_pylist() == expected
+    assert [read_episode_jpegs(output, i) for i in range(3)] == [umi_images[:3], umi_images[3:], ros_images]
+    report = json.loads((output / "meta/handumi_act_mix.json").read_text())
+    assert report["schema_version"] == 2 and report["action_source"] == "future_state"
+    assert report["action"] == {"umi": "ik_target[t+1]", "ros2": "feedback[t+1]"}
+    assert report["sources"]["umi"]["episode_range"] == [0, 2]
+    assert report["sources"]["ros2"]["episode_range"] == [2, 3]
+    assert "raw_path" not in report["sources"]["ros2"]
+    stats = json.loads((output / "meta/stats.json").read_text())
+    assert stats["action"]["count"] == [9]
+    np.testing.assert_allclose(stats["action"]["mean"], np.mean(table["action"].to_pylist(), axis=0))
+    dataset = make_dataset(TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="local/mixed", root=str(output), video_backend="pyav"),
+        policy=ACTConfig(device="cpu", chunk_size=3, n_action_steps=3),
+    ))
+    assert dataset[5]["action_is_pad"].tolist() == [False, True, True]
+    assert dataset[6]["action"].tolist() == pq.read_table(ros / _DATA)["action"].to_pylist()
+    assert dataset[8]["action_is_pad"].tolist() == [False, True, True]
+
+
+def test_act_mix_future_state_verifies_final_feedback(
+    future_inputs: tuple[Path, Path, Path], tmp_path: Path,
+) -> None:
+    """提供原始录制时保留实测标签，并能发现只在末帧出现的开度偏差。"""
+    umi, ros, raw = future_inputs
+    output = tmp_path / "mixed"
+    prepare_act_mix(umi, ros, raw, output, repo_id="local/mixed", action_source="future_state")
+    actions = pq.read_table(sorted(output.glob("data/*/*.parquet")))["action"].to_pylist()
+    assert actions[6:] == pq.read_table(ros / _DATA)["action"].to_pylist()
+    table = pq.read_table(raw / _RAW)
+    states = table["state"].to_pylist()
+    states[-1][7] += 0.125
+    pq.write_table(table.set_column(table.schema.get_field_index("state"), "state", pa.array(states)), raw / _RAW)
+    with pytest.raises(ValueError, match="下一拍实测反馈"):
+        prepare_act_mix(umi, ros, raw, tmp_path / "bad", repo_id="local/bad", action_source="future_state")
+    assert not (tmp_path / "bad").exists()
+    assert not list(tmp_path.glob(".bad.*"))
+
+
+@pytest.mark.parametrize("source", ["umi", "ros2"])
+def test_act_mix_rejects_misaligned_future_state(
+    future_inputs: tuple[Path, Path, Path], tmp_path: Path, source: str,
+) -> None:
+    """无原始录制时逐回合验证两路动作与下一拍状态的八维对齐。"""
+    umi, ros, _ = future_inputs
+    path = (umi if source == "umi" else ros) / _DATA
+    table = pq.read_table(path)
+    values = table["action"].to_pylist()
+    values[1][7] -= 0.125
+    actions = pa.array(values, type=table.schema.field("action").type)
+    pq.write_table(table.set_column(table.schema.get_field_index("action"), "action", actions), path)
+    with pytest.raises(ValueError, match="下一拍状态不符"):
+        prepare_act_mix(umi, ros, None, tmp_path / "bad", repo_id="local/bad", action_source="future_state")
+    assert not (tmp_path / "bad").exists()
+    assert not list(tmp_path.glob(".bad.*"))
+
+
+@pytest.mark.parametrize("fault", ["missing", "legacy", "command", "wrong_gripper", "wrong_mode"])
+def test_act_mix_rejects_incompatible_action_source(
+    future_inputs: tuple[Path, Path, Path], tmp_path: Path, fault: str,
+) -> None:
+    """即使数值恰好匹配，也不能忽略转换记录缺失、标签语义冲突或模式错误。"""
+    umi, ros, raw = future_inputs
+    path = ros / "meta/handumi_convert.json"
+    metadata = json.loads(path.read_text())
+    if fault == "missing":
+        path.unlink()
+    else:
+        if fault == "legacy":
+            metadata = {"schema_version": 1, "source_episode_indices": [0]}
+        elif fault == "command":
+            metadata.update(action_source="command", arm_action="command[t+1]")
+        elif fault == "wrong_gripper":
+            metadata["gripper_action"] = "command[t+1]"
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+    mode = "command" if fault == "wrong_mode" else "future_state"
+    with pytest.raises(ValueError, match="--action-source"):
+        prepare_act_mix(umi, ros, raw, tmp_path / "bad", repo_id="local/bad", action_source=mode)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_act_mix_cli_requires_raw_for_commands(
+    mix_inputs: tuple[Path, Path, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """默认指令模式仍需原始录制来恢复下一拍夹爪指令。"""
+    umi, ros, _ = mix_inputs
+    with pytest.raises(SystemExit) as error:
+        handumi_main(["dataset", "prepare-act-mix", "--umi", str(umi), "--ros2", str(ros),
+                      "--output", str(tmp_path / "bad")])
+    assert error.value.code == 2
+    assert "--ros2-raw" in capsys.readouterr().err
+    assert not (tmp_path / "bad").exists()
 
 
 def test_act_mix_preserves_jpegs_through_ik_and_training(mix_inputs, tmp_path):
@@ -263,3 +391,61 @@ def test_act_mix_rejects_existing_output(mix_inputs: tuple[Path, Path, Path], tm
     with pytest.raises(FileExistsError, match="输出已存在"):
         prepare_act_mix(*mix_inputs, output, repo_id="local/mixed")
     assert marker.is_file()
+
+
+def test_act_mix_uses_convert_source_episode_mapping(
+    mix_inputs: tuple[Path, Path, Path], tmp_path: Path,
+) -> None:
+    """ROS2 转换跳过早期回合后，混合流程按 meta/handumi_convert.json 匹配原始回合。"""
+    umi, ros, raw = mix_inputs
+    target_raw = raw / "episodes/000002/samples.parquet"
+    target_raw.parent.mkdir(parents=True)
+    (raw / _RAW).rename(target_raw)
+    (raw / "episodes/000000").rmdir()
+    (ros / "meta/handumi_convert.json").write_text(
+        json.dumps({"schema_version": 1, "source_episode_indices": [2]}),
+        encoding="utf-8",
+    )
+
+    output = tmp_path / "mixed"
+    prepare_act_mix(umi, ros, raw, output, repo_id="local/mixed")
+    table = pq.read_table(sorted(output.glob("data/*/*.parquet")))
+    raw_table = pq.read_table(target_raw)
+    assert table["action"].to_pylist()[6:] == raw_table["command"].to_pylist()[1:]
+
+    (ros / "meta/handumi_convert.json").write_text(
+        json.dumps({"schema_version": 1, "source_episode_indices": [0, 2]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="source_episode_indices"):
+        prepare_act_mix(umi, ros, raw, tmp_path / "bad_mixed", repo_id="local/mixed")
+
+
+def test_mix_uses_only_published_prefix(mix_inputs: tuple[Path, Path, Path], tmp_path: Path) -> None:
+    """混合时只恢复按 H 前的完整指令，拒绝回位段伪造的指令及中途恢复的遥操。"""
+    umi, ros, raw = mix_inputs
+    info = raw / "meta/info.json"
+    meta = json.loads(info.read_text())
+    meta["command_semantics"] = "published_or_null_during_return"
+    info.write_text(json.dumps(meta))
+    rows = pq.read_table(raw / _RAW).to_pylist()
+    for row in rows:
+        row["command_source"] = "published"
+    last = rows[-1]
+    stamp = last["stamp_ns"] + 33_333_333
+    rows.append({**last, "frame_index": 4, "stamp_ns": stamp, "image_stamp_ns": stamp,
+                 "command_source": "return", "command": None})
+    pq.write_table(pa.Table.from_pylist(rows), raw / _RAW)
+    output = tmp_path / "mixed"
+    prepare_act_mix(umi, ros, raw, output, repo_id="local/mixed")
+    actions = pq.read_table(sorted(output.glob("data/*/*.parquet")))["action"].to_pylist()
+    assert actions[6:] == [row["command"] for row in rows[1:4]]
+    rows[-1]["command"] = last["state"]
+    pq.write_table(pa.Table.from_pylist(rows), raw / _RAW)
+    with pytest.raises(ValueError, match="command_source"):
+        prepare_act_mix(umi, ros, raw, tmp_path / "bad", repo_id="local/bad")
+    rows[-1]["command"] = None
+    rows.append(last)
+    pq.write_table(pa.Table.from_pylist(rows), raw / _RAW)
+    with pytest.raises(ValueError, match="command_source"):
+        prepare_act_mix(umi, ros, raw, tmp_path / "bad", repo_id="local/bad")

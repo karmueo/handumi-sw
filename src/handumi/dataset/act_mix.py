@@ -28,6 +28,12 @@ from handumi.dataset.curation import load_dataset_info
 from handumi.dataset.jpeg import RIGHT_WRIST, jpeg_stats, read_episode_jpegs
 from handumi.dataset.paths import portable_path
 from handumi.dataset.reader import load_local_episode_table
+from handumi.dataset.ros2_actions import (
+    COMMAND_SEMANTICS,
+    LEGACY_COMMAND_SEMANTICS,
+    convert_action_metadata,
+    training_sample_count,
+)
 from handumi.dataset.writer import chunk_and_file
 
 _CAMERA = RIGHT_WRIST
@@ -113,12 +119,14 @@ def _vector(values: ArrayLike, count: int, name: str) -> np.ndarray:
     return array
 
 
-def _load_commands(
-    raw: Path, episode: int, states: np.ndarray, actions: np.ndarray
+def _verify_raw_actions(
+    raw: Path, episode: int, states: np.ndarray, actions: np.ndarray, action_source: str,
 ) -> np.ndarray:
-    """核对 ROS2 原始时序、实测反馈和已有七轴标签，返回下一拍完整指令。"""
+    """核对 ROS2 原始时序与反馈，指令模式恢复完整指令，未来轨迹模式核对含末帧的全部标签。"""
     sample_path = _inside(raw, f"episodes/{episode:06d}/samples.parquet")
-    table = pq.read_table(sample_path, columns=["frame_index", "stamp_ns", "image_stamp_ns", "state", "command"])
+    table = pq.read_table(sample_path)
+    # 与转换端共用同一条回位边界，禁止把回位反馈恢复为夹爪或关节指令。
+    table = table.slice(0, training_sample_count(table, action_source))
     count = len(states) + 1
     stamps = table["stamp_ns"].to_numpy()
     images = table["image_stamp_ns"].to_numpy()
@@ -130,16 +138,53 @@ def _load_commands(
     ):
         raise ValueError(f"{sample_path} 的原始帧数、帧序号或时间戳不符")
     feedback = _vector(table["state"].to_pylist(), count, f"{sample_path} state")
+    if not np.array_equal(states, feedback[:-1]):
+        raise ValueError(f"{sample_path} 的实测状态与 ROS2 转换产物不符")
+    if action_source == "future_state":
+        if not np.array_equal(actions, feedback[1:]):
+            raise ValueError(f"{sample_path} 的下一拍实测反馈与 ROS2 转换产物不符")
+        return actions
     commands = _vector(table["command"].to_pylist(), count, f"{sample_path} command")[1:]
-    if not np.array_equal(states, feedback[:-1]) or not np.array_equal(actions[:, :7], commands[:, :7]):
-        raise ValueError(f"{sample_path} 的实测状态或七轴指令与 ROS2 转换产物不符")
+    if not np.array_equal(actions[:, :7], commands[:, :7]):
+        raise ValueError(f"{sample_path} 的七轴指令与 ROS2 转换产物不符")
     return commands
 
 
+def _ros2_source_episode_indices(ros2: Path, episode_count: int, action_source: str) -> list[int]:
+    """核对转换动作语义和原始回合映射，仅指令模式兼容无语义记录的旧数据。"""
+    expected = convert_action_metadata(action_source)
+    meta_path = ros2 / "meta/handumi_convert.json"
+    if not meta_path.is_file():
+        if action_source == "future_state":
+            raise ValueError(f"缺少 {meta_path}，请用 convert --action-source future_state 重新转换")
+        return list(range(episode_count))
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{meta_path} 无法读取或格式无效") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{meta_path} 的回合映射格式无效")
+    version = payload.get("schema_version", 1)
+    if version == 1:
+        if action_source != "command" or any(key in payload for key in expected):
+            raise ValueError(f"{meta_path} 为旧版，请用 convert --action-source {action_source} 重新转换")
+    elif version != 2 or any(payload.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"{meta_path} 的版本或动作语义与 --action-source {action_source} 不符")
+    indices = payload.get("source_episode_indices")
+    if (
+        not isinstance(indices, list)
+        or len(indices) != episode_count
+        or any(type(index) is not int or index < 0 for index in indices)
+        or any(curr <= prev for prev, curr in zip(indices, indices[1:]))
+    ):
+        raise ValueError(f"{meta_path} 的 source_episode_indices 与回合数不符")
+    return indices
+
+
 def _episode_values(
-    source: _Source, row: dict[str, Any], raw: Path | None
+    source: _Source, row: dict[str, Any], action_source: str, raw: Path | None, raw_episode: int,
 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    """按回合读取关节表并验证帧时间，ROS2 动作从原始下发指令恢复。"""
+    """逐回合核对帧时间和未来轨迹，提供原始录制时核对反馈或恢复完整指令。"""
     episode, count = row["episode_index"], row["length"]
     name = f"{source.root} 回合 {episode}"
     loaded = load_local_episode_table(
@@ -155,10 +200,11 @@ def _episode_values(
         raise ValueError(f"{name} 的帧序号或时间戳不符")
     states = _vector(table[OBS_STATE], count, f"{name} {OBS_STATE}")
     actions = _vector(table[ACTION], count, f"{name} {ACTION}")
+    # 末帧只作为最后一个动作写入，回合内没有对应的观测行。
+    if action_source == "future_state" and not np.array_equal(actions[:-1], states[1:]):
+        raise ValueError(f"{name} 的动作与下一拍状态不符")
     if raw is not None:
-        actions = _load_commands(raw, episode, states, actions)
-    elif not np.array_equal(actions[:-1], states[1:]):
-        raise ValueError(f"{name} 的 UMI 动作与下一拍 IK 状态不符")
+        actions = _verify_raw_actions(raw, raw_episode, states, actions, action_source)
     tasks = [source.tasks[index] for index in table["task_index"]]
     return states, actions, tasks
 
@@ -195,12 +241,13 @@ def _video_stats(
 
 
 def _store_episode(
-    source: _Source, row: dict[str, Any], raw: Path | None, meta: LeRobotDatasetMetadata,
-    schema: pa.Schema, videos: dict[Path, tuple[int, int]],
+    source: _Source, row: dict[str, Any], meta: LeRobotDatasetMetadata,
+    schema: pa.Schema, videos: dict[Path, tuple[int, int]], *,
+    action_source: str, raw: Path | None, raw_episode: int,
 ) -> None:
     """写入单回合 Parquet 和图像统计，兼容原有视频回合引用。"""
     count, fps = row["length"], meta.fps
-    states, actions, tasks = _episode_values(source, row, raw)
+    states, actions, tasks = _episode_values(source, row, action_source, raw, raw_episode)
     episode_tasks = list(dict.fromkeys(tasks))
     meta.save_episode_tasks(episode_tasks)
     task_ids = {task: meta.get_task_index(task) for task in episode_tasks}
@@ -259,16 +306,20 @@ def _store_video(
 
 
 def prepare_act_mix(
-    umi: Path, ros2: Path, ros2_raw: Path, output: Path, *, repo_id: str
+    umi: Path, ros2: Path, ros2_raw: Path | None, output: Path, *, repo_id: str, action_source: str = "command",
 ) -> Path:
-    """将两个本地 v3 关节集生成独立的 ACT 训练集，成功后原子发布至新目录。"""
+    """合并两个 v3 关节集并原子发布，未来轨迹模式可将 ros2_raw 设为 None 跳过原始反馈核对。"""
     if not repo_id.strip():
         raise ValueError("数据集 repo-id 不能为空")
-    umi, ros2, ros2_raw = (path.expanduser().resolve() for path in (umi, ros2, ros2_raw))
+    if action_source == "command" and ros2_raw is None:
+        raise ValueError("--action-source command 模式必须提供 --ros2-raw")
+    umi, ros2 = umi.expanduser().resolve(), ros2.expanduser().resolve()
+    if ros2_raw is not None:
+        ros2_raw = ros2_raw.expanduser().resolve()
     output = output.expanduser().absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"输出已存在：{output}")
-    if umi == ros2 or any(output.resolve().is_relative_to(root) for root in (umi, ros2, ros2_raw)):
+    if umi == ros2 or any(output.resolve().is_relative_to(root) for root in (umi, ros2, ros2_raw) if root is not None):
         raise ValueError("请指定不同的输入数据集，输出目录须在输入目录之外")
     virtual, real = _read_source(umi), _read_source(ros2)
     camera_type = real.features[_CAMERA]["dtype"]
@@ -276,13 +327,14 @@ def prepare_act_mix(
         raise ValueError("UMI 与 ROS2 腕相机格式不同，请用对应原始录制重新转换为 JPEG 图像数据集")
     if virtual.features != real.features or virtual.info["fps"] != real.info["fps"]:
         raise ValueError("UMI 与 ROS2 的关节字段、腕相机规格和帧率须一致")
-    raw_info = load_dataset_info(ros2_raw)
-    height, width, _ = real.features[_CAMERA]["shape"]
-    if (raw_info["format"], raw_info["robot_type"], raw_info["command_semantics"],
-        raw_info["fps"], raw_info["names"], raw_info["resolution"]) != (
-        "handumi_ros2_raw_v1", "rm75b", "same_sample_published_command", real.info["fps"], _JOINT_NAMES, [width, height],
-    ):
-        raise ValueError(f"{ros2_raw} 的 ROS2 原始格式、指令语义或相机规格不符")
+    ros2_raw_indices = _ros2_source_episode_indices(ros2, len(real.episodes), action_source)
+    if ros2_raw is not None:
+        raw_info = load_dataset_info(ros2_raw)
+        height, width, _ = real.features[_CAMERA]["shape"]
+        if raw_info["command_semantics"] not in (COMMAND_SEMANTICS, LEGACY_COMMAND_SEMANTICS) or (
+            raw_info["format"], raw_info["robot_type"], raw_info["fps"], raw_info["names"], raw_info["resolution"],
+        ) != ("handumi_ros2_raw_v1", "rm75b", real.info["fps"], _JOINT_NAMES, [width, height]):
+            raise ValueError(f"{ros2_raw} 的 ROS2 原始格式、指令语义或相机规格不符")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}.") as workspace:
         build = Path(workspace) / "dataset"
@@ -293,23 +345,34 @@ def prepare_act_mix(
         schema = get_hf_features_from_features(meta.features).arrow_schema
         videos: dict[Path, tuple[int, int]] = {}
         try:
-            for source, raw in ((virtual, None), (real, ros2_raw)):
-                for row in tqdm(source.episodes, desc=source.root.name, unit="回合"):
-                    _store_episode(source, row, raw, meta, schema, videos)
+            for source, mode, raw, raw_indices in (
+                (virtual, "future_state", None, None),
+                (real, action_source, ros2_raw, ros2_raw_indices),
+            ):
+                for row_index, row in enumerate(tqdm(source.episodes, desc=source.root.name, unit="回合")):
+                    _store_episode(
+                        source, row, meta, schema, videos, action_source=mode, raw=raw,
+                        raw_episode=row_index if raw_indices is None else raw_indices[row_index],
+                    )
         finally:
             meta.finalize()
         report = {
-            "schema_version": 1, "repo_id": repo_id,
-            "action": {"umi": "ik_target[t+1]", "ros2": "command[t+1]"},
+            "schema_version": 2, "repo_id": repo_id, "action_source": action_source,
+            "action": {
+                "umi": "ik_target[t+1]",
+                "ros2": "command[t+1]" if action_source == "command" else "feedback[t+1]",
+            },
             "observation_state": {"umi": "ik_target[t]", "ros2": "feedback[t]"},
             "sources": {
                 "umi": {"path": portable_path(umi), "episode_range": [0, len(virtual.episodes)],
                         "total_frames": virtual.info["total_frames"]},
-                "ros2": {"path": portable_path(ros2), "raw_path": portable_path(ros2_raw),
+                "ros2": {"path": portable_path(ros2),
                          "episode_range": [len(virtual.episodes), meta.total_episodes],
                          "total_frames": real.info["total_frames"]},
             },
         }
+        if ros2_raw is not None:
+            report["sources"]["ros2"]["raw_path"] = portable_path(ros2_raw)
         (build / "meta/handumi_act_mix.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if output.exists() or output.is_symlink():
             raise FileExistsError(f"输出已存在：{output}")
