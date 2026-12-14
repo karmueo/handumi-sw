@@ -43,3 +43,11 @@ def test_teleop_launch_forwards_installed_device_configs(tmp_path, monkeypatch):
         "camera_config": str(camera_config),
         "enable_usb_camera": "true",
     }
+
+
+def test_shipped_translation_scale() -> None:
+    """随附启动配置将三轴相对位移放大到 1.5 倍。"""
+    import yaml
+
+    config = Path(__file__).resolve().parents[2] / "ros2/src/umi_teleop/config/teleop.yaml"
+    assert yaml.safe_load(config.read_text())["umi_teleop"]["ros__parameters"]["translation_scale"] == 1.5

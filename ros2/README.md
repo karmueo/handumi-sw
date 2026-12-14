@@ -181,7 +181,7 @@ uv run pytest \
 | `operator_timeout_ms` | 限制录制终端心跳间隔 | 输入正整数 | 默认 500 ms |
 | `gripper_fresh_ms` | 限制可更新开度命令的识别年龄 | 输入正整数 | 默认 100 ms，有效值取配置值与 `gripper_loss_timeout_ms` 中的较小值 |
 | `gripper_loss_timeout_ms` | 漏检超时后脱开并取消录制 | 输入正整数 | 默认 500 ms |
-| `translation_scale` | 缩放桌面三轴的相对平移 | 输入正有限数值 | 节点和随附配置均为 1.0 |
+| `translation_scale` | 缩放桌面三轴的相对平移 | 输入正有限数值 | 随附 `teleop.yaml` 为 **1.5**，未加载配置时节点默认为 1.0。手持端移动 10 cm 时，随附配置请求 TCP 移动 15 cm，姿态和开度不缩放 |
 | `max_joint_speed_rad_s` | 限制关节速度 | 输入正有限浮点数 | 默认 1.0 rad/s，同时受 URDF 限制 |
 | `max_ik_jump_rad` | 限制逆解相对上一条已发指令的单轴跳变 | 输入正有限浮点数 | 默认 0.15 rad |
 | `max_tracking_error_rad` | 限制实测角与上一条及待发指令的单轴偏差 | 输入正有限浮点数 | 默认 0.20 rad |
