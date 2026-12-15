@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 与 convert 共用 HandUMI 环境，从已加载的遥操包读取 SDK 工具和默认标定配置。
+set -eu
+UMI_TELEOP_PREFIX="$(ros2 pkg prefix umi_teleop)"
+export UMI_TELEOP_PREFIX
+exec "${HANDUMI_PYTHON:-$PWD/.venv/bin/python}" "$(dirname "$0")/migrate_tcp.py" "$@"

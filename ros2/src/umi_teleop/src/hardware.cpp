@@ -162,6 +162,12 @@ bool wait_until_exited(pid_t child, std::chrono::milliseconds timeout)
 }
 }  // namespace
 
+/** @brief 只加载机器人 TCP，不依赖桌面或手持端标定。 */
+Eigen::Isometry3d load_robot_tcp(const std::string &path)
+{
+  return calibrated_tool(YAML::LoadFile(path));
+}
+
 Geometry load_geometry(
   const std::string &umi_calibration, const std::string &robot_table_calibration,
   const std::string &robot_tcp_calibration)
@@ -169,7 +175,7 @@ Geometry load_geometry(
   return {
     rigid_transform(YAML::LoadFile(umi_calibration)["tracker_tcp"], "tracker_tcp"),
     calibrated_rotation(YAML::LoadFile(robot_table_calibration)),
-    calibrated_tool(YAML::LoadFile(robot_tcp_calibration))
+    load_robot_tcp(robot_tcp_calibration)
   };
 }
 

@@ -124,6 +124,7 @@ def test_act_mix_cli_keeps_feedback_and_writes_all_next_commands(
     """通过 CLI 生成可读取的数据集并检查输入文件、任务、视频帧、索引和统计。"""
     umi, ros, raw = mix_inputs
     output = tmp_path / "mixed"
+    tcp = _attach_tcp(ros, 20)
     input_paths = [umi / _DATA, umi / _EPISODES, ros / _DATA, raw / _RAW]
     before = [path.read_bytes() for path in input_paths]
     handumi_main(["dataset", "prepare-act-mix", "--umi", str(umi), "--ros2", str(ros),
@@ -162,6 +163,8 @@ def test_act_mix_cli_keeps_feedback_and_writes_all_next_commands(
     ))
     assert len(dataset) == 9
     assert dataset[5]["action_is_pad"].tolist() == [False, True, True]
+    for key, values in tcp.items():
+        assert dataset[6][key].tolist() == values[0]
     assert dataset[6]["action"].tolist() == raw_table["command"].to_pylist()[1:]
     assert dataset[3][_CAMERA].float().mean().item() == pytest.approx(60, abs=3)
     assert dataset[6][_CAMERA].float().mean().item() == pytest.approx(110, abs=3)
@@ -449,3 +452,61 @@ def test_mix_uses_only_published_prefix(mix_inputs: tuple[Path, Path, Path], tmp
     pq.write_table(pa.Table.from_pylist(rows), raw / _RAW)
     with pytest.raises(ValueError, match="command_source"):
         prepare_act_mix(umi, ros, raw, tmp_path / "bad", repo_id="local/bad")
+
+
+def _attach_tcp(root: Path, offset: int) -> dict[str, list]:
+    """生成按帧变化的基座系位姿，交替模拟实际或目标缺失。"""
+    info = load_info(root)
+    table = pq.read_table(root / _DATA)
+    valid = [[1, 1], [0, 1], [1, 0]] * info["total_episodes"]
+    keys = ["actual_tcp", "target_tcp"]
+    columns = {"observation.tcp_valid": valid}
+    for side, key in enumerate(keys):
+        columns[f"observation.{key}"] = [
+            [offset + index + side / 2, 0, 0, 0, 0, 0, 1] if mask[side] else [0] * 7
+            for index, mask in enumerate(valid)
+        ]
+    for key, values in columns.items():
+        names = keys if key == "observation.tcp_valid" else ["x", "y", "z", "qx", "qy", "qz", "qw"]
+        dtype = "int64" if key == "observation.tcp_valid" else "float32"
+        info["features"][key] = {"dtype": dtype, "shape": [len(names)], "names": names}
+        table = table.append_column(key, pa.array(values, type=pa.list_(pa.from_numpy_dtype(dtype), len(names))))
+    (root / "meta/info.json").write_text(json.dumps(info))
+    pq.write_table(table, root / _DATA)
+    return columns
+
+
+@pytest.mark.parametrize("sources", ["ros", "umi", "both"])
+def test_mix_tcp_observations(
+    future_inputs: tuple[Path, Path, Path], tmp_path: Path, sources: str,
+) -> None:
+    """验证 JPEG 混合保留同帧位姿、有效标记和统计，缺列的来源补零。"""
+    umi, ros, _ = future_inputs
+    _attach_jpegs(umi, [12, 24, 36, 48, 64, 72])
+    _attach_jpegs(ros, [110, 130, 150])
+    left = _attach_tcp(umi, 10) if sources != "ros" else {}
+    right = _attach_tcp(ros, 20) if sources != "umi" else {}
+    output = tmp_path / "mixed"
+    prepare_act_mix(umi, ros, None, output, repo_id="local/mixed", action_source="future_state")
+    table = pq.read_table(sorted(output.glob("data/*/*.parquet")))
+    stats = json.loads((output / "meta/stats.json").read_text())
+    features = load_info(output)["features"]
+    for key, values in (left or right).items():
+        zeros = [0] * len(values[0])
+        expected = left.get(key, [zeros] * 6) + right.get(key, [zeros] * 3)
+        assert table[key].to_pylist() == expected
+        assert features[key] == load_info(umi if left else ros)["features"][key]
+        np.testing.assert_allclose(stats[key]["mean"], np.mean(expected, axis=0))
+
+
+def test_mix_invalid_tcp(mix_inputs: tuple[Path, Path, Path], tmp_path: Path) -> None:
+    """拒绝无效的 TCP 标记，避免把损坏的数据发布为训练集。"""
+    umi, ros, raw = mix_inputs
+    _attach_tcp(ros, 20)
+    table = pq.read_table(ros / _DATA)
+    key = "observation.tcp_valid"
+    pq.write_table(table.set_column(table.schema.get_field_index(key), key, pa.array([[1, 2]] * 3)), ros / _DATA)
+    output = tmp_path / "mixed"
+    with pytest.raises(ValueError, match="tcp_valid"):
+        prepare_act_mix(umi, ros, raw, output, repo_id="local/mixed")
+    assert not output.exists()

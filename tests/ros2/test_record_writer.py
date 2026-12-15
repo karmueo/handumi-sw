@@ -18,6 +18,7 @@ from typing import BinaryIO
 import av
 import cv2
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -104,7 +105,7 @@ def test_convert_cli_output(
 def test_next_frame_labels_and_resume(
     writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证回合顺序、原始 JPEG、下一拍关节指令和实测夹爪开度。"""
+    """验证回合顺序、原始 JPEG、默认的下一拍实测关节角和夹爪开度。"""
     converter = importlib.import_module("convert_record")
     second_ready = Event()
     prepare = converter._prepare_episode
@@ -161,9 +162,7 @@ def test_next_frame_labels_and_resume(
             assert int(frame["episode_index"]) == start // 3
             assert int(frame["frame_index"]) == index
             assert np.allclose(frame["observation.state"], _sample(index, offset)[1])
-            _, next_state, next_command, _ = _sample(index + 1, offset)
-            np.testing.assert_allclose(frame["action"][:7], next_command[:7])
-            assert float(frame["action"][-1]) == pytest.approx(next_state[-1])
+            np.testing.assert_allclose(frame["action"], _sample(index + 1, offset)[1])
             jpeg = _sample(index)[3]
             bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
             expected = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255
@@ -397,10 +396,10 @@ def test_convert_skips_incomplete_gripper_episodes(
     for episode, raw_index in enumerate([0, 3]):
         table = pq.read_table(source / f"episodes/{raw_index:06d}/samples.parquet")
         states = np.asarray(table["state"].to_pylist(), dtype=np.float32)
-        actions = np.asarray(table["command"].to_pylist(), dtype=np.float32)[1:]
-        actions[:, 7] = states[1:, 7]
-        if action_source == "future_state":
-            actions = states[1:]
+        actions = states[1:]
+        if action_source == "command":
+            actions = np.asarray(table["command"].to_pylist(), dtype=np.float32)[1:]
+            actions[:, 7] = states[1:, 7]
         assert read_episode_jpegs(output, episode) == [_sample(i)[3] for i in range(3)]
         for frame_index in range(3):
             frame = dataset[episode * 3 + frame_index]
@@ -409,8 +408,8 @@ def test_convert_skips_incomplete_gripper_episodes(
     convert_meta = json.loads((output / "meta/handumi_convert.json").read_text(encoding="utf-8"))
     assert convert_meta == {
         "schema_version": 2,
-        "action_source": action_source or "command",
-        "arm_action": "feedback[t+1]" if action_source == "future_state" else "command[t+1]",
+        "action_source": action_source or "future_state",
+        "arm_action": "command[t+1]" if action_source == "command" else "feedback[t+1]",
         "gripper_action": "feedback[t+1]",
         "gripper_cycle_threshold": 0.8,
         "total_raw_episodes": 4,
@@ -484,9 +483,9 @@ def test_return_requires_two_published_samples_for_command(writer: ModuleType, t
         episode.finish()
     converter = importlib.import_module("convert_record")
     with pytest.raises(ValueError, match="遥操指令不足两帧"):
-        converter.convert(source, tmp_path / "bad")
+        converter.convert(source, tmp_path / "bad", action_source="command")
     assert not (tmp_path / "bad").exists()
-    converter.convert(source, tmp_path / "feedback", action_source="future_state")
+    converter.convert(source, tmp_path / "feedback")
 
 
 def test_resume_legacy_commands(writer: ModuleType, tmp_path: Path) -> None:
@@ -495,7 +494,7 @@ def test_resume_legacy_commands(writer: ModuleType, tmp_path: Path) -> None:
     with writer.RecordDataset(source, "local/test", "pick") as session:
         _write_episode(session)
     samples = source / "episodes/000000/samples.parquet"
-    pq.write_table(pq.read_table(samples).drop(["command_source"]), samples)
+    pq.write_table(pq.read_table(samples).drop(["command_source", "actual_tcp", "target_tcp"]), samples)
     info = source / "meta/info.json"
     meta = json.loads(info.read_text())
     meta["command_semantics"] = "same_sample_published_command"
@@ -503,7 +502,268 @@ def test_resume_legacy_commands(writer: ModuleType, tmp_path: Path) -> None:
     converter = importlib.import_module("convert_record")
     converter.convert(source, tmp_path / "old")
     assert json.loads(info.read_text()) == meta
+    old = LeRobotDataset("local/test", root=tmp_path / "old", video_backend="pyav")
+    np.testing.assert_array_equal(old[0]["observation.tcp_valid"], [0, 0])
+    for key in ("actual_tcp", "target_tcp"):
+        np.testing.assert_array_equal(old[0][f"observation.{key}"], np.zeros(7))
     with writer.RecordDataset(source, "local/test", "pick", resume=True) as session:
         _write_episode(session)
     assert json.loads(info.read_text())["command_semantics"] == "published_or_null_during_return"
     converter.convert(source, tmp_path / "both")
+
+
+def test_tcp_after_missing_row_group(writer: ModuleType, tmp_path: Path) -> None:
+    """首批位姿全空时仍可恢复写入，回位只保留实际位姿。"""
+    output = tmp_path / "tcp"
+    actual = [0.1, 0.2, 0.3, 0.0, 0.6, 0.0, 0.8]
+    target = [0.4, 0.5, 0.6, 0.6, 0.0, 0.8, 0.0]
+    _, state, command, jpeg = _sample(0)
+    with writer.RecordDataset(output, "local/test", "pick") as session:
+        episode = session.episode()
+        for stamp in range(1, 129):
+            episode.add(stamp, state, command, jpeg)
+        episode.add(129, state, command, jpeg, actual_tcp=actual, target_tcp=target)
+        episode.add(130, state, None, jpeg, actual_tcp=actual, target_tcp=target)
+        episode.finish()
+    table = pq.read_table(output / "episodes/000000/samples.parquet")
+    assert table["actual_tcp"].to_pylist() == [None] * 128 + [actual, actual]
+    assert table["target_tcp"].to_pylist() == [None] * 128 + [target, None]
+
+
+def test_invalid_tcp(writer: ModuleType, tmp_path: Path) -> None:
+    """拒绝维度错误或非有限的 TCP 样本。"""
+    with writer.RecordDataset(tmp_path / "tcp", "local/test", "pick") as session:
+        episode = session.episode()
+        try:
+            with pytest.raises(TypeError, match="TCP"):
+                episode.add(*_sample(0), actual_tcp=[0.0] * 6)
+            with pytest.raises(ValueError, match="TCP"):
+                episode.add(*_sample(0), target_tcp=[float("nan")] * 7)
+        finally:
+            episode.close()
+
+
+def test_invalid_tcp_quaternions_are_missing(writer: ModuleType, tmp_path: Path) -> None:
+    """坏四元数只使本路位姿失效，旧表中的坏值也不能被转换为有效观测。"""
+    source, output = tmp_path / "raw", tmp_path / "converted"
+    valid = [1, 2, 3, 0, 0, 0, 1]
+    zero = [0] * 7
+    scaled = [1, 2, 3, 0, 0, 0, 2]
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        episode = session.episode()
+        for index, (actual, target) in enumerate([(zero, valid), (valid, scaled), (valid, valid), (valid, valid)]):
+            episode.add(*_sample(index), actual_tcp=actual, target_tcp=target)
+        episode.finish()
+    path = source / "episodes/000000/samples.parquet"
+    table = pq.read_table(path)
+    assert table["actual_tcp"].to_pylist() == [None, valid, valid, valid]
+    assert table["target_tcp"].to_pylist() == [valid, None, valid, valid]
+    # 模拟旧录制器已将非单位四元数写入原表。
+    rows = table.to_pylist()
+    rows[2].update(actual_tcp=scaled, target_tcp=zero)
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), path)
+    importlib.import_module("convert_record").convert(source, output)
+    converted = pq.read_table(next(output.glob("data/*/*.parquet")))
+    assert converted["observation.tcp_valid"].to_pylist() == [[0, 1], [1, 0], [0, 0]]
+    assert converted["observation.actual_tcp"].to_pylist() == [zero, valid, zero]
+    assert converted["observation.target_tcp"].to_pylist() == [valid, zero, zero]
+
+
+@pytest.mark.parametrize("mode", ["future_state", "command"])
+def test_convert_tcp_observations(writer: ModuleType, tmp_path: Path, mode: str) -> None:
+    """两路 TCP 跟随当前图像，缺失和回位分别标记，不随下一拍动作平移。"""
+    source, output = tmp_path / "raw", tmp_path / "converted"
+    actual = [[i + 0.1, 0.2, 0.3, 0.0, 0.6, 0.0, 0.8] for i in range(5)]
+    target = [[i + 0.4, 0.5, 0.6, 0.6, 0.0, 0.8, 0.0] for i in range(5)]
+    with writer.RecordDataset(source, "local/test", "pick") as session:
+        episode = session.episode()
+        for index in range(5):
+            stamp, state, command, jpeg = _sample(index)
+            episode.add(
+                stamp, state, command if index < 3 else None, jpeg,
+                actual_tcp=None if index == 1 else actual[index], target_tcp=target[index],
+            )
+        episode.finish()
+    importlib.import_module("convert_record").convert(source, output, action_source=mode)
+    dataset = LeRobotDataset("local/test", root=output, video_backend="pyav")
+    assert len(dataset) == (4 if mode == "future_state" else 2)
+    assert dataset.features["observation.tcp_valid"]["names"] == ["actual_tcp", "target_tcp"]
+    for key in ("observation.actual_tcp", "observation.target_tcp"):
+        assert dataset.features[key]["names"] == ["x", "y", "z", "qx", "qy", "qz", "qw"]
+    for index in range(len(dataset)):
+        frame = dataset[index]
+        np.testing.assert_array_equal(frame["observation.tcp_valid"], [index != 1, index < 3])
+        np.testing.assert_allclose(frame["observation.actual_tcp"], actual[index] if index != 1 else np.zeros(7))
+        np.testing.assert_allclose(frame["observation.target_tcp"], target[index] if index < 3 else np.zeros(7))
+
+
+@pytest.fixture
+def legacy_tcp_input(
+    writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ModuleType, Path, Path]:
+    """构造旧版五列回合、带回位标记的回合以及已有在线 TCP 的回合。"""
+    root = tmp_path / "raw"
+    calibration = tmp_path / "tool.yaml"
+    calibration.write_text("test calibration")
+    with writer.RecordDataset(root, "local/test", "pick") as session:
+        _write_episode(session)
+        episode = session.episode()
+        for index in range(4):
+            stamp, state, command, jpeg = _sample(index)
+            episode.add(stamp, state, command if index < 2 else None, jpeg)
+        episode.finish()
+        _write_episode(session)
+    for index in range(2):
+        path = root / f"episodes/{index:06d}/samples.parquet"
+        drop = ["actual_tcp", "target_tcp"]
+        if index == 0:
+            drop.append("command_source")
+        pq.write_table(pq.read_table(path).drop(drop), path)
+    info = root / "meta/info.json"
+    meta = json.loads(info.read_text())
+    meta["command_semantics"] = "same_sample_published_command"
+    info.write_text(json.dumps(meta))
+    migration = importlib.import_module("migrate_tcp")
+
+    def fake_fk(executable: Path, tool: Path, joints: np.ndarray) -> np.ndarray:
+        """用前三轴弧度代替平移，使错帧、混用反馈与指令可直接检测。"""
+        assert tool.read_bytes() == calibration.read_bytes()
+        return np.column_stack((joints[:, :3], np.tile([0, 0, 0, 1], (len(joints), 1))))
+
+    monkeypatch.setattr(migration, "_fk", fake_fk)
+    return migration, root, calibration
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_migrate_rejects_unmarked_null_commands(
+    legacy_tcp_input: tuple[ModuleType, Path, Path], dry_run: bool,
+) -> None:
+    """缺少来源列时不能把尾部空指令推断成回位，预检与正式迁移均不得发布文件。"""
+    migration, root, tool = legacy_tcp_input
+    path = root / "episodes/000001/samples.parquet"
+    pq.write_table(pq.read_table(path).drop(["command_source"]), path)
+    before = _snapshot(root)
+    with pytest.raises(ValueError, match="回合 000001.*未标记来源的原始指令不能为空"):
+        migration.migrate(root, Path("fk"), tool, dry_run=dry_run)
+    assert _snapshot(root) == before
+    assert not (root.parent / "raw_backup_before_tcp").exists()
+
+
+def test_migrate_tcp_and_resume(
+    legacy_tcp_input: tuple[ModuleType, Path, Path], writer: ModuleType, tmp_path: Path,
+) -> None:
+    """预检不落盘，迁移保留旧列和视频，模拟续录后转换及混合保留同帧 TCP。"""
+    from handumi.dataset.act_mix import prepare_act_mix
+
+    migration, root, tool = legacy_tcp_input
+    before = _snapshot(root)
+    backup = tmp_path / "raw_backup_before_tcp"
+    migration.migrate(root, Path("fk"), tool, dry_run=True)
+    assert not backup.exists() and _snapshot(root) == before
+    migration.migrate(root, Path("fk"), tool)
+    report = json.loads((root / "meta/tcp_migration.json").read_text())
+    assert report["episodes"] == [0, 1] and report["frames"] == 8
+    assert report["calibration_sha256"] == sha256(tool.read_bytes()).hexdigest()
+    for name, digest in before.items():
+        if name.endswith("samples.parquet") and "000002" not in name:
+            assert sha256((backup / name).read_bytes()).hexdigest() == digest
+            old, new = (pq.read_table(base / name) for base in (backup, root))
+            assert new.select(old.column_names).equals(old)
+            assert new.schema.equals(writer.SAMPLE_SCHEMA)
+            for row in new.to_pylist():
+                np.testing.assert_array_equal(row["actual_tcp"][:3], row["state"][:3])
+                if row["command"] is None:
+                    assert row["target_tcp"] is None
+                else:
+                    np.testing.assert_array_equal(row["target_tcp"][:3], row["command"][:3])
+        else:
+            assert sha256((root / name).read_bytes()).hexdigest() == digest
+    assert not list(backup.rglob("*.avi"))
+    with writer.RecordDataset(root, "local/test", "pick", resume=True) as session:
+        assert session.saved_episodes == 3
+        episode = session.episode()
+        for index in range(4):
+            episode.add(*_sample(index), actual_tcp=[1, 2, 3, 0, 0, 0, 1], target_tcp=[4, 5, 6, 0, 0, 0, 1])
+        episode.finish()
+    after = _snapshot(root)
+    migration.migrate(root, Path("fk"), tool)
+    assert _snapshot(root) == after
+    converter = importlib.import_module("convert_record")
+    virtual, real, mixed = (tmp_path / name for name in ("virtual", "real", "mixed"))
+    converter.convert(root, virtual)
+    converter.convert(root, real)
+    prepare_act_mix(virtual, real, root, mixed, repo_id="local/mixed", action_source="future_state")
+    table = pq.read_table(sorted(mixed.glob("data/*/*.parquet")))
+    assert table["observation.tcp_valid"].to_pylist()[12:] == (
+        [[1, 1]] * 5 + [[1, 0]] + [[0, 0]] * 3 + [[1, 1]] * 3
+    )
+    assert table["observation.actual_tcp"][-1].as_py() == [1, 2, 3, 0, 0, 0, 1]
+
+
+def test_migrate_tcp_rollback_and_retry(
+    legacy_tcp_input: tuple[ModuleType, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第二次替换失败时恢复旧表，模拟强制中断后重跑只补齐未完成的表。"""
+    migration, root, tool = legacy_tcp_input
+    before = _snapshot(root)
+    replace = os.replace
+    second = root / "episodes/000001/samples.parquet"
+
+    def fail_second(src: Path, dest: Path) -> None:
+        """模拟单次写入错误。"""
+        if dest == second:
+            monkeypatch.setattr(os, "replace", replace)
+            raise OSError("写入中断")
+        replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", fail_second)
+    with pytest.raises(OSError, match="写入中断"):
+        migration.migrate(root, Path("fk"), tool)
+    assert _snapshot(root) == before
+    migration.migrate(root, Path("fk"), tool)
+    first = root / "episodes/000000/samples.parquet"
+    inode = first.stat().st_ino
+    second.write_bytes((root.parent / "raw_backup_before_tcp/episodes/000001/samples.parquet").read_bytes())
+    (root / "meta/tcp_migration.json").unlink()
+    migration.migrate(root, Path("fk"), tool)
+    assert first.stat().st_ino == inode
+    assert "actual_tcp" in pq.read_schema(second).names
+
+
+def test_migrate_tcp_lock_and_invalid_input(
+    legacy_tcp_input: tuple[ModuleType, Path, Path], writer: ModuleType,
+) -> None:
+    """拒绝并发录制、缺失标定和仅有部分位姿列的回合。"""
+    migration, root, tool = legacy_tcp_input
+    with writer.RecordDataset(root, "local/test", "pick", resume=True):
+        with pytest.raises(BlockingIOError):
+            migration.migrate(root, Path("fk"), tool)
+    with pytest.raises(FileNotFoundError):
+        migration.migrate(root, Path("fk"), root / "missing.yaml")
+    path = root / "episodes/000002/samples.parquet"
+    pq.write_table(pq.read_table(path).drop(["actual_tcp"]), path)
+    before = _snapshot(root)
+    with pytest.raises(ValueError, match="部分 TCP"):
+        migration.migrate(root, Path("fk"), tool)
+    assert _snapshot(root) == before
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已构建的离线 RM75B SDK")
+def test_tcp_fk_sdk(writer: ModuleType, tmp_path: Path) -> None:
+    """使用独立 URDF 参考姿态检查 SDK 法兰、米制工具偏移、四元数顺序和无效标定。"""
+    from scipy.spatial.transform import Rotation
+
+    migration = importlib.import_module("migrate_tcp")
+    prefix = subprocess.check_output(["ros2", "pkg", "prefix", "umi_teleop"], text=True).strip()
+    executable = Path(prefix) / "lib/umi_teleop/tcp_fk"
+    tool = tmp_path / "tool.yaml"
+    tool.write_text("T_end_tcp: [[1,0,0,0],[0,1,0,0],[0,0,1,0.1],[0,0,0,1]]")
+    q = np.array([[0.21, -0.4, -0.31, 1.25, 0.2, 0.79, 0.53]])
+    pose = migration._fk(executable, tool, q)[0]
+    reference = Rotation.from_quat([0.258822136, 0.679794549, 0.290297775, 0.621785875])
+    flange = np.array([0.204290714, -0.038689225, 0.602805468])
+    np.testing.assert_allclose(pose[:3], flange + reference.apply([0, 0, 0.1]), atol=1e-4)
+    assert (reference.inv() * Rotation.from_quat(pose[3:])).magnitude() < 1e-4
+    tool.write_text("T_end_tcp: []")
+    with pytest.raises(ValueError, match="正解失败"):
+        migration._fk(executable, tool, q)

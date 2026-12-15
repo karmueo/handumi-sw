@@ -40,6 +40,15 @@ _CAMERA = RIGHT_WRIST
 _VIDEO = f"videos/{_CAMERA}"
 _JOINT_NAMES = [f"joint{index}.pos" for index in range(1, 8)] + ["right_gripper.normalized"]
 _VECTOR = {"dtype": "float32", "shape": [8], "names": _JOINT_NAMES}
+_TCP_POSES = ("observation.actual_tcp", "observation.target_tcp")
+_TCP_VALID = "observation.tcp_valid"
+_TCP_FEATURES = {
+    **{
+        key: {"dtype": "float32", "shape": [7], "names": ["x", "y", "z", "qx", "qy", "qz", "qw"]}
+        for key in _TCP_POSES
+    },
+    _TCP_VALID: {"dtype": "int64", "shape": [2], "names": ["actual_tcp", "target_tcp"]},
+}
 _VIDEO_INFO_KEYS = (
     "video.height", "video.width", "video.codec", "video.pix_fmt", "video.fps",
     "video.channels", "has_audio", "is_depth_map",
@@ -59,7 +68,7 @@ class _Source:
 
 
 def _read_source(root: Path) -> _Source:
-    """读取 RM75B 八维关节数据及单路 RGB 腕相机图像或视频的元数据。"""
+    """读取关节和腕相机元数据，检查可选的两路 TCP 位姿和有效标记。"""
     info = load_dataset_info(root)
     if info["codebase_version"] != "v3.0" or info["robot_type"] != "rm75b":
         raise ValueError(f"{root} 必须是 RM75B 的 LeRobot v3.0 数据集")
@@ -67,6 +76,10 @@ def _read_source(root: Path) -> _Source:
     for key in (OBS_STATE, ACTION):
         if features.get(key) != _VECTOR:
             raise ValueError(f"{root} 的 {key} 须按 joint1 至 joint7 与右夹爪开度排列")
+    if _TCP_FEATURES.keys() & features.keys():
+        for key, expected in _TCP_FEATURES.items():
+            if features.get(key) != expected:
+                raise ValueError(f"{root} 的 {key} 缺失或与 TCP 字段定义不符")
     camera = features[_CAMERA]
     height, width, channels = camera["shape"]
     if camera["dtype"] not in {"image", "video"} or channels != 3 or min(height, width) <= 0 or info["fps"] <= 0:
@@ -183,12 +196,13 @@ def _ros2_source_episode_indices(ros2: Path, episode_count: int, action_source: 
 
 def _episode_values(
     source: _Source, row: dict[str, Any], action_source: str, raw: Path | None, raw_episode: int,
-) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    """逐回合核对帧时间和未来轨迹，提供原始录制时核对反馈或恢复完整指令。"""
+) -> tuple[dict[str, np.ndarray], list[str]]:
+    """核对轨迹并读取同帧 TCP，提供原始录制时核对反馈或恢复完整指令。"""
     episode, count = row["episode_index"], row["length"]
     name = f"{source.root} 回合 {episode}"
+    tcp_keys = tuple(_TCP_FEATURES) if _TCP_VALID in source.info["features"] else ()
     loaded = load_local_episode_table(
-        source.root, episode, columns=("frame_index", "timestamp", OBS_STATE, ACTION, "task_index"),
+        source.root, episode, columns=("frame_index", "timestamp", OBS_STATE, ACTION, "task_index", *tcp_keys),
     )
     if loaded is None:
         raise ValueError(f"{name} 缺少匹配的数据分片")
@@ -206,7 +220,16 @@ def _episode_values(
     if raw is not None:
         actions = _verify_raw_actions(raw, raw_episode, states, actions, action_source)
     tasks = [source.tasks[index] for index in table["task_index"]]
-    return states, actions, tasks
+    columns = {OBS_STATE: states, ACTION: actions}
+    for key in tcp_keys:
+        values = table[key]
+        width = _TCP_FEATURES[key]["shape"][0]
+        if values.shape != (count, width) or not np.isfinite(values).all():
+            raise ValueError(f"{name} 的 {key} 维度错误或存在非有限值")
+        if key == _TCP_VALID and not np.isin(values, [0, 1]).all():
+            raise ValueError(f"{name} 的 {key} 只能含 0 或 1")
+        columns[key] = values.astype(_TCP_FEATURES[key]["dtype"], copy=False)
+    return columns, tasks
 
 
 def _video_stats(
@@ -245,19 +268,22 @@ def _store_episode(
     schema: pa.Schema, videos: dict[Path, tuple[int, int]], *,
     action_source: str, raw: Path | None, raw_episode: int,
 ) -> None:
-    """写入单回合 Parquet 和图像统计，兼容原有视频回合引用。"""
+    """写入回合及统计，缺少 TCP 的来源用全零位姿和无效标记补齐。"""
     count, fps = row["length"], meta.fps
-    states, actions, tasks = _episode_values(source, row, action_source, raw, raw_episode)
+    columns, tasks = _episode_values(source, row, action_source, raw, raw_episode)
+    if _TCP_VALID in meta.features and _TCP_VALID not in columns:
+        for key, feature in _TCP_FEATURES.items():
+            columns[key] = np.zeros((count, *feature["shape"]), dtype=feature["dtype"])
     episode_tasks = list(dict.fromkeys(tasks))
     meta.save_episode_tasks(episode_tasks)
     task_ids = {task: meta.get_task_index(task) for task in episode_tasks}
     episode, first = meta.total_episodes, meta.total_frames
     frames = np.arange(count)
-    columns = {
-        OBS_STATE: states, ACTION: actions, "timestamp": np.asarray(frames / fps, dtype=np.float32),
+    columns.update({
+        "timestamp": np.asarray(frames / fps, dtype=np.float32),
         "frame_index": frames, "episode_index": np.full(count, episode),
         "index": first + frames, "task_index": np.array([task_ids[task] for task in tasks]),
-    }
+    })
     chunk, file = chunk_and_file(episode, meta.chunks_size)
     data_path = meta.root / meta.data_path.format(chunk_index=chunk, file_index=file)
     data_path.parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +334,7 @@ def _store_video(
 def prepare_act_mix(
     umi: Path, ros2: Path, ros2_raw: Path | None, output: Path, *, repo_id: str, action_source: str = "command",
 ) -> Path:
-    """合并两个 v3 关节集并原子发布，未来轨迹模式可将 ros2_raw 设为 None 跳过原始反馈核对。"""
+    """合并两个 v3 关节集并保留同帧 TCP，未来轨迹模式可省略原始反馈核对，结果原子发布。"""
     if not repo_id.strip():
         raise ValueError("数据集 repo-id 不能为空")
     if action_source == "command" and ros2_raw is None:
@@ -338,8 +364,11 @@ def prepare_act_mix(
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}.") as workspace:
         build = Path(workspace) / "dataset"
+        features = dict(real.features)
+        if any(_TCP_VALID in source.info["features"] for source in (virtual, real)):
+            features.update(_TCP_FEATURES)
         meta = LeRobotDatasetMetadata.create(
-            repo_id, fps=real.info["fps"], features=real.features, robot_type="rm75b", root=build,
+            repo_id, fps=real.info["fps"], features=features, robot_type="rm75b", root=build,
             use_videos=camera_type == "video",
         )
         schema = get_hf_features_from_features(meta.features).arrow_schema

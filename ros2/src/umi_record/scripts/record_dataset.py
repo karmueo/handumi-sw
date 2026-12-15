@@ -6,6 +6,7 @@ import ctypes
 import fcntl
 import io
 import json
+import math
 import os
 from contextlib import ExitStack
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Self
 
 import av
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
@@ -22,9 +24,33 @@ from handumi.dataset.umi_raw import FPS, MjpegAvi, _ParquetRows, write_json
 
 RAW_FORMAT = "handumi_ros2_raw_v1"
 ROBOT_TYPE = "rm75b"
+TCP_QUATERNION_ATOL = 1e-7  # 允许单位四元数经过浮点序列化后的范数误差。
 JOINT_NAMES = [f"joint{index}.pos" for index in range(1, 8)] + [
     "right_gripper.normalized"
 ]
+
+
+# 首个行组可能整列缺失 TCP，显式指定类型以允许后续恢复写入。
+SAMPLE_SCHEMA = pa.schema([
+    ("frame_index", pa.int64()), ("stamp_ns", pa.int64()), ("image_stamp_ns", pa.int64()),
+    ("state", pa.list_(pa.float64())), ("command", pa.list_(pa.float64())),
+    ("command_source", pa.string()),
+    ("actual_tcp", pa.list_(pa.float64())), ("target_tcp", pa.list_(pa.float64())),
+])
+
+
+def _tcp_pose(values: object) -> list[float] | None:
+    """校验基座系米制 xyz 和四元数 xyzw，缺失或四元数非单位时返回空值。"""
+    if values is None:
+        return None
+    if (not isinstance(values, list) or len(values) != 7
+            or any(type(value) not in (int, float) for value in values)):
+        raise TypeError("TCP 位姿须为七个数值")
+    if not np.isfinite(values).all():
+        raise ValueError("TCP 位姿包含非有限数值")
+    if abs(math.hypot(*values[3:]) - 1) > TCP_QUATERNION_ATOL:
+        return None
+    return values
 
 
 def _robot_vector(values: object) -> np.ndarray:
@@ -162,7 +188,7 @@ class RecordEpisode:
         self.path = self.stage / "episodes" / f"{session.saved_episodes:06d}"
         self.path.mkdir(parents=True)
         self.files = ExitStack()
-        self.rows = self.files.enter_context(_ParquetRows(self.path / "samples.parquet"))
+        self.rows = self.files.enter_context(_ParquetRows(self.path / "samples.parquet", schema=SAMPLE_SCHEMA))
         self.video: MjpegAvi | None = None
         self.size = session.size
         self.last_stamp = 0
@@ -170,9 +196,9 @@ class RecordEpisode:
 
     def add(
         self, stamp_ns: int, state: object, command: object, jpeg: bytes, *,
-        image_stamp_ns: int | None = None,
+        image_stamp_ns: int | None = None, actual_tcp: object = None, target_tcp: object = None,
     ) -> None:
-        """保存 JPEG 和纳秒时间戳，补图保留原始时间，回位段以 None 表示没有遥操指令。"""
+        """保存 JPEG、纳秒时间戳和基座系 TCP（米制 xyz、xyzw），回位时指令与目标为空。"""
         if self.closed:
             raise RuntimeError("回合已结束")
         if image_stamp_ns is None:
@@ -196,6 +222,8 @@ class RecordEpisode:
             "state": _robot_vector(state).tolist(),
             "command": None if command is None else _robot_vector(command).tolist(),
             "command_source": "return" if command is None else "published",
+            "actual_tcp": _tcp_pose(actual_tcp),
+            "target_tcp": None if command is None else _tcp_pose(target_tcp),
         })
         self.video.append(jpeg)
         self.last_stamp = stamp_ns

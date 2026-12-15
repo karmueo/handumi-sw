@@ -54,9 +54,12 @@ ament_target_dependencies(teleop ament_index_cpp geometry_msgs rcl_interfaces rc
 target_link_libraries(teleop umi_hardware "${cpp_typesupport}")
 get_filename_component(survive_dir "${HANDUMI_SURVIVE_LIBRARY}" DIRECTORY)
 get_filename_component(rm_api_dir "${RM_API_LIBRARY}" DIRECTORY)
-set_target_properties(teleop PROPERTIES INSTALL_RPATH "${survive_dir};${rm_api_dir}")
+add_executable(tcp_fk src/tcp_fk.cpp)
+target_link_libraries(tcp_fk umi_hardware)
+target_compile_options(tcp_fk PRIVATE -Wall -Wextra -Wpedantic)
+set_target_properties(teleop tcp_fk PROPERTIES INSTALL_RPATH "${survive_dir};${rm_api_dir}")
 
-install(TARGETS teleop DESTINATION lib/${PROJECT_NAME})
+install(TARGETS teleop tcp_fk DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/gripper_worker.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME}
   PATTERN "__pycache__" EXCLUDE

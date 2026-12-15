@@ -22,6 +22,13 @@ struct Geometry
   Eigen::Isometry3d flange_from_tcp;  ///< Dex1-1 TCP 到 Link7 法兰的刚体变换。
 };
 
+/**
+ * @brief 读取并校验 RM75B 右臂工具标定，供遥操和离线正解共用。
+ * @param path 工具标定 YAML 路径。
+ * @return Link7 法兰系下的 TCP 变换，平移单位为米。
+ */
+Eigen::Isometry3d load_robot_tcp(const std::string &path);
+
 /** @brief 读取米制 UMI 与机器人标定，拒绝不一致的机器人、坐标系和刚体变换。 */
 Geometry load_geometry(
   const std::string &umi_calibration, const std::string &robot_table_calibration,

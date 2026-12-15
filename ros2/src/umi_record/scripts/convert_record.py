@@ -27,6 +27,7 @@ from record_dataset import (
     RecordDataset,
     _atomic_publish,
     _robot_vector,
+    _tcp_pose,
 )
 from tqdm import tqdm
 
@@ -36,23 +37,32 @@ from handumi.dataset.umi_raw import iter_mjpeg_packets
 
 # 判定一次完整夹爪开合动作的归一化开度阈值（0 全闭、1 全开）。
 GRIPPER_CYCLE_THRESHOLD = 0.8
+DEFAULT_ACTION_SOURCE = "future_state"
+TCP_FIELDS = ("actual_tcp", "target_tcp")
+TCP_COMPONENTS = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 
 
 @dataclass(frozen=True)
 class _Episode:
-    """工作线程产出的关节样本和 JPEG 暂存路径，供主线程按回合写入。"""
+    """工作线程产出的关节样本、同帧 TCP 数据和 JPEG 暂存路径，供主线程按回合写入。"""
 
     states: list[np.ndarray]
     actions: list[np.ndarray]
     images: list[str]
+    tcp: dict[str, list[np.ndarray]]
 
 
 def _features(image_shape: tuple[int, ...]) -> dict:
-    """声明以弧度和 0～1 开度表示的八维状态、动作及 RGB 图像。"""
+    """声明八维关节状态与动作、基座系 TCP 位姿及有效标记和 RGB 图像。"""
     vector = {"dtype": "float32", "shape": (len(JOINT_NAMES),), "names": JOINT_NAMES}
     return {
         "observation.state": dict(vector),
         "action": dict(vector),
+        **{
+            f"observation.{key}": {"dtype": "float32", "shape": (7,), "names": TCP_COMPONENTS}
+            for key in TCP_FIELDS
+        },
+        "observation.tcp_valid": {"dtype": "int64", "shape": (2,), "names": list(TCP_FIELDS)},
         RIGHT_WRIST: {
             "dtype": "image",
             "shape": image_shape,
@@ -101,8 +111,8 @@ def _select_episodes(
 
 def _episode_samples(
     path: Path, rows: list[dict], size: tuple[int, int], action_source: str,
-) -> Iterator[tuple[np.ndarray, np.ndarray, bytes]]:
-    """核对时序和帧数，为当前状态和 JPEG 配对下一拍关节目标或反馈，夹爪均取实测开度。"""
+) -> Iterator[tuple[np.ndarray, np.ndarray, bytes, dict]]:
+    """核对时序和帧数，返回当前状态、下一拍动作、当前 JPEG 和对应的原始观测行。"""
     previous_stamp = 0
     state = _robot_vector(rows[0]["state"])
     width, height = size
@@ -126,7 +136,7 @@ def _episode_samples(
                     action[-1] = next_state[-1]
                 else:
                     action = next_state
-                yield state, action, jpeg
+                yield state, action, jpeg, row
                 state = next_state
 
 
@@ -134,25 +144,35 @@ def _prepare_episode(
     path: Path, work: Path, size: tuple[int, int], advance: Callable[[int], None],
     action_source: str,
 ) -> _Episode:
-    """为保留的 N−1 条样本暂存原始字节，末帧仅提供动作标签。"""
+    """暂存当前帧 JPEG 和基座系 TCP，旧回合缺列或位姿缺失时填零并标为无效。"""
     advance(0)
     work.mkdir()
     rows = pq.read_table(path / "samples.parquet").to_pylist()
     states, actions, images = [], [], []
+    tcp: dict[str, list[np.ndarray]] = {f"observation.{key}": [] for key in TCP_FIELDS}
+    tcp["observation.tcp_valid"] = []
     with closing(_episode_samples(path, rows, size, action_source)) as samples:
-        for index, (state, action, jpeg) in enumerate(samples):
+        for index, (state, action, jpeg, row) in enumerate(samples):
             advance(0)
             frame = work / f"{index:06d}.jpg"
             frame.write_bytes(jpeg)
             states.append(state)
             actions.append(action)
             images.append(str(frame))
+            valid = []
+            for key in TCP_FIELDS:
+                pose = _tcp_pose(row.get(key))
+                valid.append(pose is not None)
+                tcp[f"observation.{key}"].append(
+                    np.zeros(7, dtype=np.float32) if pose is None else np.asarray(pose, dtype=np.float32)
+                )
+            tcp["observation.tcp_valid"].append(np.asarray(valid, dtype=np.int64))
             advance(1)
-    return _Episode(states, actions, images)
+    return _Episode(states, actions, images, tcp)
 
 
 def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None:
-    """将原始 JPEG 和同帧样本内嵌到 Parquet。"""
+    """将原始 JPEG、同帧 TCP 观测和关节样本写入 LeRobot Parquet。"""
     writer = dataset.writer
     buffer = writer._create_episode_buffer()
     count = len(episode.states)
@@ -164,6 +184,7 @@ def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None
         "observation.state": episode.states,
         "action": episode.actions,
         RIGHT_WRIST: episode.images,
+        **episode.tcp,
     })
     dataset.save_episode(episode_data=buffer)
 
@@ -213,9 +234,9 @@ def _convert_episodes(
 
 
 def convert(
-    source: Path, output: Path, *, workers: int | None = None, action_source: str = "command",
+    source: Path, output: Path, *, workers: int | None = None, action_source: str = DEFAULT_ACTION_SOURCE,
 ) -> None:
-    """锁定并筛选录制，按指定来源生成下一拍标签，保留原始 JPEG 并原子发布。"""
+    """锁定并筛选录制，默认用下一拍实测状态生成动作标签，保留原始 JPEG 并原子发布。"""
     action_metadata = convert_action_metadata(action_source)
     source = source.expanduser().resolve()
     output = output.expanduser().absolute()
@@ -286,8 +307,8 @@ def main() -> None:
     parser.add_argument("source", type=Path, help="已封口的 ROS 原始目录或含 raw/ 的推理录制会话")
     parser.add_argument("--output", type=Path, help="新建的 LeRobot 目录，默认为输入目录同级的 lerobot_<输入目录名>")
     parser.add_argument(
-        "--action-source", choices=ACTION_SOURCES, default="command",
-        help="七轴取下一拍指令（默认 command）或实测反馈（future_state），夹爪均取下一拍实测开度",
+        "--action-source", choices=ACTION_SOURCES, default=DEFAULT_ACTION_SOURCE,
+        help="七轴取下一拍实测反馈（future_state）或指令（command），默认 %(default)s，夹爪均取下一拍实测开度",
     )
     parser.add_argument(
         "--workers", type=int, metavar="N",

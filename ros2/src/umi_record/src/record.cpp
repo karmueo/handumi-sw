@@ -91,12 +91,16 @@ Json::Value vector_json(const Arm & joints, float opening)
   return values;
 }
 
-/** @brief 为 Rerun 编码由 xyz 和 xyzw 组成的米制位姿。 */
+/**
+ * @brief 编码录制与预览共用的 TCP 或追踪位姿。
+ * @param message ROS 带坐标系的位姿。
+ * @return 米制 xyz 和四元数 xyzw，存在非有限值时返回空值。
+ */
 Json::Value pose_json(const Pose & message)
 {
   const auto & p = message.pose.position;  // 位于消息 frame_id 中的平移，单位 m。
   const auto & q = message.pose.orientation;  // ROS 四元数按 xyzw 排列。
-  Json::Value values(Json::arrayValue);  // 供预览在同一坐标系下画出位姿。
+  Json::Value values(Json::arrayValue);  // 按 ROS 分量顺序保存。
   for (double element : {p.x, p.y, p.z, q.x, q.y, q.z, q.w}) {
     if (!std::isfinite(element)) {
       return {};
@@ -376,17 +380,24 @@ public:
           battery_ = std::move(data);
           battery_rx_ = Steady::now();
         });
-      // 终端只用实测 TCP 和 Tracker 判断设备状态，前两路位姿仅供三维预览。
-      const std::array<std::string, 4> topics{
-        "/umi/teleop/umi_tcp", "/umi/teleop/target_tcp", "/umi/teleop/actual_tcp",
-        "/umi/teleop/tracker"};
-      for (std::size_t index = preview_ ? 0 : 2; index < topics.size(); ++index) {
-        pose_subs_[index] = create_subscription<Pose>(
-          topics[index], sensor_qos, [this, index](Pose::ConstSharedPtr pose) {
-            poses_[index] = std::move(pose);
-            pose_rx_[index] = Steady::now();
-          });
+    }
+    const std::array<std::string, 4> topics{  // 下标与预览位姿顺序一致。
+      "/umi/teleop/umi_tcp", "/umi/teleop/target_tcp", "/umi/teleop/actual_tcp",
+      "/umi/teleop/tracker"};
+    for (std::size_t index = 0; index < topics.size(); ++index) {
+      if (!preview_ && (index == 0 || (index == 3 && !terminal_.interactive()))) {
+        continue;
       }
+      pose_subs_[index] = create_subscription<Pose>(
+        topics[index], sensor_qos, [this, index](Pose::ConstSharedPtr pose) {
+          const auto stamp = stamp_ns(pose->header.stamp);  // ROS 发布时间，单位 ns。
+          if ((index == 1 || index == 2) && stamp > 0 && pose->header.frame_id == "base_link") {
+            auto & timeline = index == 1 ? target_tcp_ : actual_tcp_;  // 仅录制基座系位姿。
+            timeline.push(stamp, pose);
+          }
+          poses_[index] = std::move(pose);
+          pose_rx_[index] = Steady::now();
+        });
     }
     heartbeat_pub_ = create_publisher<std_msgs::msg::Empty>("/umi/teleop/operator_heartbeat", 1);
     home_client_ = create_client<Trigger>("/umi/teleop/return_home");
@@ -617,6 +628,11 @@ private:
     // 回位由驱动内部规划，空值表示本拍没有可用于训练的遥操指令。
     header["command"] = return_frame ? Json::Value(Json::nullValue) :
       vector_json(command->value->joint_position_rad, command->value->gripper_opening);
+    const auto * actual = actual_tcp_.nearest(frame.stamp, sync_skew_.count());  // 最近的实测反馈。
+    // 目标与命令由遥操端同一拍发布，禁止借用相邻指令的目标或回位前的目标。
+    const auto * target = return_frame ? nullptr : target_tcp_.nearest(command->stamp, 0);
+    header["actual_tcp"] = actual ? pose_json(*actual->value) : Json::Value(Json::nullValue);
+    header["target_tcp"] = target ? pose_json(*target->value) : Json::Value(Json::nullValue);
     if (!bridge_.enqueue(std::move(header), WorkerBridge::Jpeg(frame.image, &frame.image->data))) {
       cancel("写盘队列已满");
       return false;
@@ -1433,6 +1449,8 @@ private:
   const std::chrono::nanoseconds sync_skew_;  ///< 允许的最大观察偏差、命令年龄和对齐等待时间。
   const std::chrono::nanoseconds max_camera_gap_;  ///< 相邻相机帧允许的最大时间间隔。
   const std::chrono::nanoseconds source_timeout_;  ///< ROS 输入的本机接收超时。
+  Timeline<Pose::ConstSharedPtr> actual_tcp_;  ///< 基座系实测 TCP，按反馈发布时间索引。
+  Timeline<Pose::ConstSharedPtr> target_tcp_;  ///< 基座系目标 TCP，按指令发布时间索引。
   Timeline<Arm> joints_;  ///< 实测关节时间线。
   Timeline<float> grippers_;  ///< 按接收时间记录的 Dex1-1 实测开度。
   Timeline<Command::ConstSharedPtr> commands_;  ///< 带接合编号的已发目标。

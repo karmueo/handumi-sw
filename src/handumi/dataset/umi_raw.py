@@ -95,8 +95,9 @@ class MjpegAvi:
 class _ParquetRows:
     """用有界行缓冲写 Parquet row group。"""
 
-    def __init__(self, path: Path) -> None:
-        """批量追加行，首次刷新时取列类型。"""
+    def __init__(self, path: Path, *, schema: pa.Schema | None = None) -> None:
+        """批量追加行，未指定列类型时从首批数据推断。"""
+        self.schema = schema
         self.path = path
         self.rows: list[dict] = []
         self.writer: pq.ParquetWriter | None = None
@@ -124,7 +125,7 @@ class _ParquetRows:
         """把当前批次写入一个 Parquet row group。"""
         if not self.rows:
             return
-        table = pa.Table.from_pylist(self.rows, schema=self.writer.schema if self.writer else None)
+        table = pa.Table.from_pylist(self.rows, schema=self.writer.schema if self.writer else self.schema)
         if self.writer is None:
             self.writer = pq.ParquetWriter(self.path, table.schema, compression="snappy")
         self.writer.write_table(table)

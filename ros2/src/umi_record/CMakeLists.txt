@@ -20,8 +20,8 @@ ament_target_dependencies(record
   ament_index_cpp geometry_msgs rclcpp sensor_msgs std_msgs std_srvs umi_teleop)
 
 install(TARGETS record DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS scripts/record_worker.py scripts/convert DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/convert_record.py scripts/record_dataset.py scripts/record_preview.py
+install(PROGRAMS scripts/record_worker.py scripts/convert scripts/migrate_tcp DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/migrate_tcp.py scripts/convert_record.py scripts/record_dataset.py scripts/record_preview.py
   scripts/maximize_viewer.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)

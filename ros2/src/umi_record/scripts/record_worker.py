@@ -88,6 +88,7 @@ def _handle_messages(
                     if type(stamp_ns) is not int:
                         raise TypeError("采样时间戳须为整数纳秒")
                     episode.add(stamp_ns, header["state"], header["command"], jpeg,
+                                actual_tcp=header.get("actual_tcp"), target_tcp=header.get("target_tcp"),
                                 image_stamp_ns=header.get("image_stamp_ns", stamp_ns))
                     continue
                 if kind == "finish":
