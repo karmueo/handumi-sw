@@ -42,6 +42,7 @@ class MockRobot(Node):
         self.commands = self.create_publisher(TeleopCommand, "/umi/teleop/command", 10)
         self.status = self.create_publisher(TeleopStatus, "/umi/teleop/status", 10)
         self.tracker = self.create_publisher(PoseStamped, "/umi/teleop/tracker", qos_profile_sensor_data)
+        self.target_tcp = self.create_publisher(PoseStamped, "/umi/teleop/target_tcp", qos_profile_sensor_data)
         self.actual_tcp = self.create_publisher(PoseStamped, "/umi/teleop/actual_tcp", qos_profile_sensor_data)
         self.battery = self.create_publisher(BatteryState, "/umi/teleop/tracker_battery", qos_profile_sensor_data)
         self.umi_camera = self.create_publisher(Header, "/umi/teleop/umi_camera_frame", qos_profile_sensor_data)
@@ -186,6 +187,10 @@ class MockRobot(Node):
             self.delayed_fault = None
         self.status.publish(status)
         if self.enabled and not Path("pause_commands").exists():
+            target = PoseStamped(header=Header(stamp=stamp, frame_id="base_link"))
+            target.pose.position.x = angle + 0.20
+            target.pose.orientation.w = 1.0
+            self.target_tcp.publish(target)
             self.commands.publish(TeleopCommand(
                 header=Header(stamp=stamp), engagement_id=self.engagement_id,
                 joint_position_rad=[angle + 0.20 + index * 0.01 for index in range(7)],
@@ -196,7 +201,10 @@ class MockRobot(Node):
         """模拟两路相机、定位、机械臂位姿以及低电量和充电状态。"""
         header = Header(stamp=self.get_clock().now().to_msg())
         self.tracker.publish(PoseStamped(header=header))
-        self.actual_tcp.publish(PoseStamped(header=header))
+        actual = PoseStamped(header=Header(stamp=header.stamp, frame_id="base_link"))
+        actual.pose.position.z = 0.42
+        actual.pose.orientation.w = 1.0
+        self.actual_tcp.publish(actual)
         self.battery.publish(BatteryState(
             header=header, present=True, percentage=0.09,
             power_supply_status=(BatteryState.POWER_SUPPLY_STATUS_CHARGING

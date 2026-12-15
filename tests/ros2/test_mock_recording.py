@@ -13,13 +13,14 @@ import termios
 import time
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
 
-def _wait_for_text(fd: int, process: subprocess.Popen, expected: str) -> bytes:
-    """读取终端直到出现本步确认，失败时带上实际输出。"""
+def _wait_for_text(fd: int, process: subprocess.Popen, expected: str, *, complete_panel: bool = False) -> bytes:
+    """读取至指定文本，整屏断言还需等到该文本之后的面板末行，避免 PTY 分批返回。"""
     deadline = time.monotonic() + 45
     output = bytearray()
     marker = expected.encode()
@@ -34,11 +35,25 @@ def _wait_for_text(fd: int, process: subprocess.Popen, expected: str) -> bytes:
             if not chunk:
                 break
             output.extend(chunk)
-            if marker in output:
+            start = output.find(marker)
+            if start < 0:
+                continue
+            if not complete_panel or output.find("[Ctrl+C] 脱开并退出".encode(), start + len(marker)) >= 0:
                 return bytes(output)
         if process.poll() is not None:
             break
     pytest.fail(f"未收到 {expected!r}，进程输出：\n{output.decode(errors='replace')}")
+
+
+def test_wait_for_split_panel() -> None:
+    """上一帧的结束提示不能提前结束读取，当前帧的提示本身也可能跨两次读取。"""
+    end = "[Ctrl+C] 脱开并退出".encode()
+    marker = "UMI 相机 画面超时"
+    chunks = [end + b"\x1b[J" + marker.encode(), "[H] 回位并张爪".encode() + end[:-1], end[-1:]]
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = None
+    with patch.object(select, "select", return_value=([1], [], [])), patch.object(os, "read", side_effect=chunks):
+        assert _wait_for_text(1, process, marker, complete_panel=True) == b"".join(chunks)
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -230,45 +245,53 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
             ) as record:
                 try:
                     banner = _wait_for_text(master, record, "【就绪】已保存 0 个回合")
-                    for text in ("HandUMI 录制终端", "输出目录", str(root), "local/mock-ros",
-                                 "任务", "Pick", "E 接合遥操", "空格 接合并录制 / 保存"):
+                    for text in ("HandUMI  数据采集", "新建 · Rerun OFF", str(root), "local/mock-ros",
+                                 "Pick", "正在准备数据集"):
                         assert text.encode() in banner
                     _wait_for_text(mock.stdout.fileno(), mock, "MOCK_STREAMS")
-                    assert "H 录制中回位并保存 / 空闲回位+张爪".encode() in banner
-                    assert "S+回车 设初始位姿".encode() in banner
-                    for key in ("D 脱开/停止", "Esc 取消", "Ctrl+C 脱开并退出"):
-                        assert key.encode() in banner
-                    # 在无预览模式下触发状态变化，确认日志下方的整个面板被替换。
+                    # 等待模拟设备首帧，避免把初始化时的等待提示当成异常。
                     if "UMI 相机 正常".encode() not in banner:
                         _wait_for_text(master, record, "UMI 相机 正常")
                     pause_camera = tmp_path / "pause_umi_camera"
                     pause_camera.touch()
-                    panel = _wait_for_text(master, record, "UMI 相机 画面超时")
-                    for text in ("【数采状态】待录制", "已保存 0 个 Episode", "Vive Tracker 追踪正常",
-                                 "电量 9%（低电量报警", "末端相机 正常", "机械臂 正常", "夹爪 正常", "遥操 mock"):
+                    panel = _wait_for_text(master, record, "UMI 相机 画面超时", complete_panel=True)
+                    for text in ("● 待录制", "已保存 0 回合", "Tracker 追踪正常", "┌─ 下一步",
+                                 "[空格] 接合并开始录制", "[E] 仅接合遥操", "[H] 回位并张爪",
+                                 "[S] 设置初始位姿", "[D] 脱开", "[Esc] 退出", "请检查相机连接",
+                                 "Tracker 低电量 9%", "末端相机 正常", "机械臂 正常", "夹爪 正常", "遥操      mock"):
                         assert text.encode() in panel
-                    assert b"\x1b[8A\x1b[J" in panel
+                    assert re.search(rb"\x1b\[\d+A\x1b\[J", panel)
                     pause_camera.unlink()
                     _wait_for_text(master, record, "UMI 相机 正常")
                     (tmp_path / "charging").touch()
-                    panel = _wait_for_text(master, record, "9%（充电中）")
-                    assert "低电量报警".encode() not in panel.split(b"\x1b[J")[-1]
+                    panel = _wait_for_text(master, record, "9% 充电中", complete_panel=True)
+                    assert "低电量".encode() not in panel.split(b"\x1b[J")[-1]
                     termios.tcsetwinsize(slave, (24, 40))
-                    narrow = _wait_for_text(master, record, "Ctrl+C 脱开并退出").split(b"\x1b[J")[-1]
+                    narrow = _wait_for_text(master, record, "[Ctrl+C] 脱开并退出").split(b"\x1b[J")[-1]
                     line_breaks = narrow.count(b"\n")
                     assert line_breaks > 8
-                    assert "已保存 0 个 Episode".encode() in narrow
-                    assert "S+回车 设初始位姿".encode() in narrow
+                    assert "┌".encode() not in narrow
+                    assert "已保存 0 回合".encode() in narrow
+                    assert "[S] 设置初始位姿".encode() in narrow
+                    assert "[D] 脱开    [Esc] 退出".encode() in narrow
                     termios.tcsetwinsize(slave, (24, 100))
-                    restored = _wait_for_text(master, record, "Ctrl+C 脱开并退出")
+                    restored = _wait_for_text(master, record, "[Ctrl+C] 脱开并退出")
                     assert f"\x1b[{line_breaks}A\x1b[J".encode() in restored
+                    # 矮窗口优先保留阶段、主要操作和退出键，恢复尺寸后重新显示设备。
+                    termios.tcsetwinsize(slave, (8, 40))
+                    short = _wait_for_text(master, record, "[Ctrl+C] 脱开并退出").split(b"\x1b[J")[-1]
+                    assert short.count(b"\n") < 8
+                    assert "待录制".encode() in short and "[空格] 接合并开始录制".encode() in short
+                    termios.tcsetwinsize(slave, (24, 100))
+                    restored = _wait_for_text(master, record, "[Ctrl+C] 脱开并退出")
+                    assert "Tracker 追踪正常".encode() in restored
                     os.write(master, b"s")
-                    _wait_for_text(master, record, "Enter 回车确认")
+                    _wait_for_text(master, record, "[Enter] 确认覆盖")
                     _wait_for_text(master, record, "未发送请求。请重新按 S")
                     os.write(master, b"h\x1b")
                     _wait_for_text(master, record, "已取消，未发送请求")
                     os.write(master, b"S")
-                    _wait_for_text(master, record, "Enter 回车确认")
+                    _wait_for_text(master, record, "[Enter] 确认覆盖")
                     os.write(master, b"h")
                     _wait_for_text(master, record, "【初始位姿】已取消")
                     os.write(master, b"s")
@@ -280,13 +303,14 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
                     assert b"MOCK_HEARTBEAT" in saved
                     os.write(master, b"H")
                     returned = _wait_for_text(master, record, "【回位】已返回初始位姿")
-                    assert "回车确认".encode() not in returned
+                    assert "确认覆盖".encode() not in returned
                     _wait_for_text(mock.stdout.fileno(), mock, "MOCK_HOME")
                     os.write(master, b"e")
-                    _wait_for_text(master, record, "【遥操】已接合")
+                    engaged = _wait_for_text(master, record, "[空格] 开始录制")
+                    assert "遥操已接合".encode() in engaged
                     os.write(master, b"h")
                     returned = _wait_for_text(master, record, "【回位】已返回初始位姿")
-                    assert b"\x1b[8A\x1b[J" in returned
+                    assert re.search(rb"\x1b\[\d+A\x1b\[J", returned)
                     calls = _wait_for_text(mock.stdout.fileno(), mock, "MOCK_HOME")
                     assert calls.index(b"MOCK_OFF") < calls.index(b"MOCK_HOME")
 
@@ -306,9 +330,11 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
                     pause.unlink()
                     _wait_for_text(master, record, "【录制】回合 1 已开始")
                     time.sleep(0.25)
-                    recording = _wait_for_text(master, record, "时长 ")
-                    assert re.search(r"时长 0\.[1-9] s", recording.decode())
-                    assert "【数采状态】录制中".encode() in recording
+                    recording = _wait_for_text(master, record, "录制时长 ", complete_panel=True)
+                    assert re.search(r"录制时长 00:00\.[1-9]", recording.decode())
+                    for text in ("● 录制中", "当前回合 001", "立即保存，再回位", "录制回位及张爪过程"):
+                        assert text.encode() in recording
+                    assert "仅接合遥操".encode() not in recording
                     # 模拟采集线程晚醒一拍，下一帧按期到达，回合仍可正常保存。
                     delay = tmp_path / "delay_frame"
                     delay.touch()
@@ -318,9 +344,10 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
                     _wait_for_text(master, record, "已复用上一张图并重新对齐反馈")
                     time.sleep(1.1)
                     os.write(master, b" ")
-                    saved = _wait_for_text(master, record, "已保存，累计 1 个回合")
+                    saved = _wait_for_text(master, record, "已保存，累计 1 个回合", complete_panel=True)
+                    assert "取消自动回位".encode() in saved
                     assert "正在返回初始位姿".encode() not in saved
-                    assert "已保存 1 个 Episode".encode() in saved
+                    assert "已保存 1 回合".encode() in saved
                     _wait_for_text(master, record, "【回位】已返回初始位姿")
                     calls = _wait_for_text(mock.stdout.fileno(), mock, "MOCK_HOME")
                     assert calls.index(b"MOCK_OFF") < calls.index(b"MOCK_HOME")
@@ -373,6 +400,7 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
                     time.sleep(0.25)
                     os.write(master, b"HH")
                     saved_after_home = _wait_for_text(master, record, "已保存，累计 3 个回合")
+                    assert "● 回位录制中".encode() in saved_after_home
                     assert "【回位保存】正在返回初始位姿并张开夹爪至 1.0".encode() in saved_after_home
                     assert "【回位保存】已返回初始位姿，正在保存回合 6".encode() in saved_after_home
                     assert "【取消】回合 6".encode() not in saved_after_home
@@ -447,7 +475,7 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
                     assert home_calls.read_text().splitlines() == expected
                     os.write(master, b"\x1b")
                     ending = _wait_for_text(master, record, "【退出】录制会话结束，累计已保存 4 个回合")
-                    assert "【数采状态】".encode() not in ending.split("【退出】正在结束".encode())[-1]
+                    assert "[Ctrl+C]".encode() not in ending.split("【退出】正在结束".encode())[-1]
                     assert record.wait(timeout=15) == 0
                 finally:
                     _stop(record)
@@ -460,7 +488,7 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
 
     converted = tmp_path / "converted"
     subprocess.run(
-        ["ros2", "run", "umi_record", "convert", str(root), "--output", str(converted)],
+        ["ros2", "run", "umi_record", "convert", str(root), "--action-source", "command", "--output", str(converted)],
         env={**env, "HANDUMI_PYTHON": sys.executable}, cwd=tmp_path, check=True, timeout=90,
     )
     dataset = LeRobotDataset("local/mock-ros", root=converted, video_backend="pyav")
@@ -473,6 +501,12 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
     boundary = sources.index("return")
     assert sources == ["published"] * boundary + ["return"] * (len(sources) - boundary)
     commands = ep2_samples["command"].to_pylist()
+    actual = ep2_samples["actual_tcp"].to_pylist()
+    targets = ep2_samples["target_tcp"].to_pylist()
+    assert all(row == [0, 0, 0.42, 0, 0, 0, 1] for row in actual)
+    for target, command in zip(targets[:boundary], commands[:boundary], strict=True):
+        assert target == pytest.approx([command[0], 0, 0, 0, 0, 0, 1])
+    assert all(row is None for row in targets[boundary:])
     assert all(row[7] == pytest.approx(0.70) for row in commands[:boundary])
     assert all(row is None for row in commands[boundary:])
     ep2_indices = [

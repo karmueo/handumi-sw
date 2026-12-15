@@ -436,6 +436,61 @@ private:
     return std::chrono::milliseconds(configured);
   }
 
+  /** @brief 按当前按键处理顺序生成操作引导，不触发服务或改变录制状态。 */
+  RecordGuide terminal_guide() const
+  {
+    if (save_pending_) {
+      return {"确认覆盖初始位姿", "待确认 " + std::to_string(remaining_seconds_) + " 秒",
+        {"请确认机械臂已静止，将覆盖控制器初始位姿", "[Enter] 确认覆盖    [Esc] 取消"}, "[D] 停止"};
+    }
+    if (phase_ == Phase::ReturningToSave) {
+      if (auto_home_ == AutoHome::WaitingForStop) {
+        return {"等待停止后回位录制", "录制继续", {"正在等待停止确认"}, "[D] 或 [Esc] 取消并停止"};
+      }
+      return {"回位录制中", "录制继续", {"正在回位并张爪，到位后自动保存"}, "[D] 或 [Esc] 取消并停止"};
+    }
+    if (auto_home_ == AutoHome::WaitingForStop) {
+      return {"等待停止后回位", "准备回位", {"正在等待脱开和停止确认"}, "[D] 或 [Esc] 取消回位"};
+    }
+    if (pose_queued_ || pose_request_) {
+      if (!returning_) {
+        return {"设置初始位姿中", "请等待", {"正在写入控制器"}, pose_queued_ ? "[Esc] 取消" : ""};
+      }
+      if (pose_stopping_) {
+        return {"正在停止回位", "请等待", {"请确认机械臂已静止"}, ""};
+      }
+      return {"回位中", "请等待", {"请等待机械臂回位并停稳"}, "[D] 或 [Esc] 请求停止"};
+    }
+    if (start_deadline_) {
+      return {"等待开录", "准备录制", {"等待遥操接合及采集反馈"}, "[D] 或 [Esc] 取消并脱开"};
+    }
+    if (phase_ == Phase::Waiting) {
+      return {"初始化中", "请等待", {"正在准备数据集"}, "[Esc] 退出"};
+    }
+    if (phase_ == Phase::Capturing) {
+      return {"录制中", "结束录制",
+        {"[空格] 立即保存，再回位", "[H]    录制回位及张爪过程，到位后保存"},
+        "[Esc] 取消本回合    [D] 脱开并取消"};
+    }
+    if (phase_ == Phase::Saving) {
+      return {"保存中", "请等待", {"正在保存当前回合"},
+        auto_home_ == AutoHome::Saving ? "[D] 或 [Esc] 取消自动回位" : "[D] 脱开"};
+    }
+    if (phase_ == Phase::Cancelling) {
+      return {"取消中", "请等待", {"正在取消当前回合"}, "[D] 脱开"};
+    }
+    if (engaged()) {
+      return {"待录制", "遥操已接合", {"[空格] 开始录制"}, "[H] 脱开并回位张爪    [D] 脱开    [Esc] 退出"};
+    }
+    if (operator_enabled_ || request_ || enable_request_ || !status_ || !fresh(status_rx_) ||
+      status_->enabled)
+    {
+      return {"待录制", "请等待", {"等待遥操状态确认"}, "[D] 脱开    [Esc] 退出"};
+    }
+    return {"待录制", "下一步", {"[空格] 接合并开始录制    [E] 仅接合遥操"},
+      "[H] 回位并张爪    [S] 设置初始位姿    [D] 脱开    [Esc] 退出"};
+  }
+
   /**
    * @brief 在日志下方刷新数采状态及当前有效的按键，退出时清除面板。
    * @param text 需要保留的事件日志，空字符串表示仅刷新面板。
@@ -447,24 +502,31 @@ private:
       return;
     }
     const auto time_ns = now().nanoseconds();  // 用同一 ROS 时刻判断各设备反馈是否有效。
-    terminal_.print(text, record_panel(
-        status_header(time_ns), saved_episodes_, wrist_fresh(time_ns),
-        save_pending_ ? remaining_seconds_ : 0));
+    const auto header = status_header(time_ns);  // 设备信息沿用预览的时效判断。
+    // 遥操节点的常规操作提示已由引导框提供，其他诊断原样保留。
+    auto detail = status_ && fresh(status_rx_) ? status_->detail : "等待遥操状态";
+    if (detail == "已就绪，按 E 接合") {
+      detail = "已就绪，等待接合";
+    } else if (detail == "遥操已接合") {
+      detail = "已接合";
+    }
+    // 本轮刷新只使用同一份设备快照。
+    const RecordPanel panel{header, terminal_guide(), saved_episodes_, episode_, wrist_fresh(time_ns),
+      std::move(detail), recording_active()};
+    terminal_.print(text, &panel);
     next_panel_ = Steady::now() + 100ms;
   }
 
   /** @brief 集中显示录制目标、模式和操作按键。 */
   void print_banner(const Options & options)
   {
-    print("────────────────────────────────────────");
-    print("  HandUMI 录制终端");
-    print("  数据集　　 " + options.repo_id);
-    print("  输出目录　 " + options.output_dir);
-    print("  任务　　　 " + options.task);
-    print("  格式　　　 原始 MJPEG AVI + Parquet（离线转 LeRobot）");
-    print(std::string("  模式　　　 ") + (options.resume ? "续录" : "新建") +
-      (options.preview ? "　｜　Rerun 预览开启" : "　｜　Rerun 预览关闭"));
-    print("────────────────────────────────────────");
+    // 会话标题同时显示续录和预览开关。
+    const std::string title = std::string("  HandUMI  数据采集    ") +
+      (options.resume ? "续录" : "新建") + (options.preview ? " · Rerun ON" : " · Rerun OFF");
+    print(terminal_.interactive() ? "\033[1;36m" + title + "\033[0m" : title);
+    print("  " + options.repo_id + "  ·  " + options.task);
+    print("  " + options.output_dir);
+    print("  MJPEG AVI + Parquet → LeRobot");
     show_prompt_ = true;
     if (!terminal_.interactive()) {
       print(kRecordKeys);
@@ -744,7 +806,7 @@ private:
     save_cutoff_.reset();
     return_save_start_stamp_.reset();
     phase_ = Phase::Capturing;
-    print("【录制】回合 " + std::to_string(episode_) + " 已开始，空格立即保存并回位，H 回位后再保存，Esc 仅取消");
+    print("【录制】回合 " + std::to_string(episode_) + " 已开始");
   }
 
   /** @brief 丢弃尚未封口的回合，并在子进程确认前拒绝开始新回合。 */
@@ -874,7 +936,7 @@ private:
     if (kind == "ready") {
       saved_episodes_ = reply.get("saved_episodes", 0).asUInt64();
       phase_ = Phase::Idle;
-      print("【就绪】已保存 " + std::to_string(saved_episodes_) + " 个回合，按空格接合并录制，或按 E 只接合遥操");
+      print("【就绪】已保存 " + std::to_string(saved_episodes_) + " 个回合");
       return;
     }
     if (kind == "bye") {
@@ -1255,7 +1317,7 @@ private:
         auto_home_ = AutoHome::Off;
         print("【回位保存】已返回初始位姿，正在保存回合 " + std::to_string(episode_));
       } else {
-        print(returning_ ? "【回位】已返回初始位姿，按空格接合并录制，或按 E 只接合遥操" : "【设置】已保存初始位姿");
+        print(returning_ ? "【回位】已返回初始位姿" : "【设置】已保存初始位姿");
       }
     } else if (time >= pose_deadline_) {
       pose_client()->remove_pending_request(*pose_request_);
