@@ -786,6 +786,77 @@ def _write_workspace_episode(session: object, stamps: list[int], published: int 
     return frames
 
 
+@pytest.mark.parametrize("source", ["future_state", "command"])
+def test_workspace_dual_conversion(writer: ModuleType, tmp_path: Path, source: str) -> None:
+    """固定视角帧数独立，等距取早帧，导出两路原始 JPEG 并由 LeRobot 读回。"""
+    converter = importlib.import_module("convert_record")
+    raw, output = tmp_path / "raw", tmp_path / "converted"
+    stamps = [1, 66_666_667]
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        frames = _write_workspace_episode(session, stamps)
+    path = raw / "episodes/000000"
+    assert pq.read_table(path / "workspace.parquet").to_pydict() == {"frame_index": [0, 1], "stamp_ns": stamps}
+    with av.open(str(path / "workspace.avi")) as video:
+        assert [bytes(pkt) for pkt in video.demux(video=0) if pkt.size] == frames
+    converter.convert(raw, output, action_source=source)
+    dataset = LeRobotDataset("local/test", root=output, video_backend="pyav")
+    key = "observation.images.workspace"
+    assert dataset.num_frames == 3
+    assert dataset[0][key].shape == (3, 48, 80)
+    assert dataset[0][RIGHT_WRIST].shape == (3, 64, 96)
+    table = pq.read_table(output / "data", columns=[key])
+    assert [row["bytes"] for row in table[key].to_pylist()] == [frames[0], frames[0], frames[1]]
+
+
+def test_workspace_mixed_resume_and_filter(writer: ModuleType, tmp_path: Path) -> None:
+    """单路续录双路后明确选择视角，核对回合映射、超限跳过和仅腕图恢复路径。"""
+    converter = importlib.import_module("convert_record")
+    raw, both, wrist = tmp_path / "raw", tmp_path / "both", tmp_path / "wrist"
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        _write_episode(session)
+    with pytest.raises(ValueError, match="没有包含固定相机"):
+        converter.convert(raw, both, cameras="both")
+    with writer.RecordDataset(raw, "local/test", "pick", resume=True) as session:
+        _write_workspace_episode(session, [40_000_001])
+        _write_workspace_episode(session, [40_000_002])
+    with writer.RecordDataset(raw, "local/test", "pick", resume=True) as session:
+        assert session.workspace_size == (80, 48)
+        episode = session.episode(workspace=True)
+        with pytest.raises(ValueError, match="分辨率变化"):
+            episode.add_workspace(1, _sample(0)[3])
+        episode.close()
+        _write_episode(session)
+    before = _snapshot(raw)
+    with pytest.raises(ValueError, match="--cameras wrist"):
+        converter.convert(raw, both)
+    assert not both.exists()
+    converter.convert(raw, both, cameras="both")
+    meta = json.loads((both / "meta/handumi_convert.json").read_text())
+    assert meta["source_episode_indices"] == [1]
+    assert meta["skipped_episodes"] == [
+        {"source_episode_index": 0, "reason": "missing_workspace"},
+        {"source_episode_index": 2, "reason": "workspace_out_of_sync"},
+        {"source_episode_index": 3, "reason": "missing_workspace"},
+    ]
+    converter.convert(raw, wrist, cameras="wrist")
+    info = json.loads((wrist / "meta/info.json").read_text())
+    assert info["total_episodes"] == 4 and "observation.images.workspace" not in info["features"]
+    assert _snapshot(raw) == before
+
+
+def test_workspace_alignment_only_for_exported_frames(writer: ModuleType, tmp_path: Path) -> None:
+    """指令模式无需匹配回位观测，实测模式若所有回合均超限则不发布结果。"""
+    converter = importlib.import_module("convert_record")
+    raw, output = tmp_path / "raw", tmp_path / "converted"
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        _write_workspace_episode(session, [1], published=2)
+    with pytest.raises(ValueError, match="固定相机无法对齐"):
+        converter.convert(raw, output)
+    assert not output.exists()
+    converter.convert(raw, output, action_source="command")
+    assert json.loads((output / "meta/info.json").read_text())["total_frames"] == 1
+
+
 @pytest.mark.parametrize("fault", ["empty", "invalid", "duplicate", "cancel"])
 def test_workspace_rejects_incomplete_episode(writer: ModuleType, tmp_path: Path, fault: str) -> None:
     """缺帧、损坏、时间倒退或取消时不会发布残缺回合或锁定分辨率。"""

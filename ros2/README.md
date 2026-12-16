@@ -376,11 +376,21 @@ ros2 run \
 | 包名（位置参数） | 定位录制包 | 输入包名 | 必填，此处为 `umi_record` |
 | 可执行名（位置参数） | 选择转换程序 | 输入名称 | 必填，此处为 `convert` |
 | `source`（位置参数） | 选择 ROS 原始录制或包含 `raw/` 的推理录制会话 | 输入目录 | 必填，原始录制目录须含 `meta/info.json` 和已保存的回合 |
+| `--cameras` | 选择要导出的相机 | 输入字符串 | 默认 `auto`，单路和双路混合目录必须指定 `wrist` 或 `both` |
 | `--action-source` | 选择下一拍七轴动作来源 | 输入字符串 | 默认 `future_state`，可选 `command`。两种模式的夹爪都取下一拍实测开度 |
 | `--output` | 写入 LeRobot v3 数据集 | 输出目录 | 可选，默认在 `source` 同级创建 `lerobot_<输入目录名>`。输出目录须位于原始目录外且尚不存在 |
 | `--workers` | 控制并行准备的回合数 | 正整数 | 默认 2，实际并行数最多为筛选后保留的回合数 |
 | `HANDUMI_PYTHON`（环境变量） | 指定转换用 Python | 输入可执行文件 | 未设置或为空时，使用当前目录的 `.venv/bin/python` |
 | `-h`、`--help` | 显示转换帮助 | 行为控制项 | 省略时执行转换 |
+
+纯单路目录默认仅导出腕图，纯双路目录默认导出两个视角。混合目录可以按需分别转换，原始回合保持不变。
+
+```bash
+# 全部可用回合，只导出腕图
+ros2 run umi_record convert outputs/umi_teleop_record_20261209162047 --cameras wrist --output outputs/ros2-wrist
+# 仅导出可对齐的双路回合
+ros2 run umi_record convert outputs/umi_teleop_record_20261209162047 --cameras both --output outputs/ros2-both
+```
 
 需要七轴指令标签时，使用下例。该模式只取按 **H** 前的连续遥操帧，少于两帧则跳过该回合。夹爪仍取下一拍实测开度。
 
@@ -398,6 +408,7 @@ ros2 run \
 
 - **筛选**。两种模式都检查完整原始回合（含回位段）。实测开度须至少一次从 ≥ 0.8 降至 < 0.8，再回到 ≥ 0.8。终端列出跳过的回合。全部跳过时转换失败，不生成输出目录。
 - **样本**。选中片段的 N 帧生成 N−1 条样本，末帧只提供动作标签。`observation.state` 为 `state[t]`，七轴单位为 rad，开度 0 全闭、1 全开。`observation.images.right_wrist` 内嵌 30 FPS 原始 JPEG。
+- 双路输出额外提供 `observation.images.workspace`，保留固定相机自身的分辨率和 JPEG。每个待导出的腕相机采样点按 `stamp_ns` 选取 ±40 ms 内最近的固定相机帧，等距取较早帧，可复用。任一点无法匹配时跳过整个回合。转换报告用 `missing_workspace` 标记单路回合，用 `workspace_out_of_sync` 标记对齐失败的回合。
 - **末端位姿**。`observation.actual_tcp` 和 `observation.target_tcp` 分别保留第 t 帧的实测和目标位姿，两种动作模式都与 `observation.state` 同帧。两列均为 `base_link` 下的七维 float32，顺序为 `[x, y, z, qx, qy, qz, qw]`，位置单位为米。读取时先检查 `observation.tcp_valid`，两项依次对应实测和目标，1 表示有效，0 表示缺失。缺失位姿（包括旧回合缺列和回位段缺少目标）用七个零占位。
 - **标签**。`future_state` 使用 `state[t+1]`。`command` 使用 `command[t+1, :7]` 和 `state[t+1, 7]`。按录制顺序写入，输出的 `meta/handumi_convert.json` 记录回合映射和跳过原因，版本 2 还记录 `action_source`、`arm_action` 和 `gripper_action`。[动作定义](../src/handumi/dataset/ros2_actions.py)
 

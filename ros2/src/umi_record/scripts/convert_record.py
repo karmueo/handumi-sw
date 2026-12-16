@@ -1,4 +1,4 @@
-"""将 ROS 采样与腕相机原始 JPEG 离线写入 LeRobot v3。"""
+"""将 ROS 采样、腕相机和可选固定视角的原始 JPEG 离线写入 LeRobot v3。"""
 
 from __future__ import annotations
 
@@ -38,6 +38,9 @@ from handumi.dataset.umi_raw import iter_mjpeg_packets
 # 判定一次完整夹爪开合动作的归一化开度阈值（0 全闭、1 全开）。
 GRIPPER_CYCLE_THRESHOLD = 0.8
 DEFAULT_ACTION_SOURCE = "future_state"
+CAMERA_MODES = ("auto", "wrist", "both")
+WORKSPACE = "observation.images.workspace"
+WORKSPACE_SKEW_NS = 40_000_000  # 固定视角相对腕相机采样点的最大时间偏差。
 TCP_FIELDS = ("actual_tcp", "target_tcp")
 TCP_COMPONENTS = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 
@@ -48,13 +51,17 @@ class _Episode:
 
     states: list[np.ndarray]
     actions: list[np.ndarray]
-    images: list[str]
+    images: dict[str, list[str]]
     tcp: dict[str, list[np.ndarray]]
 
 
-def _features(image_shape: tuple[int, ...]) -> dict:
+def _features(image_shape: tuple[int, ...], workspace_size: tuple[int, int] | None) -> dict:
     """声明八维关节状态与动作、基座系 TCP 位姿及有效标记和 RGB 图像。"""
     vector = {"dtype": "float32", "shape": (len(JOINT_NAMES),), "names": JOINT_NAMES}
+    shapes = {RIGHT_WRIST: image_shape}
+    if workspace_size is not None:
+        width, height = workspace_size
+        shapes[WORKSPACE] = (height, width, 3)
     return {
         "observation.state": dict(vector),
         "action": dict(vector),
@@ -63,10 +70,9 @@ def _features(image_shape: tuple[int, ...]) -> dict:
             for key in TCP_FIELDS
         },
         "observation.tcp_valid": {"dtype": "int64", "shape": (2,), "names": list(TCP_FIELDS)},
-        RIGHT_WRIST: {
-            "dtype": "image",
-            "shape": image_shape,
-            "names": ["height", "width", "channels"],
+        **{
+            key: {"dtype": "image", "shape": shape, "names": ["height", "width", "channels"]}
+            for key, shape in shapes.items()
         },
     }
 
@@ -89,24 +95,59 @@ def _has_complete_gripper_cycle(
     return False
 
 
+def _use_workspace(raw: RecordDataset, cameras: str) -> bool:
+    """按整个原始目录确定统一的 LeRobot 视角，混合目录须显式选择。"""
+    if cameras not in CAMERA_MODES:
+        raise ValueError("--cameras 必须为 auto、wrist 或 both")
+    if cameras == "auto" and 0 < len(raw.workspace_indices) < raw.saved_episodes:
+        raise ValueError("原始目录含单路和双路回合，请指定 --cameras wrist 或 --cameras both")
+    if cameras == "both" and not raw.workspace_indices:
+        raise ValueError("没有包含固定相机的双路回合")
+    return cameras != "wrist" and bool(raw.workspace_indices)
+
+
+def _match_workspace(samples: np.ndarray, stamps: np.ndarray) -> np.ndarray | None:
+    """按纳秒时间匹配最近的固定相机帧，等距取较早帧，任一超限则跳过本回合。"""
+    pos = np.searchsorted(stamps, samples)
+    left = np.maximum(0, pos - 1)
+    right = np.minimum(len(stamps) - 1, pos)
+    before = np.abs(samples - stamps[left])
+    after = np.abs(samples - stamps[right])
+    if np.any(np.minimum(before, after) > WORKSPACE_SKEW_NS):
+        return None
+    return np.where(before <= after, left, right)
+
+
 def _select_episodes(
-    raw: RecordDataset, action_source: str,
-) -> tuple[list[tuple[int, int]], dict[int, str]]:
-    """按完整录制检查开合，按动作来源计算可用帧数，记录跳过原因。"""
+    raw: RecordDataset, action_source: str, both: bool,
+) -> tuple[list[tuple[int, int]], dict[int, str], dict[int, np.ndarray]]:
+    """筛选回合并仅匹配实际导出的观测，末帧标签和不导出的回位段不参与对齐。"""
+    matches: dict[int, np.ndarray] = {}
     kept: list[tuple[int, int]] = []
     skipped: dict[int, str] = {}
     for index in range(raw.saved_episodes):
+        if both and index not in raw.workspace_indices:
+            skipped[index] = "missing_workspace"
+            continue
         sample_path = raw.output / "episodes" / f"{index:06d}" / "samples.parquet"
         table = pq.read_table(sample_path)
         count = training_sample_count(table, action_source)
         openings = [_robot_vector(state)[-1] for state in table["state"].to_pylist()]
         if not _has_complete_gripper_cycle(openings):
             skipped[index] = "incomplete_gripper_cycle"
-        elif count < 2:
+            continue
+        if count < 2:
             skipped[index] = "insufficient_commands"
-        else:
-            kept.append((index, count))
-    return kept, skipped
+            continue
+        if both:
+            stamps = pq.read_table(sample_path.with_name("workspace.parquet"), columns=["stamp_ns"])
+            match = _match_workspace(table["stamp_ns"][:count - 1].to_numpy(), stamps["stamp_ns"].to_numpy())
+            if match is None:
+                skipped[index] = "workspace_out_of_sync"
+                continue
+            matches[index] = match
+        kept.append((index, count))
+    return kept, skipped, matches
 
 
 def _episode_samples(
@@ -140,9 +181,25 @@ def _episode_samples(
                 state = next_state
 
 
+def _workspace_images(
+    path: Path, work: Path, size: tuple[int, int], match: np.ndarray, advance: Callable[[int], None],
+) -> list[str]:
+    """顺序校验固定视角原始 JPEG，仅暂存需要的图片，复用帧共享同一文件。"""
+    width, height = size
+    frames = pq.read_metadata(path / "workspace.parquet").num_rows
+    selected = set(match)
+    with closing(iter_mjpeg_packets(path / "workspace.avi", size)) as packets:
+        for index, jpeg in zip(range(frames), packets, strict=True):
+            advance(0)
+            decode_jpeg_bgr(jpeg, (height, width, 3), f"{path.name} 固定相机第 {index} 帧")
+            if index in selected:
+                (work / f"workspace-{index:06d}.jpg").write_bytes(jpeg)
+    return [str(work / f"workspace-{index:06d}.jpg") for index in match]
+
+
 def _prepare_episode(
     path: Path, work: Path, size: tuple[int, int], advance: Callable[[int], None],
-    action_source: str,
+    action_source: str, workspace_size: tuple[int, int] | None, match: np.ndarray | None,
 ) -> _Episode:
     """暂存当前帧 JPEG 和基座系 TCP，旧回合缺列或位姿缺失时填零并标为无效。"""
     advance(0)
@@ -168,7 +225,11 @@ def _prepare_episode(
                 )
             tcp["observation.tcp_valid"].append(np.asarray(valid, dtype=np.int64))
             advance(1)
-    return _Episode(states, actions, images, tcp)
+    views = {RIGHT_WRIST: images}
+    if match is not None:
+        assert workspace_size is not None
+        views[WORKSPACE] = _workspace_images(path, work, workspace_size, match, advance)
+    return _Episode(states, actions, views, tcp)
 
 
 def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None:
@@ -183,7 +244,7 @@ def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None
         "frame_index": list(range(count)),
         "observation.state": episode.states,
         "action": episode.actions,
-        RIGHT_WRIST: episode.images,
+        **episode.images,
         **episode.tcp,
     })
     dataset.save_episode(episode_data=buffer)
@@ -191,7 +252,7 @@ def _save_episode(dataset: LeRobotDataset, episode: _Episode, task: str) -> None
 
 def _convert_episodes(
     raw: RecordDataset, dataset: LeRobotDataset, episode_indices: list[int],
-    workers: int, work: Path, progress: tqdm, action_source: str,
+    workers: int, work: Path, progress: tqdm, action_source: str, matches: dict[int, np.ndarray],
 ) -> None:
     """并行准备筛选保留的回合，按原顺序写入并在中止时回收任务。"""
     assert raw.size is not None
@@ -214,6 +275,7 @@ def _convert_episodes(
             return pool.submit(
                 _prepare_episode, raw.output / "episodes" / f"{raw_index:06d}",
                 work / f"episode-{raw_index:06d}", size, advance, action_source,
+                raw.workspace_size, matches.get(raw_index),
             )
 
         pending: deque[Future[_Episode]] = deque()
@@ -235,8 +297,9 @@ def _convert_episodes(
 
 def convert(
     source: Path, output: Path, *, workers: int | None = None, action_source: str = DEFAULT_ACTION_SOURCE,
+    cameras: str = "auto",
 ) -> None:
-    """锁定并筛选录制，默认用下一拍实测状态生成动作标签，保留原始 JPEG 并原子发布。"""
+    """锁定原始目录并原子发布 LeRobot 数据，按 cameras 选择视角，混合目录须明确指定。"""
     action_metadata = convert_action_metadata(action_source)
     source = source.expanduser().resolve()
     output = output.expanduser().absolute()
@@ -249,16 +312,21 @@ def convert(
     with RecordDataset(source, info["repo_id"], info["task"], resume=True) as raw, TemporaryDirectory(
         prefix=f".{output.name}.convert-", dir=output.parent,
     ) as work:
-        kept, skipped = _select_episodes(raw, action_source)
+        both = _use_workspace(raw, cameras)
+        kept, skipped, matches = _select_episodes(raw, action_source, both)
         for reason, label in (
             ("incomplete_gripper_cycle", "夹爪开合不完整"),
             ("insufficient_commands", "遥操指令不足两帧"),
+            ("missing_workspace", "缺少固定相机"),
+            ("workspace_out_of_sync", "固定相机无法在 ±40 ms 内对齐"),
         ):
             indices = [f"{index:06d}" for index, cause in skipped.items() if cause == reason]
             if indices:
                 print(f"跳过{label}的回合（{len(indices)}/{raw.saved_episodes}）：{', '.join(indices)}",
                       file=sys.stderr, flush=True)
         if not kept:
+            if "workspace_out_of_sync" in skipped.values():
+                raise ValueError("没有可用双路回合，固定相机无法对齐，可用 --cameras wrist 导出腕相机")
             if "insufficient_commands" in skipped.values():
                 raise ValueError("没有可用回合，遥操指令不足两帧，请使用 --action-source future_state")
             raise ValueError(f"没有包含完整夹爪开合的回合（已跳过全部 {raw.saved_episodes} 个回合）")
@@ -270,12 +338,15 @@ def convert(
         worker_count = min(2 if workers is None else workers, len(episode_indices))
         total_frames = sum(count - 1 for _, count in kept)
         dataset = LeRobotDataset.create(
-            repo_id=raw.repo_id, root=stage, fps=FPS, features=_features((height, width, 3)),
+            repo_id=raw.repo_id, root=stage, fps=FPS,
+            features=_features((height, width, 3), raw.workspace_size if both else None),
             robot_type=ROBOT_TYPE, use_videos=False, video_backend="pyav",
         )
         with tqdm(total=total_frames, desc="转换", unit="帧", dynamic_ncols=True) as progress:
             try:
-                _convert_episodes(raw, dataset, episode_indices, worker_count, work_dir, progress, action_source)
+                _convert_episodes(
+                    raw, dataset, episode_indices, worker_count, work_dir, progress, action_source, matches,
+                )
                 progress.set_postfix_str("发布数据集")
             finally:
                 dataset.finalize()
@@ -307,6 +378,10 @@ def main() -> None:
     parser.add_argument("source", type=Path, help="已封口的 ROS 原始目录或含 raw/ 的推理录制会话")
     parser.add_argument("--output", type=Path, help="新建的 LeRobot 目录，默认为输入目录同级的 lerobot_<输入目录名>")
     parser.add_argument(
+        "--cameras", choices=CAMERA_MODES, default="auto",
+        help="自动识别视角（auto），全部仅导出腕相机（wrist），或仅导出双路回合（both）",
+    )
+    parser.add_argument(
         "--action-source", choices=ACTION_SOURCES, default=DEFAULT_ACTION_SOURCE,
         help="七轴取下一拍实测反馈（future_state）或指令（command），默认 %(default)s，夹爪均取下一拍实测开度",
     )
@@ -328,7 +403,7 @@ def main() -> None:
         raw_source = source
         if not (source / "meta/info.json").is_file() and (source / "raw/meta/info.json").is_file():
             raw_source = source / "raw"
-        convert(raw_source, output, workers=args.workers, action_source=args.action_source)
+        convert(raw_source, output, workers=args.workers, action_source=args.action_source, cameras=args.cameras)
     except BlockingIOError:
         parser.error("原始目录正在使用，请先退出 record")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error, av.error.FFmpegError) as exc:
