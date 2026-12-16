@@ -49,6 +49,9 @@ class MockRobot(Node):
         self.camera = self.create_publisher(
             CompressedImage, "/usb_camera/image_raw/compressed", 20 if reliable else qos_profile_sensor_data
         )
+        self.workspace = self.create_publisher(
+            CompressedImage, "/workspace_camera/image_raw/compressed", 20,
+        ) if Path("workspace").exists() else None
         self.timer_group = MutuallyExclusiveCallbackGroup()
         self.service_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(
@@ -172,12 +175,13 @@ class MockRobot(Node):
             self.enabled = False
             self.delayed_fault = TeleopStatus(
                 header=Header(stamp=stamp), engagement_id=self.engagement_id,
-                enabled=False, detail="offline mock fault",
+                enabled=False, detail="offline mock fault", workspace_camera_configured=self.workspace is not None,
             )
             self.fault_deadline = time.monotonic() + 0.065
             print("MOCK_FAULT_PENDING", flush=True)
         status = TeleopStatus(
             header=Header(stamp=stamp), engagement_id=self.engagement_id,
+            workspace_camera_configured=self.workspace is not None,
             enabled=self.enabled, detail="mock", operator_stop_confirmed=self._stopped(),
         )
         if self.delayed_fault is not None:
@@ -198,7 +202,7 @@ class MockRobot(Node):
             ))
 
     def _camera(self) -> None:
-        """模拟两路相机、定位、机械臂位姿以及低电量和充电状态。"""
+        """模拟腕相机、手持及可选固定相机、定位、机械臂位姿以及低电量和充电状态。"""
         header = Header(stamp=self.get_clock().now().to_msg())
         self.tracker.publish(PoseStamped(header=header))
         actual = PoseStamped(header=Header(stamp=header.stamp, frame_id="base_link"))
@@ -220,6 +224,14 @@ class MockRobot(Node):
             print("MOCK_STREAMS", flush=True)
         self.frame += 1
         self._feedback()
+        if self.workspace is not None and not Path("pause_workspace").exists():
+            stamp = self.get_clock().now().to_msg()
+            if Path("stale_workspace").exists():
+                stamp.sec -= 1
+            self.workspace.publish(CompressedImage(
+                header=Header(stamp=stamp), format="jpeg",
+                data=b"bad" if Path("bad_workspace").exists() else self.jpeg,
+            ))
         if Path("skip_frame").exists():
             Path("skip_frame").unlink()
             return

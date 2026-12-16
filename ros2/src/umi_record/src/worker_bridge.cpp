@@ -28,7 +28,7 @@ namespace
 {
 constexpr int kWorkerFd = 3;  ///< 子进程使用的协议文件描述符。
 constexpr std::size_t kMaxPendingBytes = 32 * 1024 * 1024;  ///< 写盘队列的内存上限。
-constexpr std::size_t kMaxPendingPackets = 60;  ///< 排队帧上限，约两秒腕部视频。
+constexpr std::size_t kMaxPendingPackets = 60;  ///< 排队帧上限，约一秒双路视频。
 constexpr std::size_t kMaxJsonBytes = 8 * 1024;  ///< 协议允许的单行 JSON 字节数。
 constexpr std::size_t kSendBudget = 4 * 1024 * 1024;  ///< 一次轮询允许发送的字节数。
 
@@ -121,7 +121,7 @@ bool WorkerBridge::enqueue(Json::Value header, const Jpeg & jpeg)
   const auto kind = header["kind"].asString();  // 消息用途决定背压策略。
   Packet packet;  // 本次要入队的消息。
   packet.preview = kind == "preview";
-  packet.frame = kind == "frame";
+  packet.frame = kind == "frame" || kind == "workspace_frame";
   if (packet.frame) {
     packet.episode = header["episode"].asUInt64();
   }

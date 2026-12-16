@@ -126,6 +126,16 @@ private:
       "电量 " + battery, low || !h.isMember("battery_percent") ? yellow : green);
     device("UMI 相机", h["umi_camera_ok"].asBool(), "正常", timeout ? "画面超时" : "等待画面",
       panel.wrist_ok ? "● 末端相机 正常" : "▲ 末端相机 等待画面", panel.wrist_ok ? green : yellow, timeout);
+    if (!h["workspace_configured"].asBool()) {
+      line("  固定相机  未启用", gray);
+    } else if (h["workspace_ok"].asBool()) {
+      line(h["workspace_recording"].asBool() ? "● 固定相机  录制中" :
+        (panel.recording ? "● 固定相机  正常，本回合未录制" : "● 固定相机  正常"), green);
+    } else if (h.isMember("workspace_ok")) {
+      line("✕ 固定相机  画面超时", red);
+    } else {
+      line("▲ 固定相机  等待画面", yellow);
+    }
     device("机械臂", h.isMember("actual_tcp"), "正常", "等待反馈",
       h["gripper_ok"].asBool() ? "● 夹爪 正常" : "▲ 夹爪 等待反馈",
       h["gripper_ok"].asBool() ? green : yellow);

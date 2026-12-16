@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from record_dataset import RecordDataset, RecordEpisode
 
 _MAX_HEADER_BYTES = 8 * 1024
+_FRAME_KINDS = {"frame", "workspace_frame"}
 _MAX_JPEG_BYTES = 8 * 1024 * 1024
 
 
@@ -31,7 +32,7 @@ def _read_message(stream: BinaryIO) -> tuple[dict, bytes] | None:
     if not isinstance(header, dict) or not isinstance(header.get("kind"), str):
         raise ValueError("IPC 消息缺少 kind")
     kind = header["kind"]
-    if kind not in {"frame", "preview"}:
+    if kind not in _FRAME_KINDS and kind != "preview":
         return header, b""
     size = header.get("jpeg_size")
     if type(size) is not int or not 0 <= size <= _MAX_JPEG_BYTES:
@@ -72,17 +73,20 @@ def _handle_messages(
                 if episode is not None:
                     _reply(channel, "error", episode=episode_id, detail="已有待结束的回合")
                     continue
-                episode = dataset.episode()
+                episode = dataset.episode(workspace=header.get("workspace", False))
                 active_id = episode_id
                 _reply(channel, "started", episode=episode_id)
                 continue
             if episode is None or episode_id != active_id:
                 if kind == "cancel":
                     _reply(channel, "cancelled", episode=episode_id)
-                elif kind != "frame":
+                elif kind not in _FRAME_KINDS:
                     _reply(channel, "error", episode=episode_id, detail="回合已结束")
                 continue
             try:
+                if kind == "workspace_frame":
+                    episode.add_workspace(header["stamp_ns"], jpeg)
+                    continue
                 if kind == "frame":
                     stamp_ns = header["stamp_ns"]
                     if type(stamp_ns) is not int:

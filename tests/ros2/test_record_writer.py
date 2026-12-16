@@ -288,7 +288,8 @@ def _receive(stream: BinaryIO) -> dict:
     return json.loads(line)
 
 
-def test_inherited_ipc_cancels_bad_frame_and_accepts_next_episode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["frame", "workspace_frame"])
+def test_inherited_ipc_cancels_bad_frame_and_accepts_next_episode(tmp_path: Path, kind: str) -> None:
     """JPEG 格式错误只取消当前编号，晚到帧不会污染下一个回合。"""
     worker = Path(__file__).resolve().parents[2] / "ros2/src/umi_record/scripts/record_worker.py"
     output = tmp_path / "ipc-recording"
@@ -308,19 +309,19 @@ def test_inherited_ipc_cancels_bad_frame_and_accepts_next_episode(tmp_path: Path
                 def command(kind: str, *, jpeg: bytes = b"", **fields: object) -> None:
                     """按管道协议发送控制消息或带 JPEG 尾部的采样消息。"""
                     header = {"kind": kind, **fields}
-                    if kind == "frame":
+                    if kind in {"frame", "workspace_frame"}:
                         header["jpeg_size"] = len(jpeg)
                     send.write(json.dumps(header).encode() + b"\n" + jpeg)
                     send.flush()
 
                 assert _receive(replies) == {"kind": "ready", "saved_episodes": 0}
-                command("start", episode=1)
+                command("start", episode=1, workspace=kind == "workspace_frame")
                 assert _receive(replies) == {"kind": "started", "episode": 1}
                 stamp, state, target, _ = _sample(0)
-                command("frame", episode=1, stamp_ns=stamp, state=state, command=target, jpeg=b"bad")
+                command(kind, episode=1, stamp_ns=stamp, state=state, command=target, jpeg=b"bad")
                 error = _receive(replies)
                 assert (error["kind"], error["episode"]) == ("error", 1)
-                command("frame", episode=1, stamp_ns=stamp, state=state, command=target, jpeg=b"bad")
+                command(kind, episode=1, stamp_ns=stamp, state=state, command=target, jpeg=b"bad")
                 command("cancel", episode=1)
                 assert _receive(replies) == {"kind": "cancelled", "episode": 1}
                 command("start", episode=2)
@@ -767,3 +768,119 @@ def test_tcp_fk_sdk(writer: ModuleType, tmp_path: Path) -> None:
     tool.write_text("T_end_tcp: []")
     with pytest.raises(ValueError, match="正解失败"):
         migration._fk(executable, tool, q)
+
+
+def _write_workspace_episode(session: object, stamps: list[int], published: int = 4) -> list[bytes]:
+    """固定相机采用独立分辨率和指定的纳秒时间轴，返回原始 JPEG 供逐字节核对。"""
+    episode = session.episode(workspace=True)
+    for index in range(4):
+        stamp, state, command, jpeg = _sample(index)
+        episode.add(stamp, state, command if index < published else None, jpeg)
+    frames = []
+    for index, stamp in enumerate(stamps):
+        ok, data = cv2.imencode(".jpg", np.full((48, 80, 3), 40 + index * 50, np.uint8))
+        assert ok
+        frames.append(data.tobytes())
+        episode.add_workspace(stamp, frames[-1])
+    episode.finish()
+    return frames
+
+
+@pytest.mark.parametrize("fault", ["empty", "invalid", "duplicate", "cancel"])
+def test_workspace_rejects_incomplete_episode(writer: ModuleType, tmp_path: Path, fault: str) -> None:
+    """缺帧、损坏、时间倒退或取消时不会发布残缺回合或锁定分辨率。"""
+    raw = tmp_path / "raw"
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        episode = session.episode(workspace=True)
+        for index in range(2):
+            episode.add(*_sample(index))
+        jpeg = _sample(0)[3]
+        if fault == "empty":
+            with pytest.raises(ValueError, match="没有固定相机帧"):
+                episode.finish()
+        else:
+            episode.add_workspace(1, jpeg)
+            if fault == "invalid":
+                with pytest.raises(ValueError, match="JPEG"):
+                    episode.add_workspace(2, jpeg[:-2])
+            if fault == "duplicate":
+                with pytest.raises(ValueError, match="时间戳"):
+                    episode.add_workspace(1, jpeg)
+            episode.close()
+        assert not raw.exists() and session.workspace_size is None
+        assert not list(tmp_path.glob(".raw.episode-*"))
+        _write_workspace_episode(session, [1, 66_666_667])
+
+
+@pytest.mark.parametrize("fault", ["missing", "short", "stale"])
+def test_workspace_resume_rejects_corrupt_sidecar(writer: ModuleType, tmp_path: Path, fault: str) -> None:
+    """续录时检测半套文件、视频和时间表帧数不符及非递增时间轴。"""
+    raw = tmp_path / "raw"
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        _write_workspace_episode(session, [1, 66_666_667])
+    path = raw / "episodes/000000/workspace.parquet"
+    if fault == "missing":
+        path.unlink()
+    else:
+        stamps = [1] if fault == "short" else [1, 1]
+        pq.write_table(pa.table({"frame_index": list(range(len(stamps))), "stamp_ns": stamps}), path)
+    with pytest.raises(ValueError, match="固定相机"):
+        writer.RecordDataset(raw, "local/test", "pick", resume=True)
+
+
+def test_workspace_rejects_undecodable_jpeg(writer: ModuleType, tmp_path: Path) -> None:
+    """保留头尾并引用不存在的 Huffman 表，确保坏帧无法发布且下一回合可保存。"""
+    raw = tmp_path / "raw"
+    jpeg = _sample(0)[3]
+    selector = jpeg.index(b"\xff\xda") + 6
+    damaged = jpeg[:selector] + b"\x33" + jpeg[selector + 1:]
+    assert cv2.imdecode(np.frombuffer(damaged, np.uint8), cv2.IMREAD_COLOR) is None
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        episode = session.episode(workspace=True)
+        for index in range(2):
+            episode.add(*_sample(index))
+        episode.add_workspace(1, jpeg)
+        episode.add_workspace(2, damaged)
+        with pytest.raises(ValueError, match="固定相机第 1 帧"):
+            episode.finish()
+        assert not raw.exists() and session.workspace_size is None
+        assert not list(tmp_path.glob(".raw.episode-*"))
+        _write_workspace_episode(session, [1, 66_666_667])
+        assert session.saved_episodes == 1
+
+
+@pytest.mark.parametrize("bad_tail", [False, True])
+def test_workspace_slow_decoder_does_not_block_writes(
+    writer: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_tail: bool,
+) -> None:
+    """暂停后台解码时仍能写入双路，封口须补验全部积压帧并拒绝坏尾帧。"""
+    release = Event()
+    checked = []
+    decode = writer.decode_jpeg_bgr
+
+    def slow_decode(jpeg: bytes, shape: tuple[int, ...], description: str) -> np.ndarray:
+        """模拟解码落后于采集，记录每张实际解码的 JPEG。"""
+        assert release.wait(timeout=5)
+        checked.append(jpeg)
+        if bad_tail and jpeg == frames[-1]:
+            raise ValueError("固定相机尾帧损坏")
+        return decode(jpeg, shape, description)
+
+    monkeypatch.setattr(writer, "decode_jpeg_bgr", slow_decode)
+    raw = tmp_path / "raw"
+    frames = [cv2.imencode(".jpg", np.full((48, 80, 3), i * 10, np.uint8))[1].tobytes() for i in range(10)]
+    with writer.RecordDataset(raw, "local/test", "pick") as session:
+        episode = session.episode(workspace=True)
+        try:
+            for index, jpeg in enumerate(frames):
+                episode.add(index + 1, *_sample(index % 4)[1:])
+                episode.add_workspace(index + 1, jpeg)
+        finally:
+            release.set()
+        if bad_tail:
+            with pytest.raises(ValueError, match="尾帧损坏"):
+                episode.finish()
+        else:
+            episode.finish()
+        assert raw.exists() != bad_tail
+        assert sorted(checked) == sorted(frames)

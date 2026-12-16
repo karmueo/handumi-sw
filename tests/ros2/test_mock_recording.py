@@ -11,6 +11,7 @@ import subprocess
 import sys
 import termios
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import Mock, patch
@@ -532,15 +533,13 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
     assert [int(dataset[0]["episode_index"]), int(dataset[-1]["episode_index"])] == [0, 3]
 
 
-@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
-@pytest.mark.parametrize(("fault", "reason"), [("pause_wrist", "数据超时"), ("bad_wrist", "写盘失败")])
-def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> None:
-    """回位中断流或写盘拒收时，须在服务返回前请求停止、停发心跳且不发布回合。"""
+@contextlib.contextmanager
+def _mock_record_session(tmp_path: Path) -> Iterator[tuple[subprocess.Popen, subprocess.Popen]]:
+    """启动无预览的录制进程及模拟设备，等待话题发现，并在退出时回收进程组。"""
     import cv2
 
     jpeg = tmp_path / "wrist.jpg"
     assert cv2.imwrite(str(jpeg), np.full((64, 64, 3), 80, np.uint8))
-    (tmp_path / "hold_home").touch()
     env = {
         **os.environ, "ROS_DOMAIN_ID": str(120 + os.getpid() % 80), "ROS_LOCALHOST_ONLY": "1",
         "ROS_LOG_DIR": str(tmp_path / "ros-log"), "HANDUMI_PYTHON": sys.executable,
@@ -563,6 +562,58 @@ def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> N
         _wait_for_text(record.stdout.fileno(), record, "【就绪】")
         _wait_for_text(mock.stdout.fileno(), mock, "MOCK_STREAMS")
         time.sleep(0.25)
+        yield record, mock
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+def test_workspace_recovery_between_episodes(tmp_path: Path) -> None:
+    """固定视角开录时过期则只录腕图，中途恢复仅参与下一回合，按 H 时继续录制。"""
+    import pyarrow.parquet as pq
+
+    (tmp_path / "workspace").touch()
+    stale = tmp_path / "stale_workspace"
+    stale.touch()
+    with _mock_record_session(tmp_path) as (record, _):
+        assert record.stdin and record.stdout
+        fd = record.stdout.fileno()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "固定相机不可用，仅录腕相机")
+        stale.unlink()
+        time.sleep(0.35)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "【回位】已返回初始位姿")
+        (tmp_path / "slow_home").touch()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "腕相机和固定相机双路录制")
+        time.sleep(0.3)
+        record.stdin.write(b"h")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "已保存，累计 2 个回合")
+    episodes = tmp_path / "raw/episodes"
+    assert not list((episodes / "000000").glob("workspace.*"))
+    dual = episodes / "000001"
+    stamps = pq.read_table(dual / "workspace.parquet")["stamp_ns"].to_numpy()
+    assert (dual / "workspace.avi").is_file() and np.all(np.diff(stamps) > 0)
+    returning = pq.read_table(dual / "samples.parquet", filters=[("command_source", "=", "return")])
+    assert stamps[-1] > returning["stamp_ns"][0].as_py() + 300_000_000
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("pause_wrist", "数据超时"), ("bad_wrist", "写盘失败"),
+    ("pause_workspace", "固定相机画面超时"), ("bad_workspace", "固定相机的 JPEG"),
+])
+def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> None:
+    """回位中断流或写盘拒收时，须在服务返回前请求停止、停发心跳且不发布回合。"""
+    (tmp_path / "hold_home").touch()
+    if fault.endswith("workspace"):
+        (tmp_path / "workspace").touch()
+    root = tmp_path / "raw"
+    with _mock_record_session(tmp_path) as (record, mock):
+        assert record.stdin and record.stdout and mock.stdout
         record.stdin.write(b" ")
         record.stdin.flush()
         _wait_for_text(record.stdout.fileno(), record, "【录制】回合 1 已开始")
