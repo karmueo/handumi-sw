@@ -201,6 +201,8 @@ uv run pytest \
 | `desk_frame` | 载入 Vive 三点桌面标定 | 输入 `desk.frame` | 必填，见 [桌面坐标系标定](../README.md#23-桌面坐标系标定) |
 | `robot_table_calibration` | 载入 `robot_from_table` 的旋转 | 输入 YAML | 必填，使用已核验的 [RM75B 桌面标定](../README.md#28-机械臂基坐标系到桌面坐标系的标定) |
 | `robot_tcp_calibration` | 载入 Dex1-1 相对 `Link7` 的 TCP 外参，也是 TCP 标定的默认输出 | 输入兼输出 YAML | 遥操必填，使用 [法兰到 TCP 标定](../README.md#27-机械臂末端法兰到-tcp-标定) 的结果或已核验的 HandUMI 标定 |
+| `workspace_camera_device` | 指定固定相机，随遥操启动 | 仅接受 `/dev/v4l/by-path/*-video-index0` | 随附配置为 `/dev/v4l/by-path/platform-3610000.usb-usb-0:4.4.4.4:1.0-video-index0`，缺项或填 `""` 关闭 |
+| `workspace_camera_width`、`workspace_camera_height` | 固定相机图像宽、高 | 输入正整数，单位为像素 | 默认 1920、1080，需支持该分辨率下的 MJPEG、30 FPS |
 | `end_camera_device` | 选择实时 TCP 标定的腕相机 | 输入 V4L2 设备路径 | 实时标定必填，无默认值 |
 | `end_camera_fps` | 设置实时 TCP 标定的采集帧率 | 输入整数 | 实时标定必填，填相机支持的正整数 FPS |
 | `end_camera_intrinsics` | 提供 TCP 标定的腕相机鱼眼内参 | 输入 YAML | 实时与离线标定均必填，无默认值 |
@@ -226,6 +228,8 @@ uv run pytest \
 目标预览显示已下发关节指令对应的 TCP 位姿。受限时仅执行通过检查的部分，停手后保持。疑似定位跳变时机械臂和夹爪先保持，恢复跟随前可能重置手持锚点。异常持续 80 ms 会脱开。请在启动终端检查 Tracker 采样间隔和法兰验回误差。
 
 `end_camera_*` 用于 TCP 标定。录制的腕相机参数由表 10 的 `camera_config` 指定。[TCP 标定入口](../src/handumi/scripts/calibrate_robot_tcp.py)
+
+固定相机使用独立设备。启动前会检查路径格式，填写 `/dev/video0` 等不支持的路径会报错。路径格式正确但设备暂未接入时仍可启动遥操。固定相机发布 `/workspace_camera/image_raw/compressed`。驱动退出后每 5 秒重试，不会关闭遥操。更新后须一起重建并加载 `umi_teleop` 和 `umi_record`，两端通过新版 `TeleopStatus` 传递配置状态。
 
 ### 3.2 启动驱动与遥操
 

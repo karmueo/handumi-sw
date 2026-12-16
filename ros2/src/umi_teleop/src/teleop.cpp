@@ -121,6 +121,8 @@ public:
     const auto desk_frame = path_parameter("desk_frame");
     const auto handumi_python = path_parameter("handumi_python");
     const auto survive_config = path_parameter("survive_configfile", false);
+    workspace_camera_configured_ = setting<std::string>("workspace_camera_device", "").find_first_not_of(
+      " \t\r\n") != std::string::npos;
     const auto tracker_serial = setting<std::string>("tracker_serial", "");
     geometry_ = load_geometry(
       umi_calibration, path_parameter("robot_table_calibration"),
@@ -540,6 +542,7 @@ private:
     status.enabled = enabled_;
     status.operator_stop_confirmed = operator_detached_ && !stop_unconfirmed() &&
       !initial_pose_->busy();
+    status.workspace_camera_configured = workspace_camera_configured_;
     status.detail = detail;
     status_pub_->publish(status);
   }
@@ -682,6 +685,7 @@ private:
   int64_t gripper_loss_ns_{0};  ///< 手持夹爪识别连续漏检的最大时长，单调纳秒。
   StopSequence stop_sequence_{kStopQuietNs, kStopTimeoutNs};  ///< 停止静默、二次请求与失败锁定。
   std::optional<int64_t> stop_request_id_;  ///< 尚未获得应答的驱动停止请求。
+  bool workspace_camera_configured_{false};  ///< 固定相机设备路径是否非空，与相机在线状态无关。
   bool exiting_{false};  ///< 退出期间仅驱动停止序列，禁止重新接合。
   bool operator_detached_{false};  ///< 本次接合由终端主动脱开，故障和停止重试均为假。
   bool enabled_{false};  ///< 是否已捕获有效锚点且可发送运动命令。
