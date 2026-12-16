@@ -60,12 +60,41 @@ public:
   /** @brief 生成逐行可独立输出的面板，矮窗口优先保留阶段、提醒和按键。 */
   std::vector<std::string> render(const RecordPanel & panel)
   {
-    const auto & h = panel.header;  // 仅读取有效反馈，不从中文状态文案推断阶段。
-    const auto & guide = panel.guide;  // 节点选出的操作说明。
-    columns("● " + guide.phase, panel.recording ? red : cyan,
+    render_progress(panel);
+    const auto devices_begin = lines_.size();  // 矮窗口先折叠设备详情。
+    const auto devices_end = render_devices(panel);  // 提醒保留在折叠范围之外。
+    render_guide(panel.guide);
+    if (rows_ && lines_.size() > rows_) {
+      lines_.erase(lines_.begin() + devices_begin, lines_.begin() + devices_end);
+      if (lines_.size() > rows_) {
+        lines_.erase(lines_.begin() + rows_ - 1, lines_.end() - 1);
+      }
+    }
+    return std::move(lines_);
+  }
+
+private:
+  static constexpr auto cyan = "\033[1;36m";  ///< 标题和操作。
+  static constexpr auto green = "\033[32m";  ///< 正常设备。
+  static constexpr auto yellow = "\033[33m";  ///< 等待或提醒。
+  static constexpr auto red = "\033[1;31m";  ///< 录制或超时。
+  static constexpr auto gray = "\033[90m";  ///< 分隔线。
+  static constexpr auto bold = "\033[1m";  ///< 进度。
+  int width_;  ///< 可用显示列数。
+  std::size_t rows_;  ///< 可用行数。
+  bool wide_;  ///< 是否使用双列和引导框。
+  std::vector<std::string> lines_;  ///< 已排版的物理行。
+
+  /**
+   * @brief 追加阶段和已保存回合数，有计时时再显示当前回合和时长。
+   * @param panel 本次刷新的录制快照。
+   */
+  void render_progress(const RecordPanel & panel)
+  {
+    columns("● " + panel.guide.phase, panel.recording ? red : cyan,
       "已保存 " + std::to_string(panel.saved) + " 回合", bold);
-    if (h.isMember("elapsed_s")) {
-      const auto ticks = std::llround(h["elapsed_s"].asDouble() * 10);  // 先取整到十分之一秒再进位。
+    if (panel.header.isMember("elapsed_s")) {
+      const auto ticks = std::llround(panel.header["elapsed_s"].asDouble() * 10);  // 先取整到十分之一秒再进位。
       std::ostringstream number;  // 与日志中的回合编号一致。
       number << "当前回合 " << std::setfill('0') << std::setw(3) << panel.episode;
       std::ostringstream elapsed;  // 分钟不限制上限。
@@ -73,7 +102,16 @@ public:
               << ':' << std::setw(2) << ticks / 10 % 60 << '.' << ticks % 10;
       columns(number.str(), bold, elapsed.str(), bold);
     }
-    const auto devices_begin = lines_.size();  // 矮窗口先折叠设备详情。
+  }
+
+  /**
+   * @brief 追加设备详情和需要单独保留的提醒。
+   * @param panel 本次刷新的设备反馈和遥操诊断。
+   * @return 可折叠设备详情的结束行索引（不含该行）。
+   */
+  std::size_t render_devices(const RecordPanel & panel)
+  {
+    const auto & h = panel.header;  // 与预览共享的有效设备反馈。
     if (wide_) {
       line(rule(64), gray);
     }
@@ -98,6 +136,15 @@ public:
     if (low) {
       line("▲ Tracker 低电量 " + battery + "，请及时充电或更换", yellow);
     }
+    return devices_end;
+  }
+
+  /**
+   * @brief 追加操作引导和退出提示，宽度不足时取消边框并按键分行。
+   * @param guide 录制节点按当前阶段选出的操作说明。
+   */
+  void render_guide(const RecordGuide & guide)
+  {
     if (wide_ && cells(guide.title) <= 59 &&
       std::all_of(guide.actions.begin(), guide.actions.end(),
       [](const auto & action) {return cells(action) <= 60;}))
@@ -118,26 +165,7 @@ public:
       shortcuts(guide.keys, cyan);
     }
     line("[Ctrl+C] 脱开并退出", cyan);
-    if (rows_ && lines_.size() > rows_) {
-      lines_.erase(lines_.begin() + devices_begin, lines_.begin() + devices_end);
-      if (lines_.size() > rows_) {
-        lines_.erase(lines_.begin() + rows_ - 1, lines_.end() - 1);
-      }
-    }
-    return std::move(lines_);
   }
-
-private:
-  static constexpr auto cyan = "\033[1;36m";  ///< 标题和操作。
-  static constexpr auto green = "\033[32m";  ///< 正常设备。
-  static constexpr auto yellow = "\033[33m";  ///< 等待或提醒。
-  static constexpr auto red = "\033[1;31m";  ///< 录制或超时。
-  static constexpr auto gray = "\033[90m";  ///< 分隔线。
-  static constexpr auto bold = "\033[1m";  ///< 进度。
-  int width_;  ///< 可用显示列数。
-  std::size_t rows_;  ///< 可用行数。
-  bool wide_;  ///< 是否使用双列和引导框。
-  std::vector<std::string> lines_;  ///< 已排版的物理行。
 
   /** @brief 生成指定列数的横线。 */
   static std::string rule(int count)
