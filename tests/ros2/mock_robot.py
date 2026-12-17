@@ -217,7 +217,18 @@ class MockRobot(Node):
             return
         source = TimestampStatus.SOURCE_SOE if Path(f"soe_{name}").exists() else TimestampStatus.SOURCE_EOF
         status = TimestampStatus(stamp=image.header.stamp, source=source, valid=True)
-        if workspace:
+        hold = Path(f"hold_{name}_status")
+        if hold.exists():
+            publisher = self.workspace if workspace else self.camera
+            publisher.publish(image)
+            Path("pending_stamp").write_text(str(Time.from_msg(status.stamp).nanoseconds))
+            print("MOCK_PENDING_STATUS", flush=True)
+            # 等测试端收到保存确认后再交付状态，阻止后续帧抢先越过这一帧。
+            deadline = time.monotonic() + 0.5
+            while hold.exists() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            timing.publish(status)
+        elif workspace:
             if Path("unmatched_workspace").exists():
                 status.stamp = (Time.from_msg(status.stamp) + Duration(nanoseconds=1)).to_msg()
             if not Path("sparse_workspace").exists() or self.frame % 2 == 0:

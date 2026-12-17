@@ -355,9 +355,8 @@ public:
         if (!valid || (gripper_epoch_ && gripper_epoch_ != data.right_feedback_epoch)) {
           grippers_ = {};
           gripper_rx_ = {};
-          if (recording_active()) {
-            cancel("右夹爪反馈失效或代次改变");
-          }
+          // 保存等待期间仍会对齐末帧，必须在插入新代次反馈前丢弃未封口回合。
+          cancel("右夹爪反馈失效或代次改变");
         }
         gripper_epoch_ = valid ? data.right_feedback_epoch : 0;
         if (valid) {
@@ -436,6 +435,7 @@ private:
     Image::ConstSharedPtr image;  ///< 原始相机消息，保留 JPEG 字节。
     Timestamp stamp;  ///< 映射后的 ROS 采集时间，单位 ns。
     Steady::time_point arrival;  ///< 收到帧后的单调时间，用于等待匹配反馈。
+    std::uint64_t episode{0};  ///< 收到 JPEG 时所属回合，零表示不参与录制。
   };
 
   /** @brief 单路相机独立缓存两个 DDS 话题，按相同采集时间确认图像。 */
@@ -668,9 +668,23 @@ private:
       topic, qos, [this](Image::ConstSharedPtr image) {queue_image(wrist_, std::move(image));});
   }
 
+  /** @brief 判断当前回合是否仍能接收已在采集期间入队的帧。 */
+  bool episode_open() const
+  {
+    return recording_active() || (phase_ == Phase::Saving && !finish_sent_);
+  }
+
+  /** @brief 判断本路是否还有属于当前回合、等待同戳状态的 JPEG。 */
+  bool pending_timing(const CameraTiming & camera) const
+  {
+    return episode_open() && std::any_of(camera.images.begin(), camera.images.end(),
+      [this](const PendingImage & frame) {return frame.episode == episode_;});
+  }
+
   /** @brief 清空本路未确认帧及可用标志，只取消实际使用该路的回合。 */
   void timing_fault(CameraTiming & camera, const std::string & reason)
   {
+    const bool pending = pending_timing(camera);  // 清队列前保留保存窗口内的故障归属。
     camera.stamps.clear();
     camera.images.clear();
     camera.last_status = 0;
@@ -683,7 +697,7 @@ private:
     } else {
       workspace_rx_ = {};
     }
-    if (recording_active() && (wrist || record_workspace_)) {
+    if (pending || (recording_active() && (wrist || record_workspace_))) {
       cancel((wrist ? "腕部相机" : "固定相机") + reason);
     }
   }
@@ -724,7 +738,10 @@ private:
     if (camera.images.size() == 20) {
       timing_fault(camera, "缺少匹配的 timestamp_status，请升级 usb_camera");
     }
-    camera.images.push_back({std::move(image), stamp, Steady::now()});
+    // 以 JPEG 到达时的阶段划定边界，不让两个话题的交付顺序改变回合归属。
+    const bool capture = recording_active() && stamp >= capture_start_stamp_ &&
+      (&camera == &wrist_ || record_workspace_);  // 固定视角在开录时锁定。
+    camera.images.push_back({std::move(image), stamp, Steady::now(), capture ? episode_ : 0});
     match_timing(camera);
   }
 
@@ -739,9 +756,7 @@ private:
       }
       if (camera.stamps.front() > stamp) {
         // 初次订阅时可能先收到状态队列之前的旧图像。
-        if (recording_active() && (&camera == &wrist_ || record_workspace_) &&
-          stamp >= capture_start_stamp_)
-        {
+        if (episode_open() && camera.images.front().episode == episode_) {
           timing_fault(camera, "图像缺少匹配的时间状态");
           return;
         }
@@ -790,7 +805,7 @@ private:
   void receive_workspace(const PendingImage & frame)
   {
     const auto & bytes = frame.image->data;  // 与写盘队列共享原始 JPEG。
-    const bool active = recording_active() && record_workspace_;  // 开录后不再切换视角组合。
+    const bool active = episode_open() && frame.episode == episode_;  // 包括保存前收到的末帧。
     constexpr std::array<uint8_t, 2> end{0xff, 0xd9};  // 部分设备在结束标记后附带填充。
     if (frame.stamp <= 0 || bytes.size() < 4 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
       bytes[0] != 0xff || bytes[1] != 0xd8 ||
@@ -809,7 +824,7 @@ private:
     }
     workspace_rx_ = frame.arrival;
     workspace_stamp_ = frame.stamp;
-    if (!recording_active() || !record_workspace_ || frame.stamp < capture_start_stamp_) {
+    if (!active || !episode_open()) {
       return;
     }
     auto header = message("workspace_frame", episode_);  // 不附加腕相机采样点或机器人反馈。
@@ -825,11 +840,12 @@ private:
    */
   void receive_image(PendingImage frame)
   {
+    const bool active = episode_open() && frame.episode == episode_;  // 晚到状态不改变图像归属。
     const auto & bytes = frame.image->data;  // 从 ROS 消息借用压缩字节以规避额外拷贝。
     if (frame.stamp <= 0 || bytes.size() < 2 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
       bytes[0] != 0xff || bytes[1] != 0xd8)
     {
-      if (recording_active()) {
+      if (active) {
         cancel("腕部相机的 JPEG 图像或时间戳无效");
       }
       return;
@@ -839,10 +855,10 @@ private:
     if (preview_) {
       preview_image_ = frame.image;
     }
-    if (phase_ == Phase::Saving && !after_save_stamp_) {
+    if (phase_ == Phase::Saving && !active && !after_save_stamp_) {
       after_save_stamp_ = frame.stamp;
     }
-    if (!recording_active() || frame.stamp < capture_start_stamp_) {
+    if (!active) {
       return;
     }
     if (pending_images_.size() == 12) {
@@ -923,6 +939,10 @@ private:
     if (phase_ == Phase::Saving && !finish_sent_ && pending_images_.empty() &&
       save_cutoff_->grace_elapsed(Steady::now()))
     {
+      if (pending_timing(wrist_) || pending_timing(workspace_)) {
+        cancel("保存超时，图像缺少匹配的时间状态");
+        return;
+      }
       if (!bridge_.enqueue(message("finish", episode_))) {
         throw std::runtime_error("保存前写入进程已断开");
       }
@@ -1015,7 +1035,7 @@ private:
   /** @brief 丢弃尚未封口的回合，并在子进程确认前拒绝开始新回合。 */
   void cancel(const std::string & reason)
   {
-    if (!recording_active() && !(phase_ == Phase::Saving && !finish_sent_)) {
+    if (!episode_open()) {
       return;
     }
     if (phase_ == Phase::ReturningToSave) {

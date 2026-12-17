@@ -534,7 +534,9 @@ def test_record_and_auto_home_with_mock_ros(tmp_path: Path) -> None:
 
 
 @contextlib.contextmanager
-def _mock_record_session(tmp_path: Path) -> Iterator[tuple[subprocess.Popen, subprocess.Popen]]:
+def _mock_record_session(
+    tmp_path: Path, *, sync_skew_ms: int = 40,
+) -> Iterator[tuple[subprocess.Popen, subprocess.Popen]]:
     """启动无预览的录制进程及模拟设备，等待话题发现，并在退出时回收进程组。"""
     import cv2
 
@@ -553,7 +555,8 @@ def _mock_record_session(tmp_path: Path) -> Iterator[tuple[subprocess.Popen, sub
         ))
         stack.callback(_stop, mock)
         record = stack.enter_context(subprocess.Popen(
-            ["ros2", "run", "umi_record", "record", "--no-preview", "--output-dir", str(root)],
+            ["ros2", "run", "umi_record", "record", "--no-preview", "--output-dir", str(root),
+             "--ros-args", "-p", f"sync_skew_ms:={sync_skew_ms}"],
             cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True,
         ))
@@ -710,3 +713,62 @@ def test_independent_capture_times(tmp_path: Path) -> None:
     assert 4 < len(workspace) < len(wrist)
     # 首尾帧可能跨过开录或封口边界。
     assert all(stamp + 11_000_000 in wrist for stamp in workspace[1:-1])
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+def test_gripper_epoch_during_save(tmp_path: Path) -> None:
+    """保存等待期间夹爪重连应取消回合，不能用新代次反馈对齐旧图像或触发回位。"""
+    with _mock_record_session(tmp_path, sync_skew_ms=120) as (record, _):
+        assert record.stdin and record.stdout
+        fd = record.stdout.fileno()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "回合 1 已开始")
+        time.sleep(0.4)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "正在保存回合")
+        (tmp_path / "new_epoch").touch()
+        output = _wait_for_text(fd, record, "【取消】回合 1 已取消")
+        assert "右夹爪反馈失效或代次改变".encode() in output
+    assert not (tmp_path / "raw/episodes/000000").exists()
+    assert not (tmp_path / "home_calls.log").exists()
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+@pytest.mark.parametrize("camera", ["wrist", "workspace"])
+@pytest.mark.parametrize("release", [True, False], ids=["late", "missing"])
+def test_pending_timestamp_during_save(tmp_path: Path, camera: str, release: bool) -> None:
+    """保存前已收到的末帧须等待同戳状态，超时则取消，保存后新帧不能混入。"""
+    import pyarrow.parquet as pq
+
+    (tmp_path / "workspace").touch()
+    hold = tmp_path / f"hold_{camera}_status"
+    with _mock_record_session(tmp_path, sync_skew_ms=120) as (record, mock):
+        assert record.stdin and record.stdout and mock.stdout
+        fd = record.stdout.fileno()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "双路录制")
+        time.sleep(0.4)
+        hold.touch()
+        _wait_for_text(mock.stdout.fileno(), mock, "MOCK_PENDING_STATUS")
+        stamp = int((tmp_path / "pending_stamp").read_text())
+        time.sleep(0.01)  # 让先发的 JPEG 到达录制端。
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "正在保存回合")
+        if release:
+            hold.unlink()
+            _wait_for_text(fd, record, "【回位】已返回初始位姿")
+        else:
+            output = _wait_for_text(fd, record, "【取消】回合 1 已取消")
+            assert "缺少匹配的时间状态".encode() in output
+    episode = tmp_path / "raw/episodes/000000"
+    if not release:
+        assert not episode.exists()
+        return
+    table, column = ("samples", "image_stamp_ns") if camera == "wrist" else ("workspace", "stamp_ns")
+    stamps = pq.read_table(episode / f"{table}.parquet")[column].to_pylist()
+    assert stamps[-1] == stamp
+    assert stamps.count(stamp) == 1
