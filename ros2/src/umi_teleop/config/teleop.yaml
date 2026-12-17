@@ -11,7 +11,7 @@ umi_teleop:
     end_camera_intrinsics: /home/scl/work/handumi-sw/configs/calibration/end_camera/calib.yaml
     end_camera_hand_eye: /home/scl/work/hand_eye_calibration_mcap/dataset/hand_eye/session_20261201_141644/hand_eye_result/T_cam_end.yaml
     # 固定视角使用 MJPEG、30 FPS。删除设备项或置为 "" 可关闭，宽高单位为像素。
-    workspace_camera_device: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.4.4.4:1.0-video-index0
+    workspace_camera_device: /dev/v4l/by-path/platform-3610000.usb-usb-0:1.4.4:1.0-video-index0
     workspace_camera_width: 1920
     workspace_camera_height: 1080
     robot_urdf: /home/scl/work/handumi-sw/assets/rm75b/rm75b.urdf

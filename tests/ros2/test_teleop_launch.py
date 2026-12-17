@@ -65,7 +65,7 @@ def test_workspace_camera_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert node["namespace"] == "/workspace_camera"
     assert node["respawn"] and node["respawn_delay"] == 5.0 and "on_exit" not in node
     assert node["parameters"] == [{
-        "video_device": "/dev/v4l/by-path/platform-3610000.usb-usb-0:4.4.4.4:1.0-video-index0",
+        "video_device": "/dev/v4l/by-path/platform-3610000.usb-usb-0:1.4.4:1.0-video-index0",
         "width": 1920, "height": 1080, "fps": 30,
         "frame_id": "workspace_camera_optical_frame", "publish_reliability": "reliable",
     }]

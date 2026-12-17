@@ -201,7 +201,7 @@ uv run pytest \
 | `desk_frame` | 载入 Vive 三点桌面标定 | 输入 `desk.frame` | 必填，见 [桌面坐标系标定](../README.md#23-桌面坐标系标定) |
 | `robot_table_calibration` | 载入 `robot_from_table` 的旋转 | 输入 YAML | 必填，使用已核验的 [RM75B 桌面标定](../README.md#28-机械臂基坐标系到桌面坐标系的标定) |
 | `robot_tcp_calibration` | 载入 Dex1-1 相对 `Link7` 的 TCP 外参，也是 TCP 标定的默认输出 | 输入兼输出 YAML | 遥操必填，使用 [法兰到 TCP 标定](../README.md#27-机械臂末端法兰到-tcp-标定) 的结果或已核验的 HandUMI 标定 |
-| `workspace_camera_device` | 指定固定相机，随遥操启动 | 仅接受 `/dev/v4l/by-path/*-video-index0` | 随附配置为 `/dev/v4l/by-path/platform-3610000.usb-usb-0:4.4.4.4:1.0-video-index0`，缺项或填 `""` 关闭 |
+| `workspace_camera_device` | 指定固定相机，随遥操启动 | 仅接受 `/dev/v4l/by-path/*-video-index0` | 随附配置为 `/dev/v4l/by-path/platform-3610000.usb-usb-0:1.4.4:1.0-video-index0`，缺项或填 `""` 关闭 |
 | `workspace_camera_width`、`workspace_camera_height` | 固定相机图像宽、高 | 输入正整数，单位为像素 | 默认 1920、1080，需支持该分辨率下的 MJPEG、30 FPS |
 | `end_camera_device` | 选择实时 TCP 标定的腕相机 | 输入 V4L2 设备路径 | 实时标定必填，无默认值 |
 | `end_camera_fps` | 设置实时 TCP 标定的采集帧率 | 输入整数 | 实时标定必填，填相机支持的正整数 FPS |
