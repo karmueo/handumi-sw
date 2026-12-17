@@ -6,8 +6,11 @@ from pathlib import Path
 import pytest
 
 
-def test_teleop_launch_forwards_installed_device_configs(tmp_path, monkeypatch):
-    """省略机械臂与夹爪配置时，组合启动收到两份已安装配置的绝对路径。"""
+@pytest.mark.parametrize("mode", ["default", "local", "explicit"])
+def test_teleop_launch_forwards_installed_device_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """验证夹爪参数路径按显式指定、本机配置、随附默认配置的顺序传给驱动。"""
     packages = pytest.importorskip("ament_index_python.packages")
     pytest.importorskip("launch_ros.actions", reason="需要 ROS 2 Humble 的系统 Python 环境")
     from launch import LaunchContext
@@ -30,6 +33,13 @@ def test_teleop_launch_forwards_installed_device_configs(tmp_path, monkeypatch):
     launch_module = runpy.run_path(str(launch_file))
     context = LaunchContext()
     context.launch_configurations["camera_config"] = str(camera_config)
+    if mode != "default":
+        gripper_config = gripper_config.with_name("gripper.local.yaml")
+        gripper_config.touch()
+    if mode == "explicit":
+        gripper_config = tmp_path / "custom.yaml"
+        gripper_config.touch()
+        context.launch_configurations["gripper_config_file"] = str(gripper_config)
     description = launch_module["generate_launch_description"]()
     for entity in description.entities:
         if isinstance(entity, DeclareLaunchArgument):

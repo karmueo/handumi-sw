@@ -91,10 +91,13 @@ def _launch_nodes(context):
 
 
 def generate_launch_description() -> LaunchDescription:
-    """声明遥操及设备参数 YAML 文件位置。"""
+    """声明设备参数路径，优先选用本机夹爪配置，显式启动参数可覆盖默认值。"""
     teleop_config = get_package_share_path("umi_teleop") / "config" / "teleop.yaml"
     arm_config = get_package_share_path("rm_driver") / "config" / "rm_75_config.yaml"
-    gripper_config = get_package_share_path("unitree_gripper") / "config" / "gripper.yaml"
+    gripper_dir = get_package_share_path("unitree_gripper") / "config"
+    gripper_config = gripper_dir / "gripper.local.yaml"
+    if not gripper_config.is_file():
+        gripper_config = gripper_dir / "gripper.yaml"
     return LaunchDescription([
         DeclareLaunchArgument(
             "teleop_config", default_value=str(teleop_config),

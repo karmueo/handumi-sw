@@ -75,9 +75,9 @@ fi
 | --- | --- | --- | --- |
 | `arm_config`（Shell 变量） | 指定要修改的驱动配置 | 输入兼输出文件 | 脚本使用上方链接的 YAML |
 | `udp_ip`（Shell 变量） | 保存查询到的本机地址 | 中间值 | 自动提取首个 `src`，未找到时为空 |
-| `arm_ip` | 连接机械臂控制器 | 输入 IPv4 地址 | [清单](dependencies.repos)固定版本为 `192.168.1.18`，本工作站用 `10.6.6.50` |
+| `arm_ip` | 连接机械臂控制器 | 输入 IPv4 地址 | [清单](dependencies.repos)固定版本为 `10.6.6.50` |
 | `tcp_port` | 连接控制器 TCP 服务 | 输入端口号 | 默认 `8080` |
-| `udp_ip` | 接收状态反馈 | 输入 IPv4 地址 | 随附值为 `192.168.1.100`，改为路由中的本机 `src` |
+| `udp_ip` | 接收状态反馈 | 输入 IPv4 地址 | 随附值为 `10.6.6.183`，改为路由中的本机 `src` |
 | `udp_port` | 接收 UDP 状态包 | 输入端口号 | 默认 `8089` |
 
 ### 1.3 编译并加载工作区
@@ -229,7 +229,11 @@ uv run pytest \
 
 `end_camera_*` 用于 TCP 标定。录制的腕相机参数由表 10 的 `camera_config` 指定。[TCP 标定入口](../src/handumi/scripts/calibrate_robot_tcp.py)
 
-固定相机使用独立设备。启动前会检查路径格式，填写 `/dev/video0` 等不支持的路径会报错。路径格式正确但设备暂未接入时仍可启动遥操。固定相机发布 `/workspace_camera/image_raw/compressed`。驱动退出后每 5 秒重试，不会关闭遥操。更新后须一起重建并加载 `umi_teleop` 和 `umi_record`，两端通过新版 `TeleopStatus` 传递配置状态。
+固定相机使用独立设备。启动前会检查路径格式，填写 `/dev/video0` 等不支持的路径会报错。路径格式正确但设备暂未接入时仍可启动遥操。固定相机发布 `/workspace_camera/image_raw/compressed`。驱动退出后每 5 秒重试，不会关闭遥操。更新时请同步[依赖清单](dependencies.repos)中的驱动，按第 1.3 节重建并加载所有包。旧版驱动缺少相机时间状态或右侧夹爪接口，无法满足开录条件。
+
+遥操和录制仅使用逻辑右夹爪的 `rm_ros_interfaces/msg/Dex1Opening`。两端订阅 `/motion_control/right_gripper_state`，跟随和按 **H** 张爪向 `/motion_control/right_gripper_command` 发布目标。右侧反馈代次必须非零，目标沿用当前代次，左侧代次保持零。反馈代次变化后需重新接合。录制的实测开度按该消息的 ROS 接收时间参与匹配。
+
+驱动默认将 ID 0 作为右侧、ID 1 作为左侧。若单个夹爪的物理 ID 为 1，请在 `ros2/3rd_ros2/robot_control/src/unitree_gripper/config/` 下复制 `gripper.yaml` 为 `gripper.local.yaml`，同时设置 `right_motor_id: 1`、`left_motor_id: 0`。按第 1.3 节重新构建并加载环境。HandUMI 组合启动会优先使用这份本机配置。若单独启动夹爪驱动，请用 `config_file` 显式指定该文件。接合前核对驱动启动日志中的右侧串口及电机 ID。
 
 ### 3.2 启动驱动与遥操
 
@@ -263,7 +267,7 @@ ros2 launch \
 | `teleop_config` | 指定表 9 的配置 | 输入 YAML 绝对路径 | 默认用已安装的 `umi_teleop/config/teleop.yaml` |
 | `camera_config` | 指定腕相机驱动配置 | 输入 YAML 绝对路径 | 必填，无默认值 |
 | `arm_config` | 指定机械臂驱动配置 | 输入 YAML 绝对路径 | 默认用已安装的 `rm_driver/config/rm_75_config.yaml`，修改源码配置后需重新构建 `rm_driver` |
-| `gripper_config_file` | 指定夹爪串口配置 | 输入 YAML 绝对路径 | 默认用已安装的 `unitree_gripper/config/gripper.yaml` |
+| `gripper_config_file` | 指定夹爪串口配置 | 输入 YAML 绝对路径 | 优先用已安装的 `unitree_gripper/config/gripper.local.yaml`，缺省时使用同目录的 `gripper.yaml` |
 
 ## 4 录制与真机验收
 
@@ -322,7 +326,7 @@ ros2 run \
 
 ### 4.3 接合、录制与回位
 
-等待终端显示「【就绪】已保存 … 个回合」。**按 E 或空格接合前握稳 UMI。按空格保存或按 H 前，确认初始位姿和回位路径安全。按 H 前还须确认可以松开物体。** 回位路径可能弯曲。启动前核对[驱动实现](3rd_ros2/robot_control/src/rm_driver/src/rm_driver.cpp)和实际加载的配置。[依赖清单](dependencies.repos)固定版本的关节回位速度为 20%。支持 `return_home_speed` 的本地驱动默认 30%，YAML 可覆盖为 1～100%。逆解和第四轴余量检查仅适用于手持跟随。回位结束且机械臂停稳后再接合。[驱动回位服务](3rd_ros2/robot_control/src/robot_control_bringup/README.md)
+等待终端显示「【就绪】已保存 … 个回合」。**按 E 或空格接合前握稳 UMI。按空格保存或按 H 前，确认初始位姿和回位路径安全。按 H 前还须确认可以松开物体。** 回位路径可能弯曲。启动前核对[驱动实现](3rd_ros2/robot_control/src/rm_driver/src/rm_driver.cpp)和实际加载的配置。[依赖清单](dependencies.repos)固定版本的关节回位速度为 20%。逆解和第四轴余量检查仅适用于手持跟随。回位结束且机械臂停稳后再接合。[驱动回位服务](3rd_ros2/robot_control/src/robot_control_bringup/README.md)
 
 表 12 录制终端按键
 

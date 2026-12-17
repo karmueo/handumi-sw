@@ -36,7 +36,7 @@
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/empty.hpp>
-#include <std_msgs/msg/float32.hpp>
+#include <rm_ros_interfaces/msg/dex1_opening.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -51,6 +51,7 @@ using namespace std::chrono_literals;
 using Steady = std::chrono::steady_clock;  ///< 本机看门狗使用单调时钟。
 using Arm = std::array<float, 7>;  ///< 按 RM75B 关节顺序排列的弧度。
 using Image = sensor_msgs::msg::CompressedImage;  ///< 机器人腕部相机 JPEG。
+using Opening = rm_ros_interfaces::msg::Dex1Opening;  ///< 仅使用右侧开度和反馈代次。
 using Command = umi_teleop::msg::TeleopCommand;  ///< 控制节点实际发布的目标。
 using Pose = geometry_msgs::msg::PoseStamped;  ///< Rerun 预览使用的位姿。
 using Status = umi_teleop::msg::TeleopStatus;  ///< 当前遥操接合状态及诊断。
@@ -345,11 +346,21 @@ public:
           joint_rx_ = Steady::now();
         }
       });
-    gripper_sub_ = create_subscription<std_msgs::msg::Float32>(
-      "/motion_control/gripper_state", sensor_qos, [this](std_msgs::msg::Float32::ConstSharedPtr data) {
-        if (valid_opening(data->data)) {
-          // Dex1-1 的 Float32 没有 header，采样时间用本订阅收到反馈的 ROS 时间表示。
-          grippers_.push(now().nanoseconds(), data->data);
+    gripper_sub_ = create_subscription<Opening>(
+      "/motion_control/right_gripper_state", sensor_qos, [this](const Opening & data) {
+        const bool valid = valid_opening(data.opening) && data.left_feedback_epoch == 0 &&
+          data.right_feedback_epoch != 0;  // 排除共用开度和未连接的右夹爪。
+        if (!valid || (gripper_epoch_ && gripper_epoch_ != data.right_feedback_epoch)) {
+          grippers_ = {};
+          gripper_rx_ = {};
+          if (recording_active()) {
+            cancel("右夹爪反馈失效或代次改变");
+          }
+        }
+        gripper_epoch_ = valid ? data.right_feedback_epoch : 0;
+        if (valid) {
+          // Dex1Opening 无 header，按本订阅收到右侧实测开度的 ROS 时间匹配。
+          grippers_.push(now().nanoseconds(), data.opening);
           gripper_rx_ = Steady::now();
         }
       });
@@ -1582,6 +1593,7 @@ private:
   Timeline<Pose::ConstSharedPtr> actual_tcp_;  ///< 基座系实测 TCP，按反馈发布时间索引。
   Timeline<Pose::ConstSharedPtr> target_tcp_;  ///< 基座系目标 TCP，按指令发布时间索引。
   Timeline<Arm> joints_;  ///< 实测关节时间线。
+  uint64_t gripper_epoch_{0};  ///< 当前右夹爪反馈代次，零表示尚无有效反馈。
   Timeline<float> grippers_;  ///< 按接收时间记录的 Dex1-1 实测开度。
   Timeline<Command::ConstSharedPtr> commands_;  ///< 带接合编号的已发目标。
   std::deque<PendingImage> pending_images_;  ///< 同步等待窗口内的待处理图像。
@@ -1635,7 +1647,7 @@ private:
   std::optional<EnableClient::FutureAndRequestId> request_;  ///< 正在处理的服务请求。
   rclcpp::Subscription<Image>::SharedPtr image_sub_;  ///< 机器人腕部相机。
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_sub_;  ///< 机械臂反馈。
-  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr gripper_sub_;  ///< 夹爪反馈。
+  rclcpp::Subscription<Opening>::SharedPtr gripper_sub_;  ///< 夹爪反馈。
   rclcpp::Subscription<Command>::SharedPtr command_sub_;  ///< 已发布的遥操关节及夹爪目标。
   rclcpp::Subscription<Status>::SharedPtr status_sub_;  ///< 遥操接合及错误状态。
   std::array<rclcpp::Subscription<Pose>::SharedPtr, 4> pose_subs_;  ///< 四路 Rerun 位姿。

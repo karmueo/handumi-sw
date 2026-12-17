@@ -605,6 +605,7 @@ def test_workspace_recovery_between_episodes(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("fault", "reason"), [
     ("pause_wrist", "数据超时"), ("bad_wrist", "写盘失败"),
     ("pause_workspace", "固定相机画面超时"), ("bad_workspace", "固定相机的 JPEG"),
+    ("new_epoch", "右夹爪反馈失效或代次改变"),
 ])
 def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> None:
     """回位中断流或写盘拒收时，须在服务返回前请求停止、停发心跳且不发布回合。"""

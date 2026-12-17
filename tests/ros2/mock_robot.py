@@ -13,8 +13,9 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import BatteryState, CompressedImage, JointState
-from std_msgs.msg import Empty, Float32, Header
+from std_msgs.msg import Empty, Header
 from std_srvs.srv import SetBool, Trigger
 from umi_teleop.msg import TeleopCommand, TeleopStatus
 
@@ -38,7 +39,7 @@ class MockRobot(Node):
         self.delayed_fault: TeleopStatus | None = None
         self.fault_deadline = 0.0
         self.joints = self.create_publisher(JointState, "/joint_states", 10)
-        self.gripper = self.create_publisher(Float32, "/motion_control/gripper_state", 10)
+        self.gripper = self.create_publisher(Dex1Opening, "/motion_control/right_gripper_state", 10)
         self.commands = self.create_publisher(TeleopCommand, "/umi/teleop/command", 10)
         self.status = self.create_publisher(TeleopStatus, "/umi/teleop/status", 10)
         self.tracker = self.create_publisher(PoseStamped, "/umi/teleop/tracker", qos_profile_sensor_data)
@@ -169,7 +170,8 @@ class MockRobot(Node):
             position=[angle + index * 0.01 for index in range(7)][::-1],
         ))
         opening = 0.35 if (self.frame % 6) in (2, 3) else 0.95
-        self.gripper.publish(Float32(data=opening))
+        epoch = 2 if Path("new_epoch").exists() else 1
+        self.gripper.publish(Dex1Opening(opening=opening, right_feedback_epoch=epoch))
         if self.fault_requested:
             self.fault_requested = False
             self.enabled = False

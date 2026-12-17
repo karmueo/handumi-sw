@@ -5,10 +5,11 @@
 #pragma once
 
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/float32.hpp>
+#include <rm_ros_interfaces/msg/dex1_opening.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <future>
 #include <optional>
@@ -16,11 +17,29 @@
 
 namespace umi_teleop
 {
+using Opening = rm_ros_interfaces::msg::Dex1Opening;  ///< 右侧实测开度或同代目标。
+
+/** @brief 仅接受带有效右侧反馈代次的归一化实测值。 */
+inline bool valid_right(const Opening &state)
+{
+  return state.left_feedback_epoch == 0 && state.right_feedback_epoch != 0 &&
+         std::isfinite(state.opening) && state.opening >= 0.0F && state.opening <= 1.0F;
+}
+
+/** @brief 构造只作用于当前右夹爪反馈代次的目标。 */
+inline Opening right_target(const Opening &state, float ratio)
+{
+  Opening target;  // 左侧代次保持零，不控制左爪。
+  target.right_feedback_epoch = state.right_feedback_epoch;
+  target.opening = ratio;
+  return target;
+}
+
 /** @brief 调用驱动并延迟答复终端，等待期间继续处理反馈、心跳及停止请求。 */
 class InitialPose
 {
   using Trigger = std_srvs::srv::Trigger;  ///< 驱动和终端共用的操作接口。
-  using Gripper = rclcpp::Publisher<std_msgs::msg::Float32>;  ///< 与遥操共用开度发布器。
+  using Gripper = rclcpp::Publisher<Opening>;  ///< 与遥操共用开度发布器。
   using Clock = std::chrono::steady_clock;  ///< 驱动应答超时使用单调时钟。
   using Server = rclcpp::Service<Trigger>;  ///< 面向录制终端的代理服务。
   using Client = rclcpp::Client<Trigger>;  ///< 面向 RM 驱动的异步客户端。
@@ -36,7 +55,7 @@ public:
    */
   InitialPose(rclcpp::Node &node, std::function<std::string()> problem,
     std::function<void(const std::string &)> stop, Gripper::SharedPtr gripper,
-    std::function<std::optional<float>()> feedback)
+    std::function<std::optional<Opening>()> feedback)
   : logger_(node.get_logger()), problem_(std::move(problem)), stop_(std::move(stop)),
     gripper_(std::move(gripper)), feedback_(std::move(feedback))
   {
@@ -75,6 +94,12 @@ public:
     if (!busy()) {
       return;
     }
+    const auto state = opening_ ? feedback_() : std::nullopt;  // 防止重连后的全开反馈完成旧请求。
+    if (moving() && opening_ &&
+      (!state || !valid_right(*state) || state->right_feedback_epoch != opening_epoch_))
+    {
+      stop_("右夹爪反馈失效或代次改变，停止回位");
+    }
     Trigger::Response response;  // 仅有驱动明确确认成功才报告完成。
     if (arm_arrived_) {
       response.success = true;
@@ -105,8 +130,7 @@ public:
     if (opening_ && response.success) {
       // 机械臂原地回位时可能先于夹爪完成，给 Dex1-1 留出全行程时间。
       arm_arrived_ = true;
-      const auto ratio = feedback_();  // 当前归一化实测开度。
-      if (!ratio || *ratio < 0.98F) {
+      if (!state || state->opening < 0.98F) {
         if (Clock::now() < started_ + 2s && problem_().empty()) {
           return;
         }
@@ -140,8 +164,9 @@ private:
         if (rejected.message.empty() && !client->service_is_ready()) {
           rejected.message = "机械臂驱动初始位姿服务不可用";
         }
+        const auto state = opening ? feedback_() : std::nullopt;  // 检查和下发使用同一份反馈。
         if (rejected.message.empty() && opening &&
-          (gripper_->get_subscription_count() == 0 || !feedback_()))
+          (gripper_->get_subscription_count() == 0 || !state || !valid_right(*state)))
         {
           rejected.message = "Dex1-1 命令订阅或开度反馈不可用，未执行回位和张爪";
         }
@@ -157,10 +182,9 @@ private:
             started_ = Clock::now();
             deadline_ = started_ + (returning ? 125s : 5s);
             if (opening_) {
-              std_msgs::msg::Float32 target;  // 驱动按自身速度限制执行全开目标。
-              target.data = 1.0F;
+              opening_epoch_ = state->right_feedback_epoch;
               try {
-                gripper_->publish(target);
+                gripper_->publish(right_target(*state, 1.0F));
               } catch (const std::exception &error) {
                 RCLCPP_ERROR(logger_, "夹爪命令发送失败，%s", error.what());
                 stop_("张爪失败，已请求停止回位");
@@ -185,7 +209,8 @@ private:
   std::function<std::string()> problem_;  ///< 接合、停止与反馈状态检查。
   std::function<void(const std::string &)> stop_;  ///< 复用遥操的两次停止请求。
   Gripper::SharedPtr gripper_;  ///< 仅手动回位时发布一次全开目标。
-  std::function<std::optional<float>()> feedback_;  ///< 读取实时夹爪开度。
+  std::function<std::optional<Opening>()> feedback_;  ///< 读取右夹爪实时开度和代次。
+  uint64_t opening_epoch_{0};  ///< 本次手动张爪绑定的右侧代次。
   Server::SharedPtr open_service_;  ///< H 专用回位并张爪入口。
   bool opening_{false};  ///< 当前回位需要确认夹爪全开。
   bool arm_arrived_{false};  ///< 已消费机械臂成功应答，仍在等待夹爪。

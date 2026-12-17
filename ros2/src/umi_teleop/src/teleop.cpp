@@ -14,7 +14,6 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/empty.hpp>
-#include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -42,7 +41,6 @@ using PoseStamped = geometry_msgs::msg::PoseStamped;
 using SetBool = std_srvs::srv::SetBool;
 using Trigger = std_srvs::srv::Trigger;
 using Jointpos = rm_ros_interfaces::msg::Jointpos;
-using Float32 = std_msgs::msg::Float32;
 using Header = std_msgs::msg::Header;  ///< 手持相机已解码帧的采集时间。
 using Empty = std_msgs::msg::Empty;
 using TeleopCommand = msg::TeleopCommand;
@@ -154,11 +152,15 @@ public:
     auto live_feedback = rclcpp::SensorDataQoS().keep_last(1);  // 运动循环只需最新一包反馈。
     joint_sub_ = create_subscription<JointState>(
       "/joint_states", live_feedback, [this](const JointState &message) { accept_joints(message); });
-    gripper_sub_ = create_subscription<Float32>(
-      "/motion_control/gripper_state", live_feedback, [this](const Float32 &message) {
-        gripper_feedback_ns_ = std::isfinite(message.data) && message.data >= 0.0F &&
-          message.data <= 1.0F ? monotonic_ns() : 0;
-        gripper_feedback_ = message.data;
+    gripper_sub_ = create_subscription<Opening>(
+      "/motion_control/right_gripper_state", live_feedback, [this](const Opening &message) {
+        if (enabled_ && (!valid_right(message) ||
+          message.right_feedback_epoch != gripper_feedback_.right_feedback_epoch))
+        {
+          disengage("右夹爪反馈失效或代次改变，请重新接合", false);
+        }
+        gripper_feedback_ns_ = valid_right(message) ? monotonic_ns() : 0;
+        gripper_feedback_ = message;
       });
     heartbeat_sub_ = create_subscription<Empty>(
       "/umi/teleop/operator_heartbeat", rclcpp::QoS(1).best_effort(),
@@ -167,7 +169,7 @@ public:
     // 透传目标只适用于当前控制时刻，禁止 DDS 在超龄后再次交付旧目标。
     const auto control_qos = rclcpp::QoS(1).lifespan(rclcpp::Duration(kCommandLifespan));
     joint_pub_ = create_publisher<Jointpos>("/rm_driver/movej_canfd_cmd", control_qos);
-    gripper_pub_ = create_publisher<Float32>("/motion_control/gripper_command", control_qos);
+    gripper_pub_ = create_publisher<Opening>("/motion_control/right_gripper_command", control_qos);
     command_pub_ = create_publisher<TeleopCommand>("/umi/teleop/command", rclcpp::QoS(20));
     status_pub_ = create_publisher<TeleopStatus>(
       "/umi/teleop/status", rclcpp::QoS(1).reliable().transient_local());
@@ -181,7 +183,7 @@ public:
     initial_pose_ = std::make_unique<InitialPose>(*this,
       [this] {return initial_pose_problem();},
       [this](const std::string &reason) {disengage(reason, false);}, gripper_pub_,
-      [this]() -> std::optional<float> {
+      [this]() -> std::optional<Opening> {
         if (!fresh(monotonic_ns(), gripper_feedback_ns_, feedback_timeout_ns_)) {
           return std::nullopt;
         }
@@ -488,7 +490,7 @@ private:
     }
     try {
       const BodySample body{tracker->table_from_tracker, tracker->device_time_s, tracker->sequence};
-      const auto start = motion_->engage(*umi_tcp, joints_, gripper_feedback_, vision_, now_ns, tracker->device_time_s, &body);
+      const auto start = motion_->engage(*umi_tcp, joints_, gripper_feedback_.opening, vision_, now_ns, tracker->device_time_s, &body);
       tracker_history_.clear();
       tracker_history_.push_back(*tracker);
       tracker_holding_ = false;
@@ -519,8 +521,7 @@ private:
     joint.dof = 7;
     joint.expand = 0.0F;
     joint.follow = false;
-    Float32 gripper;  // Dex1-1 的归一化开度目标。
-    gripper.data = motion.gripper_opening;
+    const auto gripper = right_target(gripper_feedback_, motion.gripper_opening);  // 跟随当前右侧代次。
     joint_pub_->publish(joint);
     gripper_pub_->publish(gripper);
 
@@ -528,7 +529,7 @@ private:
     command.header.stamp = now();
     command.engagement_id = engagement_id_;
     std::copy(joint.joint.begin(), joint.joint.end(), command.joint_position_rad.begin());
-    command.gripper_opening = gripper.data;
+    command.gripper_opening = gripper.opening;
     command_pub_->publish(command);
     target_tcp_pub_->publish(pose_message(motion.base_from_tcp, command.header.stamp, "base_link"));
   }
@@ -674,7 +675,7 @@ private:
   std::unique_ptr<ViveTracker> tracker_;  ///< Vive Tracker 轮询线程。
   Joints joints_{};  ///< 最近的有序机械臂反馈，单位弧度。
   GripperVision vision_;  ///< 手持相机的开度及其单调时间戳。
-  float gripper_feedback_{0.0F};  ///< 最近的 Dex1-1 实测归一化开度。
+  Opening gripper_feedback_;  ///< 右侧 Dex1-1 实测开度及反馈代次。
   int64_t joints_ns_{0};  ///< 关节反馈收到时间，单调纳秒。
   int64_t joints_stamp_ns_{0};  ///< 当前关节包的驱动时间戳，ROS 时钟纳秒。
   int64_t gripper_feedback_ns_{0};  ///< 夹爪反馈收到时间，单调纳秒。
@@ -692,10 +693,10 @@ private:
   uint64_t engagement_id_{0};  ///< 单个遥操进程内递增的主动接合编号。
   std::string last_stop_reason_;  ///< 上次脱开原因，保留到下一次成功接合。
   rclcpp::Subscription<JointState>::SharedPtr joint_sub_;  ///< 实测机械臂反馈订阅。
-  rclcpp::Subscription<Float32>::SharedPtr gripper_sub_;  ///< 实测夹爪状态订阅。
+  rclcpp::Subscription<Opening>::SharedPtr gripper_sub_;  ///< 实测夹爪状态订阅。
   rclcpp::Subscription<Empty>::SharedPtr heartbeat_sub_;  ///< 终端操作心跳订阅。
   rclcpp::Publisher<Jointpos>::SharedPtr joint_pub_;  ///< RM75B 透传命令发布。
-  rclcpp::Publisher<Float32>::SharedPtr gripper_pub_;  ///< Dex1-1 开度命令发布。
+  rclcpp::Publisher<Opening>::SharedPtr gripper_pub_;  ///< Dex1-1 开度命令发布。
   rclcpp::Publisher<TeleopCommand>::SharedPtr command_pub_;  ///< 录制使用的带时间戳命令流。
   rclcpp::Publisher<TeleopStatus>::SharedPtr status_pub_;  ///< 接合状态和异常原因。
   rclcpp::Publisher<PoseStamped>::SharedPtr tracker_pub_;  ///< 桌面系 Tracker 原始定位。

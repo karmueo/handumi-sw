@@ -39,12 +39,11 @@ TEST(InitialPose, RejectsConflictsAndStopsOnHeartbeatLoss)
       ++saves;
       response->success = true;
     });
-  using Float32 = std_msgs::msg::Float32;  // 模拟归一化开度。
-  std::optional<float> feedback;  // 初始缺失夹爪反馈。
-  std::vector<float> goals;  // 模拟驱动收到的全部开度命令。
-  auto gripper = node->create_publisher<Float32>(prefix + "/gripper", 1);  // 仅测试话题。
-  auto listener = node->create_subscription<Float32>(prefix + "/gripper", 1,
-    [&](const Float32 &goal) {goals.push_back(goal.data);});  // 模拟 Dex1-1。
+  std::optional<Opening> feedback;  // 初始缺失夹爪反馈。
+  std::vector<Opening> goals;  // 模拟驱动收到的全部开度命令。
+  auto gripper = node->create_publisher<Opening>(prefix + "/gripper", 1);  // 仅测试话题。
+  auto listener = node->create_subscription<Opening>(prefix + "/gripper", 1,
+    [&](const Opening &goal) {goals.push_back(goal);});  // 模拟 Dex1-1。
   InitialPose proxy(*node, [&] {return fault;}, [&](const std::string &) {
     ++stops;
     proxy.cancel();
@@ -102,10 +101,20 @@ TEST(InitialPose, RejectsConflictsAndStopsOnHeartbeatLoss)
   EXPECT_FALSE(missing.get()->success);
   EXPECT_FALSE(pending);
   EXPECT_TRUE(goals.empty());
-  feedback = 0.25F;
+  feedback.emplace();
+  feedback->opening = 0.25F;
+  EXPECT_FALSE(valid_right(*feedback));
+  feedback->right_feedback_epoch = 42;
+  feedback->left_feedback_epoch = 7;
+  EXPECT_FALSE(valid_right(*feedback));
+  feedback->left_feedback_epoch = 0;
+  EXPECT_TRUE(valid_right(*feedback));
   auto manual = open->async_send_request(std::make_shared<Trigger::Request>());  // 手动回位。
   ASSERT_TRUE(spin([&] {return pending && !goals.empty();}));
-  EXPECT_EQ(goals, std::vector<float>{1.0F});
+  ASSERT_EQ(goals.size(), 1u);
+  EXPECT_EQ(goals.front().opening, 1.0F);
+  EXPECT_EQ(goals.front().left_feedback_epoch, 0u);
+  EXPECT_EQ(goals.front().right_feedback_epoch, 42u);
   driver->send_response(*pending, late);
   for (int i = 0; i < 5; ++i) {
     executor.spin_once(5ms);
@@ -113,11 +122,20 @@ TEST(InitialPose, RejectsConflictsAndStopsOnHeartbeatLoss)
   }
   EXPECT_TRUE(proxy.busy());
   EXPECT_NE(manual.wait_for(0ms), std::future_status::ready);
-  feedback = 0.995F;
+  feedback->opening = 0.995F;
   ASSERT_TRUE(spin([&] {return manual.wait_for(0ms) == std::future_status::ready;}));
   EXPECT_TRUE(manual.get()->success);
   EXPECT_EQ(goals.size(), 1u);
   EXPECT_EQ(stops, 1);
+  pending.reset();
+  auto interrupted = open->async_send_request(std::make_shared<Trigger::Request>());  // 回位中重连。
+  ASSERT_TRUE(spin([&] {return pending && goals.size() == 2;}));
+  ++feedback->right_feedback_epoch;
+  proxy.poll();
+  EXPECT_EQ(stops, 2);
+  driver->send_response(*pending, late);
+  ASSERT_TRUE(spin([&] {return interrupted.wait_for(0ms) == std::future_status::ready;}));
+  EXPECT_FALSE(interrupted.get()->success);
   context->shutdown("测试完成");
 }
 }  // namespace
