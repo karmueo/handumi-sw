@@ -605,10 +605,12 @@ def test_workspace_recovery_between_episodes(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("fault", "reason"), [
     ("pause_wrist", "数据超时"), ("bad_wrist", "写盘失败"),
     ("pause_workspace", "固定相机画面超时"), ("bad_workspace", "固定相机的 JPEG"),
-    ("new_epoch", "右夹爪反馈失效或代次改变"),
+    ("invalid_wrist", "腕部相机取戳无效"), ("invalid_workspace", "固定相机取戳无效"),
+    ("unmatched_workspace", "固定相机图像缺少匹配的时间状态"),
+    ("soe_workspace", "固定相机取戳来源发生变化"), ("new_epoch", "右夹爪反馈失效或代次改变"),
 ])
 def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> None:
-    """回位中断流或写盘拒收时，须在服务返回前请求停止、停发心跳且不发布回合。"""
+    """回位中采集故障时，须在服务返回前请求停止、停发心跳且不发布回合。"""
     (tmp_path / "hold_home").touch()
     if fault.endswith("workspace"):
         (tmp_path / "workspace").touch()
@@ -629,3 +631,82 @@ def test_return_fault_stops_motion(tmp_path: Path, fault: str, reason: str) -> N
         time.sleep(0.35)
         assert not (tmp_path / "late_heartbeat").exists()
         assert not root.exists()
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("legacy_wrist", "请升级 usb_camera"), ("invalid_wrist", "V4L2 时间戳无效"),
+])
+def test_wrist_timing_required(tmp_path: Path, fault: str, reason: str) -> None:
+    """没有可靠的腕相机时间状态时禁止开录，恢复后允许再次接合录制。"""
+    marker = tmp_path / fault
+    marker.touch()
+    with _mock_record_session(tmp_path) as (record, mock):
+        assert record.stdin and record.stdout and mock.stdout
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        output = _wait_for_text(record.stdout.fileno(), record, "未开始录制，正在脱开遥操")
+        assert reason.encode() in output
+        assert "已开始".encode() not in output
+        _wait_for_text(mock.stdout.fileno(), mock, "MOCK_OFF")
+        marker.unlink()
+        time.sleep(0.4)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(record.stdout.fileno(), record, "回合 1 已开始")
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("soe_workspace", "取戳时刻不一致"), ("invalid_workspace", "固定相机取戳无效"),
+])
+def test_workspace_timing_fallback(tmp_path: Path, fault: str, reason: str) -> None:
+    """固定相机取戳不兼容时仅录腕图，回合中恢复不影响本回合，下一回合参与双录。"""
+    (tmp_path / "workspace").touch()
+    marker = tmp_path / fault
+    marker.touch()
+    with _mock_record_session(tmp_path) as (record, _):
+        assert record.stdin and record.stdout
+        fd = record.stdout.fileno()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        output = _wait_for_text(fd, record, "回合 1 已开始")
+        assert reason.encode() in output and "仅录腕相机".encode() in output
+        marker.unlink()
+        time.sleep(0.35)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "【回位】已返回初始位姿")
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "腕相机和固定相机双路录制")
+        (tmp_path / "invalid_workspace").touch()
+        output = _wait_for_text(fd, record, "【取消】回合 2 已取消")
+        assert "固定相机取戳无效".encode() in output
+    assert not list((tmp_path / "raw/episodes/000000").glob("workspace.*"))
+    assert not (tmp_path / "raw/episodes/000001").exists()
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+def test_independent_capture_times(tmp_path: Path) -> None:
+    """两路消息几乎同时送达，原始表仍保留采集时差和独立帧数，不在线补固定视角。"""
+    import pyarrow.parquet as pq
+
+    (tmp_path / "workspace").touch()
+    (tmp_path / "sparse_workspace").touch()
+    with _mock_record_session(tmp_path) as (record, _):
+        assert record.stdin and record.stdout
+        fd = record.stdout.fileno()
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "腕相机和固定相机双路录制")
+        time.sleep(0.65)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(fd, record, "【回位】已返回初始位姿")
+    episode = tmp_path / "raw/episodes/000000"
+    wrist = pq.read_table(episode / "samples.parquet")["image_stamp_ns"].to_pylist()
+    workspace = pq.read_table(episode / "workspace.parquet")["stamp_ns"].to_pylist()
+    assert 4 < len(workspace) < len(wrist)
+    # 首尾帧可能跨过开录或封口边界。
+    assert all(stamp + 11_000_000 in wrist for stamp in workspace[1:-1])

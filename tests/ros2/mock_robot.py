@@ -10,14 +10,17 @@ from types import FrameType
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
 from rm_ros_interfaces.msg import Dex1Opening
 from sensor_msgs.msg import BatteryState, CompressedImage, JointState
 from std_msgs.msg import Empty, Header
 from std_srvs.srv import SetBool, Trigger
 from umi_teleop.msg import TeleopCommand, TeleopStatus
+from usb_camera.msg import TimestampStatus
 
 
 class MockRobot(Node):
@@ -53,6 +56,8 @@ class MockRobot(Node):
         self.workspace = self.create_publisher(
             CompressedImage, "/workspace_camera/image_raw/compressed", 20,
         ) if Path("workspace").exists() else None
+        self.wrist_timing = self.create_publisher(TimestampStatus, "/usb_camera/timestamp_status", 20)
+        self.workspace_timing = self.create_publisher(TimestampStatus, "/workspace_camera/timestamp_status", 20)
         self.timer_group = MutuallyExclusiveCallbackGroup()
         self.service_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(
@@ -203,6 +208,26 @@ class MockRobot(Node):
                 gripper_opening=0.70,
             ))
 
+    def _publish_camera(self, name: str, image: CompressedImage) -> None:
+        """两路使用相反的交付顺序，按标记模拟旧驱动、取戳失败或取戳位置切换。"""
+        workspace = name == "workspace"
+        timing = self.workspace_timing if workspace else self.wrist_timing
+        if Path(f"invalid_{name}").exists():
+            timing.publish(TimestampStatus(valid=False, reason="V4L2 时间戳无效"))
+            return
+        source = TimestampStatus.SOURCE_SOE if Path(f"soe_{name}").exists() else TimestampStatus.SOURCE_EOF
+        status = TimestampStatus(stamp=image.header.stamp, source=source, valid=True)
+        if workspace:
+            if Path("unmatched_workspace").exists():
+                status.stamp = (Time.from_msg(status.stamp) + Duration(nanoseconds=1)).to_msg()
+            if not Path("sparse_workspace").exists() or self.frame % 2 == 0:
+                self.workspace.publish(image)
+            timing.publish(status)
+        else:
+            if not Path("legacy_wrist").exists():
+                timing.publish(status)
+            self.camera.publish(image)
+
     def _camera(self) -> None:
         """模拟腕相机、手持及可选固定相机、定位、机械臂位姿以及低电量和充电状态。"""
         header = Header(stamp=self.get_clock().now().to_msg())
@@ -228,9 +253,12 @@ class MockRobot(Node):
         self._feedback()
         if self.workspace is not None and not Path("pause_workspace").exists():
             stamp = self.get_clock().now().to_msg()
+            if Path("sparse_workspace").exists():
+                # 模拟采集比腕图早 11 ms，驱动的最新帧缓存只交付一半固定视角 JPEG。
+                stamp = (Time.from_msg(header.stamp) - Duration(nanoseconds=11_000_000)).to_msg()
             if Path("stale_workspace").exists():
                 stamp.sec -= 1
-            self.workspace.publish(CompressedImage(
+            self._publish_camera("workspace", CompressedImage(
                 header=Header(stamp=stamp), format="jpeg",
                 data=b"bad" if Path("bad_workspace").exists() else self.jpeg,
             ))
@@ -243,8 +271,9 @@ class MockRobot(Node):
         if Path("pause_wrist").exists():
             return
         jpeg = b"\xff\xd8bad" if Path("bad_wrist").exists() else self.jpeg
-        self.camera.publish(CompressedImage(
-            header=Header(stamp=self.get_clock().now().to_msg()), format="jpeg", data=jpeg,
+        stamp = header.stamp if Path("sparse_workspace").exists() else self.get_clock().now().to_msg()
+        self._publish_camera("wrist", CompressedImage(
+            header=Header(stamp=stamp), format="jpeg", data=jpeg,
         ))
 
 

@@ -231,6 +231,8 @@ uv run pytest \
 
 固定相机使用独立设备。启动前会检查路径格式，填写 `/dev/video0` 等不支持的路径会报错。路径格式正确但设备暂未接入时仍可启动遥操。固定相机发布 `/workspace_camera/image_raw/compressed`。驱动退出后每 5 秒重试，不会关闭遥操。更新时请同步[依赖清单](dependencies.repos)中的驱动，按第 1.3 节重建并加载所有包。旧版驱动缺少相机时间状态或右侧夹爪接口，无法满足开录条件。
 
+两台相机都要求 V4L2 提供有效的 `CLOCK_MONOTONIC` 时间戳。驱动在出队时用 ROS 系统时间减去帧龄，将采集时间写入 `CompressedImage.header.stamp`。不支持仿真时钟，不用接收时间补戳。每路还可靠发布 `usb_camera/msg/TimestampStatus`，腕相机为 `/usb_camera/timestamp_status`，固定相机为 `/workspace_camera/timestamp_status`。录制端只在同一路内按完全相同的时间戳核对图像和状态。
+
 遥操和录制仅使用逻辑右夹爪的 `rm_ros_interfaces/msg/Dex1Opening`。两端订阅 `/motion_control/right_gripper_state`，跟随和按 **H** 张爪向 `/motion_control/right_gripper_command` 发布目标。右侧反馈代次必须非零，目标沿用当前代次，左侧代次保持零。反馈代次变化后需重新接合。录制的实测开度按该消息的 ROS 接收时间参与匹配。
 
 驱动默认将 ID 0 作为右侧、ID 1 作为左侧。若单个夹爪的物理 ID 为 1，请在 `ros2/3rd_ros2/robot_control/src/unitree_gripper/config/` 下复制 `gripper.yaml` 为 `gripper.local.yaml`，同时设置 `right_motor_id: 1`、`left_motor_id: 0`。按第 1.3 节重新构建并加载环境。HandUMI 组合启动会优先使用这份本机配置。若单独启动夹爪驱动，请用 `config_file` 显式指定该文件。接合前核对驱动启动日志中的右侧串口及电机 ID。
@@ -317,7 +319,8 @@ ros2 run \
 - 「当前回合」与本次启动后的录制日志编号一致，取消的回合也占用编号。「已保存」只统计写盘成功的回合，续录时包含之前保存的回合。录制时长按分、秒和十分之一秒显示。
 - 设备区显示 Tracker 定位与电量、三路相机、机械臂和夹爪反馈。● 表示正常，▲ 表示等待或提醒，✕ 表示超时。Tracker 未充电且电量低于 15% 或 UMI 相机画面超时时，操作区上方显示提醒，恢复后自动消失。
 - 手持 UMI 相机只报告解码状态，不写入数据集。首帧前显示「等待画面」，帧龄或接收间隔超过 `source_timeout_ms` 时显示「画面超时」，恢复后自动更新。夹爪标签漏检不影响相机状态。
-- 固定相机显示「未启用」「等待画面」「正常」「录制中」或「画面超时」。开录时，最近有效帧的接收时间和 ROS 帧时间都在 `source_timeout_ms` 内才录双路。否则立即只录腕相机，恢复后从下一回合加入。终端日志会注明本回合录制的视角。
+- 腕相机缺少有效取戳状态时不能开录。录制期间，任一参与录制的相机报告时间无效、时间倒退或取戳时刻变化会取消整回合。驱动和遥操节点继续运行，时间恢复后可重新开录。
+- 固定相机显示「未启用」「等待画面」「正常」「录制中」或「画面超时」。开录时，两路最近有效帧的接收时间和 ROS 采集时间都须在 `source_timeout_ms` 内，且取戳时刻相同（均为曝光开始 SOE 或均为帧结束 EOF），才录双路。否则立即只录腕相机，恢复后从下一回合加入。终端日志会注明本回合录制的视角。
 - 双路录制期间，包括按 **H** 录回位时，固定相机漏帧不补图。断流超过 `source_timeout_ms`（默认 150 ms）、JPEG 无效、时间戳不递增、队列满或写盘失败都会取消整回合。固定相机 JPEG 在后台解码校验，写盘保留原始字节。若校验跟不上采集，保存时会补验剩余帧，全部通过后才发布回合。单路与双路可在同一目录续录。首个保存的双路回合确定固定相机分辨率，变更时请使用新目录。
 - Rerun 左侧显示腕相机和采集状态，右侧显示两组 TCP。拖动或暂停时间轴时，画面和状态继续更新。预览宽高各为原图的四分之一，最高 10 FPS。录制保存 30 FPS 原始 JPEG。若末端相机一直等待画面，请[检查相机话题](3rd_ros2/robot_control/src/usb_camera/README.md#161-检查运行中的相机)。
 - 自动最大化需要 X11 或 XWayland 及 `python3-gi`、`gir1.2-gtk-3.0`、`x11-utils`。不支持时可手动最大化。
@@ -420,7 +423,7 @@ ros2 run \
 
 `meta/info.json` 保存配置和分辨率。`episodes/000000/` 等回合目录包含原始 JPEG 视频 `right_wrist.avi` 和逐帧数据 `samples.parquet`。帧号、实测 `state` 和指令 `command` 按时间对齐。`stamp_ns` 与 `image_stamp_ns` 单位为纳秒，值不同时表示复用了上一帧。[数据集定义](src/umi_record/scripts/record_dataset.py) · [时间对齐](src/umi_record/src/synchronization.hpp)
 
-双路回合另有 `workspace.avi` 与 `workspace.parquet`。后者逐帧记录从零开始的 `frame_index` 和 ROS 纳秒时间戳 `stamp_ns`。两路帧数可以不同，检查采集时刻时应读取各自的时间表。旧版单路目录无需迁移。
+双路回合另有 `workspace.avi` 与 `workspace.parquet`。后者逐帧记录从零开始的 `frame_index` 和 ROS 纳秒时间戳 `stamp_ns`。两路独立录制，帧数可以不同。时间表只保存映射后的 ROS 时间。关节、右夹爪、命令和 TCP 与腕相机在线匹配，两路图像在转换时按第 5.1 节的规则对齐。旧版单路目录无需迁移。
 
 新录制的 `samples.parquet` 还保存机械臂基座系 `base_link` 下的两列 TCP 位姿，关闭预览也会记录。每列按 `[x, y, z, qx, qy, qz, qw]` 排列，位置单位为米，姿态为四元数。
 

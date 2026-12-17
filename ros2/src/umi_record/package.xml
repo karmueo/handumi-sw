@@ -13,6 +13,7 @@
   <depend>libjsoncpp-dev</depend>
   <depend>rclcpp</depend>
   <depend>rm_ros_interfaces</depend>
+  <depend>usb_camera</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>

@@ -37,6 +37,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/empty.hpp>
 #include <rm_ros_interfaces/msg/dex1_opening.hpp>
+#include <usb_camera/msg/timestamp_status.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -50,7 +51,8 @@ namespace
 using namespace std::chrono_literals;
 using Steady = std::chrono::steady_clock;  ///< 本机看门狗使用单调时钟。
 using Arm = std::array<float, 7>;  ///< 按 RM75B 关节顺序排列的弧度。
-using Image = sensor_msgs::msg::CompressedImage;  ///< 机器人腕部相机 JPEG。
+using Image = sensor_msgs::msg::CompressedImage;  ///< 腕部或固定相机 JPEG。
+using Timing = usb_camera::msg::TimestampStatus;  ///< 对应一帧的 V4L2 取戳状态。
 using Opening = rm_ros_interfaces::msg::Dex1Opening;  ///< 仅使用右侧开度和反馈代次。
 using Command = umi_teleop::msg::TeleopCommand;  ///< 控制节点实际发布的目标。
 using Pose = geometry_msgs::msg::PoseStamped;  ///< Rerun 预览使用的位姿。
@@ -364,6 +366,7 @@ public:
           gripper_rx_ = Steady::now();
         }
       });
+    subscribe_timing(wrist_, "/usb_camera/timestamp_status");
     command_sub_ = create_subscription<Command>(
       "/umi/teleop/command", teleop_qos, [this](Command::ConstSharedPtr data) {
         const auto stamp = stamp_ns(data->header.stamp);  // 控制节点实际发布的 ROS 时间。
@@ -431,8 +434,19 @@ private:
   struct PendingImage
   {
     Image::ConstSharedPtr image;  ///< 原始相机消息，保留 JPEG 字节。
-    Timestamp stamp;  ///< 相机节点的帧接收时间，单位 ns。
+    Timestamp stamp;  ///< 映射后的 ROS 采集时间，单位 ns。
     Steady::time_point arrival;  ///< 收到帧后的单调时间，用于等待匹配反馈。
+  };
+
+  /** @brief 单路相机独立缓存两个 DDS 话题，按相同采集时间确认图像。 */
+  struct CameraTiming
+  {
+    rclcpp::Subscription<Timing>::SharedPtr subscription;  ///< 可靠接收取戳异常和有效状态。
+    std::deque<Timestamp> stamps;  ///< 尚未收到 JPEG 的状态，驱动可能丢弃旧图像。
+    std::deque<PendingImage> images;  ///< 先于取戳状态到达的 JPEG。
+    Timestamp last_status{0};  ///< 最近有效状态的 ROS 纳秒时间。
+    uint8_t source{Timing::SOURCE_UNKNOWN};  ///< 本路当前使用的 SOE 或 EOF。
+    std::string problem;  ///< 尚未恢复的取戳故障，供开录诊断使用。
   };
 
   /** @brief 声明毫秒参数，检查区间并转换成纳秒。 */
@@ -567,14 +581,14 @@ private:
   /** @brief 同时确认本回合所需的图像、关节和夹爪均有鲜活输入。 */
   bool sources_ready() const
   {
-    return engaged() && fresh(image_rx_) && fresh(joint_rx_) && fresh(gripper_rx_);
+    return engaged() && wrist_fresh(now().nanoseconds()) && fresh(joint_rx_) && fresh(gripper_rx_);
   }
 
   /** @brief 确认回位保存期间同一接合状态及图像、关节、夹爪反馈均鲜活。 */
   bool return_save_sources_ready() const
   {
     return status_ && fresh(status_rx_) && status_->engagement_id == active_engagement_ &&
-           fresh(image_rx_) && fresh(joint_rx_) && fresh(gripper_rx_);
+           wrist_fresh(now().nanoseconds()) && fresh(joint_rx_) && fresh(gripper_rx_);
   }
 
   /** @brief 消费控制状态并因脱开或接合编号变更取消正在采样的回合。 */
@@ -605,9 +619,10 @@ private:
     }
     if (status->workspace_camera_configured && !workspace_sub_) {
       // 固定相机驱动使用可靠发布，保留订阅即可在驱动重启时重新发现。
+      subscribe_timing(workspace_, "/workspace_camera/timestamp_status");
       workspace_sub_ = create_subscription<Image>(
         "/workspace_camera/image_raw/compressed", rclcpp::QoS(20).reliable(),
-        [this](Image::ConstSharedPtr image) {receive_workspace(image);});
+        [this](Image::ConstSharedPtr image) {queue_image(workspace_, std::move(image));});
     }
     status_ = std::move(status);
     status_rx_ = Steady::now();
@@ -650,7 +665,111 @@ private:
       qos.best_effort();
     }
     image_sub_ = create_subscription<Image>(
-      topic, qos, [this](Image::ConstSharedPtr image) {receive_image(std::move(image));});
+      topic, qos, [this](Image::ConstSharedPtr image) {queue_image(wrist_, std::move(image));});
+  }
+
+  /** @brief 清空本路未确认帧及可用标志，只取消实际使用该路的回合。 */
+  void timing_fault(CameraTiming & camera, const std::string & reason)
+  {
+    camera.stamps.clear();
+    camera.images.clear();
+    camera.last_status = 0;
+    camera.source = Timing::SOURCE_UNKNOWN;
+    camera.problem = reason;
+    const bool wrist = &camera == &wrist_;  // 腕相机是所有回合必需的主采样源。
+    if (wrist) {
+      image_rx_ = {};
+      preview_image_.reset();
+    } else {
+      workspace_rx_ = {};
+    }
+    if (recording_active() && (wrist || record_workspace_)) {
+      cancel((wrist ? "腕部相机" : "固定相机") + reason);
+    }
+  }
+
+  /** @brief 独立监听每台设备的取戳位置和时间错误，无效状态无需等待 JPEG。 */
+  void subscribe_timing(CameraTiming & camera, const std::string & topic)
+  {
+    camera.subscription = create_subscription<Timing>(topic, rclcpp::QoS(20).reliable(),
+      [this, &camera](const Timing & status) {
+        const auto stamp = stamp_ns(status.stamp);  // 与本路图像头完全相同的 ROS 纳秒时间。
+        if (!status.valid || stamp <= camera.last_status || status.stamp.nanosec >= 1'000'000'000 ||
+          (status.source != Timing::SOURCE_EOF && status.source != Timing::SOURCE_SOE))
+        {
+          timing_fault(camera, "取戳无效或未递增 " + status.reason);
+          return;
+        }
+        if (camera.source != Timing::SOURCE_UNKNOWN && camera.source != status.source) {
+          timing_fault(camera, "取戳来源发生变化");
+        }
+        camera.last_status = stamp;
+        camera.source = status.source;
+        if (camera.stamps.size() == 20) {
+          camera.stamps.pop_front();
+        }
+        camera.stamps.push_back(stamp);
+        match_timing(camera);
+      });
+  }
+
+  /** @brief 保留 JPEG 实际接收时刻，允许状态与图像以任一顺序交付。 */
+  void queue_image(CameraTiming & camera, Image::ConstSharedPtr image)
+  {
+    const auto stamp = stamp_ns(image->header.stamp);  // 图像携带的采集时间，单位 ns。
+    if (stamp <= 0 || image->header.stamp.nanosec >= 1'000'000'000) {
+      timing_fault(camera, "图像时间戳无效");
+      return;
+    }
+    if (camera.images.size() == 20) {
+      timing_fault(camera, "缺少匹配的 timestamp_status，请升级 usb_camera");
+    }
+    camera.images.push_back({std::move(image), stamp, Steady::now()});
+    match_timing(camera);
+  }
+
+  /** @brief 仅在同一路内精确关联。允许有状态无图像，禁止用相邻帧的状态代替。 */
+  void match_timing(CameraTiming & camera)
+  {
+    while (!camera.images.empty() && !camera.stamps.empty()) {
+      const auto stamp = camera.images.front().stamp;  // 两个话题各自按帧序交付。
+      if (camera.stamps.front() < stamp) {
+        camera.stamps.pop_front();
+        continue;
+      }
+      if (camera.stamps.front() > stamp) {
+        // 初次订阅时可能先收到状态队列之前的旧图像。
+        if (recording_active() && (&camera == &wrist_ || record_workspace_) &&
+          stamp >= capture_start_stamp_)
+        {
+          timing_fault(camera, "图像缺少匹配的时间状态");
+          return;
+        }
+        camera.images.pop_front();
+        continue;
+      }
+      auto frame = std::move(camera.images.front());  // 不复制压缩数据。
+      camera.images.pop_front();
+      camera.stamps.pop_front();
+      camera.problem.clear();
+      if (&camera == &wrist_) {
+        receive_image(std::move(frame));
+      } else {
+        receive_workspace(frame);
+      }
+    }
+  }
+
+  /** @brief 有图无状态时明确提示驱动升级，避免把旧版接收时间当作采集时间。 */
+  std::string timing_problem(const CameraTiming & camera) const
+  {
+    if (!camera.problem.empty()) {
+      return camera.problem;
+    }
+    if (!camera.images.empty() && camera.subscription->get_publisher_count() == 0) {
+      return "缺少 timestamp_status，请升级 usb_camera";
+    }
+    return {};
   }
 
   /**
@@ -666,15 +785,14 @@ private:
 
   /**
    * @brief 按独立时间轴转发固定相机原始帧，回合内断流、坏帧或背压会取消整个回合。
-   * @param image 带 ROS 采集时间戳的压缩图像。
+   * @param frame 已匹配取戳状态的固定相机帧，保留原始接收时刻。
    */
-  void receive_workspace(const Image::ConstSharedPtr & image)
+  void receive_workspace(const PendingImage & frame)
   {
-    const auto stamp = stamp_ns(image->header.stamp);  // 驱动打戳的 ROS 纳秒时间。
-    const auto & bytes = image->data;  // 与写盘队列共享原始 JPEG。
+    const auto & bytes = frame.image->data;  // 与写盘队列共享原始 JPEG。
     const bool active = recording_active() && record_workspace_;  // 开录后不再切换视角组合。
     constexpr std::array<uint8_t, 2> end{0xff, 0xd9};  // 部分设备在结束标记后附带填充。
-    if (stamp <= 0 || bytes.size() < 4 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
+    if (frame.stamp <= 0 || bytes.size() < 4 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
       bytes[0] != 0xff || bytes[1] != 0xd8 ||
       std::find_end(bytes.begin(), bytes.end(), end.begin(), end.end()) == bytes.end())
     {
@@ -684,29 +802,31 @@ private:
       }
       return;
     }
-    if (active && (stamp <= workspace_stamp_ || stamp - workspace_stamp_ > source_timeout_.count() ||
+    if (active && (frame.stamp <= workspace_stamp_ || frame.stamp - workspace_stamp_ > source_timeout_.count() ||
       !fresh(workspace_rx_)))
     {
       cancel("固定相机时间戳未递增或画面超时");
     }
-    workspace_rx_ = Steady::now();
-    workspace_stamp_ = stamp;
-    if (!recording_active() || !record_workspace_ || stamp < capture_start_stamp_) {
+    workspace_rx_ = frame.arrival;
+    workspace_stamp_ = frame.stamp;
+    if (!recording_active() || !record_workspace_ || frame.stamp < capture_start_stamp_) {
       return;
     }
     auto header = message("workspace_frame", episode_);  // 不附加腕相机采样点或机器人反馈。
-    header["stamp_ns"] = Json::Int64(stamp);
-    if (!bridge_.enqueue(std::move(header), WorkerBridge::Jpeg(image, &bytes))) {
+    header["stamp_ns"] = Json::Int64(frame.stamp);
+    if (!bridge_.enqueue(std::move(header), WorkerBridge::Jpeg(frame.image, &bytes))) {
       cancel("固定相机写入队列已满");
     }
   }
 
-  /** @brief 记录符合 JPEG 契约的腕部影像，采样期间检查相机时间轴。 */
-  void receive_image(Image::ConstSharedPtr image)
+  /**
+   * @brief 更新腕部预览和保存进度，采样期间将有效帧移入同步队列。
+   * @param frame 已匹配取戳状态的腕部相机帧，保留原始接收时刻。
+   */
+  void receive_image(PendingImage frame)
   {
-    const auto stamp = stamp_ns(image->header.stamp);  // 相机进程的 ROS 帧接收时间。
-    const auto & bytes = image->data;  // 从 ROS 消息借用压缩字节以规避额外拷贝。
-    if (stamp <= 0 || bytes.size() < 2 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
+    const auto & bytes = frame.image->data;  // 从 ROS 消息借用压缩字节以规避额外拷贝。
+    if (frame.stamp <= 0 || bytes.size() < 2 || bytes.size() > WorkerBridge::kMaxJpegBytes ||
       bytes[0] != 0xff || bytes[1] != 0xd8)
     {
       if (recording_active()) {
@@ -714,22 +834,22 @@ private:
       }
       return;
     }
-    image_rx_ = Steady::now();
-    image_stamp_ = stamp;
+    image_rx_ = frame.arrival;
+    image_stamp_ = frame.stamp;
     if (preview_) {
-      preview_image_ = image;
+      preview_image_ = frame.image;
     }
     if (phase_ == Phase::Saving && !after_save_stamp_) {
-      after_save_stamp_ = stamp;
+      after_save_stamp_ = frame.stamp;
     }
-    if (!recording_active() || stamp < capture_start_stamp_) {
+    if (!recording_active() || frame.stamp < capture_start_stamp_) {
       return;
     }
     if (pending_images_.size() == 12) {
       cancel("腕部相机同步队列已满");
       return;
     }
-    pending_images_.push_back({std::move(image), stamp, image_rx_});
+    pending_images_.push_back(std::move(frame));
   }
 
   /** @brief 按采样点时间匹配反馈和已发命令，无法对齐或写入时取消回合。 */
@@ -850,6 +970,10 @@ private:
       return;
     }
     if (time >= *start_deadline_) {
+      const auto problem = timing_problem(wrist_);  // 旧版驱动只有 JPEG 话题。
+      if (!problem.empty()) {
+        print("【录制】腕部相机" + problem);
+      }
       print("【录制】等待采集反馈超时，未开始录制，正在脱开遥操");
       disable();
       return;
@@ -865,6 +989,15 @@ private:
     previous_image_.reset();
     after_save_stamp_.reset();
     record_workspace_ = workspace_fresh(capture_start_stamp_);
+    if (record_workspace_ && workspace_.source != wrist_.source) {
+      record_workspace_ = false;
+      print("【录制】两路相机取戳时刻不一致（SOE/EOF），仅录腕相机");
+    } else if (status_->workspace_camera_configured && !record_workspace_) {
+      const auto problem = timing_problem(workspace_);  // 不延长开录等待。
+      if (!problem.empty()) {
+        print("【录制】固定相机" + problem);
+      }
+    }
     auto start = message("start", episode_);  // 写盘端需区分未选用与选用后未收到任何图像。
     start["workspace"] = record_workspace_;
     if (!bridge_.enqueue(std::move(start))) {
@@ -1610,6 +1743,8 @@ private:
   Steady::time_point battery_rx_{};  ///< 电量消息接收时间。
   std::array<Pose::ConstSharedPtr, 4> poses_;  ///< 手持 TCP、目标 TCP、实测 TCP、Tracker。
   std::array<Steady::time_point, 4> pose_rx_{};  ///< 对应四路预览位姿的本机接收时间。
+  CameraTiming wrist_;  ///< 腕相机图像和取戳状态的关联队列。
+  CameraTiming workspace_;  ///< 固定相机独立关联，不等待腕相机。
   bool record_workspace_{false};  ///< 本回合开录时锁定的固定相机参与标志。
   Timestamp workspace_stamp_{0};  ///< 最近有效固定相机帧的 ROS 时间，单位 ns。
   Steady::time_point workspace_rx_{};  ///< 最近有效固定相机帧的本机接收时间。
