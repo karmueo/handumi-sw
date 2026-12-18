@@ -27,7 +27,7 @@ class MockRobot(Node):
     """在隔离的 ROS 域中模拟录制器所需的话题与服务。"""
 
     def __init__(self, jpeg: bytes, *, reliable: bool = False) -> None:
-        """启动 30 Hz 腕部相机、手持相机帧时间和独立的遥操反馈时钟。"""
+        """启动 30 Hz 录制相机、手持相机帧时间和独立的遥操反馈时钟。"""
         super().__init__("handumi_mock_robot")
         self.jpeg = jpeg
         self.frame = 0
@@ -51,13 +51,14 @@ class MockRobot(Node):
         self.battery = self.create_publisher(BatteryState, "/umi/teleop/tracker_battery", qos_profile_sensor_data)
         self.umi_camera = self.create_publisher(Header, "/umi/teleop/umi_camera_frame", qos_profile_sensor_data)
         self.camera = self.create_publisher(
-            CompressedImage, "/usb_camera/image_raw/compressed", 20 if reliable else qos_profile_sensor_data
+            CompressedImage, "/usb_camera/wrist/image_raw/compressed", 20 if reliable else qos_profile_sensor_data
         )
         self.workspace = self.create_publisher(
-            CompressedImage, "/workspace_camera/image_raw/compressed", 20,
+            CompressedImage, "/usb_camera/fixed/image_raw/compressed",
+            qos_profile_sensor_data if Path("fixed_best_effort").exists() else 20,
         ) if Path("workspace").exists() else None
-        self.wrist_timing = self.create_publisher(TimestampStatus, "/usb_camera/timestamp_status", 20)
-        self.workspace_timing = self.create_publisher(TimestampStatus, "/workspace_camera/timestamp_status", 20)
+        self.wrist_timing = self.create_publisher(TimestampStatus, "/usb_camera/wrist/timestamp_status", 20)
+        self.workspace_timing = self.create_publisher(TimestampStatus, "/usb_camera/fixed/timestamp_status", 20)
         self.timer_group = MutuallyExclusiveCallbackGroup()
         self.service_group = MutuallyExclusiveCallbackGroup()
         self.create_subscription(

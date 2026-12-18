@@ -1,23 +1,5 @@
-# 复制为 record.local.yaml，填写本机设备和标定路径。联合启动与录制终端使用同一份文件。
 umi_record:
   ros__parameters:
-    # 末端（腕部）相机，联合启动必填 /dev/v4l/by-path/*-video-index0。
-    # 两路相机使用 MJPEG，宽高单位为像素，录制时间轴固定为 30 FPS。
-    end_camera_device: ""
-    end_camera_width: 1920
-    end_camera_height: 1080
-    end_camera_fps: 30
-
-    # 仅 robot-tcp 标定读取鱼眼内参和手眼外参，相对路径以本文件所在目录为准。
-    end_camera_intrinsics: ""
-    end_camera_hand_eye: ""
-
-    # 固定相机使用独立设备，省略设备项或置空即可关闭。
-    workspace_camera_device: ""
-    workspace_camera_width: 1920
-    workspace_camera_height: 1080
-    workspace_camera_fps: 30
-
     # 图像对齐容差、腕相机帧间隔上限、数据源超时，单位 ms。
     sync_skew_ms: 40
     camera_gap_ms: 50

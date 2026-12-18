@@ -8,6 +8,8 @@ RM75B 默认读取 `configs/calibration/T_end_tcp.yaml`。该文件的顶层 `T_
 
 其他机器人可将 `example.yaml` 复制为 `local/<robot>.yaml` 并填入实际外参。所有机器人均可用 `--robot-tcp-calibration PATH` 指定带版本的标定快照。`T_end_tcp.yaml` 和 `local/` 中的机器专用文件不进入 Git 和发布包。带版本的快照可记录标定来源和 `verified` 状态。
 
+使用 `handumi calibrate robot-tcp` 时，从 [wrist.example.yaml](wrist.example.yaml) 创建 `local/wrist.yaml`，填写鱼眼内参和手眼外参路径。设备和采集模式由 `robot_control_bringup/config/usb_cameras.yaml` 中的 `cameras.wrist` 统一管理，离线标定无需该清单。
+
 对同一腕相机，`T_cam_hand` 将法兰坐标变换到相机系，`T_cam_tcp` 将 TCP 坐标变换到相机系。RM75B 的工具变换为 `inverse(T_cam_hand) @ T_cam_tcp`。
 
 公开回放和转换从本机 rig 读取 `robot_from_table`，固定实体底座。每段使用录制 TCP 的桌面绝对位姿作为目标，从 HOME 关节角开始求解首帧。Franka 使用名义 `right_tcp` 链接，应先用已知固定外参将实测法兰标定换算到该链接。

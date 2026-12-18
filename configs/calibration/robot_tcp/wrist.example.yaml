@@ -1,0 +1,3 @@
+# 复制到 local/wrist.yaml。相对路径从该本机文件所在目录解析。
+end_camera_intrinsics: ../../end_camera/calib.yaml
+end_camera_hand_eye: ""

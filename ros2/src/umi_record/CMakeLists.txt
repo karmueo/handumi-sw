@@ -13,11 +13,12 @@ find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(umi_teleop REQUIRED)
+find_package(yaml-cpp REQUIRED)
 
 add_executable(record src/record.cpp src/worker_bridge.cpp)
 target_compile_features(record PRIVATE cxx_std_17)
 target_compile_options(record PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(record PkgConfig::JSONCPP)
+target_link_libraries(record PkgConfig::JSONCPP yaml-cpp)
 ament_target_dependencies(record
   ament_index_cpp geometry_msgs rclcpp rm_ros_interfaces usb_camera sensor_msgs std_msgs std_srvs umi_teleop)
 

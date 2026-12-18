@@ -45,6 +45,7 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <umi_teleop/msg/teleop_command.hpp>
 #include <umi_teleop/msg/teleop_status.hpp>
+#include <yaml-cpp/yaml.h>
 
 namespace umi_record
 {
@@ -240,6 +241,7 @@ private:
 struct Options
 {
   std::vector<rclcpp::Parameter> defaults;  ///< 只取 umi_record 节点的配置，显式 ROS 参数优先。
+  std::optional<rclcpp::QoS> fixed_qos;  ///< 固定视角关闭时为空，否则匹配清单中的图像可靠性。
   std::string python;  ///< HandUMI 环境的 Python 解释器。
   std::string output_dir;  ///< 原始 MJPEG 和逐帧数据的输出目录。
   std::string repo_id{"crystal/umi"};  ///< 数据集标识，格式为 OWNER/NAME。
@@ -295,11 +297,49 @@ std::string default_output_dir()
   return std::string("outputs/umi_teleop_record_") + stamp;
 }
 
+/**
+ * @brief 按组合启动清单选择固定视角订阅，设备是否在线由实时话题判断。
+ * @param path robot_control_bringup 的相机清单路径。
+ * @return 固定相机图像 QoS，未配置或关闭时返回空值。
+ */
+std::optional<rclcpp::QoS> fixed_camera_qos(const std::string & path)
+{
+  const auto cameras = YAML::LoadFile(path)["cameras"];  // 以驱动命名空间后缀为键的设备映射。
+  if (!cameras.IsMap() || !cameras["wrist"] || !cameras["wrist"].IsMap() ||
+    (cameras["wrist"]["enabled"] && !cameras["wrist"]["enabled"].as<bool>()))
+  {
+    throw std::invalid_argument(path + " 需要启用 cameras.wrist");
+  }
+  const auto fixed = cameras["fixed"];  // 未声明固定视角时只录腕相机。
+  if (!fixed) {
+    return std::nullopt;
+  }
+  if (!fixed.IsMap()) {
+    throw std::invalid_argument(path + " 中 cameras.fixed 须为映射");
+  }
+  if (fixed["enabled"] && !fixed["enabled"].as<bool>()) {
+    return std::nullopt;
+  }
+  const auto defaults = YAML::LoadFile(
+    ament_index_cpp::get_package_share_directory("usb_camera") + "/config/usb_camera.yaml")
+    ["/**"]["ros__parameters"];  // 多相机驱动也使用这份默认配置。
+  const auto reliability = fixed["publish_reliability"].as<std::string>(
+    defaults["publish_reliability"].as<std::string>("reliable"));  // 仅图像可靠性可选。
+  if (reliability == "best_effort") {
+    return rclcpp::QoS(20).best_effort();
+  }
+  if (reliability != "reliable") {
+    throw std::invalid_argument(path + " 中 cameras.fixed.publish_reliability 无效");
+  }
+  return rclcpp::QoS(20).reliable();
+}
+
 /** @brief 解析录制命令，新建时补齐默认值，续录时要求明确选择已有目录。 */
 Options parse_options(const std::vector<std::string> & arguments)
 {
   Options options;  // 传递给录制节点和写盘进程的参数。
-  std::string record_config;  // 联合启动和录制终端共用的 ROS 参数文件路径。
+  std::string record_config;  // 录制同步参数文件。
+  std::string cameras_config;  // 联合启动和录制终端共用的相机清单。
   const char * configured_python = std::getenv("HANDUMI_PYTHON");  // 可由工作区脚本设置。
   options.python = configured_python ? configured_python :
     (std::filesystem::current_path() / ".venv/bin/python").string();
@@ -316,6 +356,8 @@ Options parse_options(const std::vector<std::string> & arguments)
     std::string * value = nullptr;  // 当前命令行选项要覆盖的字段。
     if (argument == "--record-config") {
       value = &record_config;
+    } else if (argument == "--cameras-config") {
+      value = &cameras_config;
     } else if (argument == "--output-dir") {
       value = &options.output_dir;
     } else if (argument == "--repo-id") {
@@ -351,6 +393,11 @@ Options parse_options(const std::vector<std::string> & arguments)
     throw std::invalid_argument(record_config + " 缺少 umi_record.ros__parameters");
   }
   options.defaults = std::move(record->second);
+  if (cameras_config.empty()) {
+    cameras_config = ament_index_cpp::get_package_share_directory("robot_control_bringup") +
+      "/config/usb_cameras.yaml";
+  }
+  options.fixed_qos = fixed_camera_qos(cameras_config);
   return options;
 }
 }  // namespace
@@ -399,15 +446,12 @@ public:
           gripper_rx_ = Steady::now();
         }
       });
-    subscribe_timing(wrist_, "/usb_camera/timestamp_status");
-    // 仅设备路径决定是否订阅，回合开始时再检查图像和取戳状态。
-    const auto device = declare_parameter<std::string>(
-      "workspace_camera_device", options.configured<std::string>("workspace_camera_device", ""));
-    if (device.find_first_not_of(" \t\r\n") != std::string::npos) {
-      // 固定相机驱动使用可靠发布，保留订阅即可在驱动重启时重新发现。
-      subscribe_timing(workspace_, "/workspace_camera/timestamp_status");
+    subscribe_timing(wrist_, "/usb_camera/wrist/timestamp_status");
+    if (options.fixed_qos) {
+      // 驱动离线时保持订阅，重启后可在下一回合重新加入。
+      subscribe_timing(workspace_, "/usb_camera/fixed/timestamp_status");
       workspace_sub_ = create_subscription<Image>(
-        "/workspace_camera/image_raw/compressed", rclcpp::QoS(20).reliable(),
+        "/usb_camera/fixed/image_raw/compressed", *options.fixed_qos,
         [this](Image::ConstSharedPtr image) {queue_image(workspace_, std::move(image));});
     }
     command_sub_ = create_subscription<Command>(
@@ -684,7 +728,7 @@ private:
     if (image_sub_ && image_sub_->get_publisher_count() > 0) {
       return;
     }
-    constexpr auto topic = "/usb_camera/image_raw/compressed";  // 腕部相机原生 JPEG 话题。
+    constexpr auto topic = "/usb_camera/wrist/image_raw/compressed";  // 腕部相机原生 JPEG 话题。
     const auto publishers = get_publishers_info_by_topic(topic);  // 允许先启动录制端。
     if (publishers.empty()) {
       return;
@@ -1862,6 +1906,7 @@ int main(int argc, char ** argv)
         "用法\n"
         "  ros2 run umi_record record [选项]\n\n"
         "可选参数\n"
+        "  --cameras-config 路径 指定组合启动的相机清单，默认使用已安装的 usb_cameras.yaml\n"
         "  --record-config 路径  录制参数 YAML，默认使用已安装的 config/record.yaml\n"
         "  --output-dir 路径     默认 outputs/umi_teleop_record_YYYYMMDDHHMMSS（本地时间）\n"
         "  --repo-id OWNER/NAME  默认 crystal/umi\n"

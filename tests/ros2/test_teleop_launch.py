@@ -49,6 +49,8 @@ def test_teleop_launch_forwards_installed_device_configs(
         if isinstance(entity, DeclareLaunchArgument):
             entity.visit(context)
 
+    # 上层通用清单不能让独立遥操意外启动相机。
+    context.launch_configurations["cameras_config"] = str(tmp_path / "outer.yaml")
     actions = launch_module["_launch_nodes"](context)
     bringup = next(action for action in actions if isinstance(action, IncludeLaunchDescription))
     assert dict(bringup.launch_arguments) == {
@@ -56,6 +58,11 @@ def test_teleop_launch_forwards_installed_device_configs(
         "gripper_config_file": str(gripper_config),
         "enable_usb_camera": "false",
     }
+    context.launch_configurations["umi_record_driver_cameras"] = str(tmp_path / "usb_cameras.yaml")
+    combined = launch_module["_launch_nodes"](context)
+    driver = next(action for action in combined if isinstance(action, IncludeLaunchDescription))
+    assert dict(driver.launch_arguments)["enable_usb_camera"] == "true"
+    assert dict(driver.launch_arguments)["cameras_config"] == str(tmp_path / "usb_cameras.yaml")
 
 
 def test_shipped_configs() -> None:
@@ -64,66 +71,106 @@ def test_shipped_configs() -> None:
     assert control["translation_scale"] == 1.5
     assert not any(key.startswith(("end_camera_", "workspace_camera_")) for key in control)
     params = yaml.safe_load((SRC / "umi_record/config/record.yaml").read_text())["umi_record"]["ros__parameters"]
-    assert params["end_camera_device"] == params["workspace_camera_device"] == ""
-    assert params["end_camera_intrinsics"] == params["end_camera_hand_eye"] == ""
-    assert (params["sync_skew_ms"], params["camera_gap_ms"], params["source_timeout_ms"]) == (40, 50, 150)
+    assert params == {"sync_skew_ms": 40, "camera_gap_ms": 50, "source_timeout_ms": 150}
 
 
-def test_record_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """联合入口沿用遥操启动参数，腕相机退出关闭启动，固定视角可关闭或独立重启。"""
+@pytest.fixture
+def record_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """模拟安装的驱动配置并捕获固定相机节点，避免启动真机。"""
     actions = pytest.importorskip("launch_ros.actions")
     from launch import LaunchContext
-    from launch.actions import Shutdown
 
-    monkeypatch.setattr("ament_index_python.packages.get_package_share_path", lambda name: SRC / name)
+    base = tmp_path / "usb_camera/config/usb_camera.yaml"
+    base.parent.mkdir(parents=True)
+    base.write_text(yaml.safe_dump({"/**": {"ros__parameters": {
+        "width": 1920, "height": 1080, "fps": 30, "publish_reliability": "reliable",
+    }}}))
+    monkeypatch.setattr("ament_index_python.packages.get_package_share_path",
+                        lambda name: (SRC if name == "umi_teleop" else tmp_path) / name)
     monkeypatch.setattr(actions, "Node", lambda **kwargs: kwargs)
     module = runpy.run_path(str(RECORD))
+    config = tmp_path / "robot_control_bringup/config/usb_cameras.yaml"
+    config.parent.mkdir(parents=True)
+    context = LaunchContext()
     description = module["generate_launch_description"]()
     assert {item.name for item in description.get_launch_arguments()} == {
-        "teleop_config", "arm_config", "gripper_config_file", "record_config",
+        "teleop_config", "arm_config", "gripper_config_file", "cameras_config",
     }
-    config = tmp_path / "record.yaml"
-    context = LaunchContext()
-    context.launch_configurations["record_config"] = str(config)
-    params = {"end_camera_device": WRIST}
-    for extra in ({}, {"workspace_camera_device": ""}, {"workspace_camera_device": "  "}):
-        config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": {**params, **extra}}}))
-        wrist, = module["_launch_cameras"](context)
-        assert wrist["namespace"] == "/usb_camera" and isinstance(wrist["on_exit"], Shutdown)
-        assert wrist["parameters"] == [{
-            "video_device": WRIST, "width": 1920, "height": 1080, "fps": 30,
-            "frame_id": "usb_camera_optical_frame", "publish_reliability": "reliable",
-        }]
-    params.update(workspace_camera_device=WORKSPACE, workspace_camera_width=1280, workspace_camera_height=720)
-    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": params}}))
-    wrist, node = module["_launch_cameras"](context)
-    assert node["namespace"] == "/workspace_camera"
+    description.entities[0].visit(context)
+    assert context.launch_configurations["cameras_config"] == str(config)
+    return module["_launch_cameras"], config, context, base
+
+
+def test_record_launch(record_launch) -> None:
+    """固定相机独立重启，组合驱动只收到其余相机，退出时清除临时清单。"""
+    from launch.events import Shutdown
+
+    prepare, config, context, base = record_launch
+    cameras = {
+        "wrist": {"video_device": WRIST},
+        "fixed": {"video_device": WORKSPACE, "width": 1280, "height": 720, "publish_reliability": "best_effort"},
+        "extra": {"enabled": False},
+    }
+    original = yaml.safe_dump({"cameras": cameras})
+    config.write_text(original)
+    cleanup, forward, node = prepare(context)
+    forward.visit(context)
+    filtered = Path(context.launch_configurations["umi_record_driver_cameras"])
+    assert context.launch_configurations["cameras_config"] == str(config)
+    assert yaml.safe_load(filtered.read_text()) == {"cameras": {
+        "wrist": cameras["wrist"], "extra": cameras["extra"],
+    }}
+    assert node["namespace"] == "/usb_camera/fixed"
     assert node["respawn"] and node["respawn_delay"] == 5.0 and "on_exit" not in node
-    assert node["parameters"] == [{
-        "video_device": WORKSPACE, "width": 1280, "height": 720, "fps": 30,
-        "frame_id": "workspace_camera_optical_frame", "publish_reliability": "reliable",
-    }]
+    assert node["parameters"] == [str(base), {**cameras["fixed"], "frame_id": "fixed_camera_optical_frame"}]
+    cleanup.event_handler.handle(Shutdown(reason="test"), context)
+    assert not filtered.exists()
+    assert config.read_text() == original
 
 
-@pytest.mark.parametrize(("key", "value", "error"), [
-    ("workspace_camera_device", device, "workspace_camera_device.*by-path") for device in (
+@pytest.mark.parametrize("fixed", [{}, {"fixed": {"enabled": False}}])
+def test_wrist_only_launch(record_launch, tmp_path: Path, fixed: dict) -> None:
+    """未配置或关闭固定视角时直接透传显式指定的单路清单。"""
+    prepare, _, context, _ = record_launch
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(yaml.safe_dump({"cameras": {"wrist": {"video_device": WRIST}, **fixed}}))
+    context.launch_configurations["cameras_config"] = str(custom)
+    forward, = prepare(context)
+    forward.visit(context)
+    assert context.launch_configurations["umi_record_driver_cameras"] == str(custom)
+
+
+@pytest.mark.parametrize(("name", "key", "value", "error"), [
+    ("fixed", "video_device", device, "video_device.*by-path") for device in (
         "/dev/video0", "/dev/v4l/by-id/test-video-index0", "/dev/v4l/by-path/test-video-index1",
         "/dev/v4l/by-path/-video-index0", "/dev/v4l/by-path/sub/test-video-index0", 123,
     )
 ] + [
-    ("workspace_camera_device", WRIST, "设备重复"),
-    ("end_camera_device", "", "end_camera_device"),
-    ("end_camera_width", True, "end_camera_width"),
-    ("workspace_camera_height", 0, "workspace_camera_height"),
-    ("workspace_camera_fps", 25, "workspace_camera_fps"),
-    ("end_camera_fps", 30.0, "end_camera_fps"),
+    ("fixed", "video_device", WRIST, "设备重复"),
+    ("wrist", "video_device", "", "wrist.video_device"),
+    ("wrist", "enabled", False, "启用 cameras.wrist"),
+    ("fixed", "enabled", "false", "布尔值"),
+    ("fixed", "height", 0, "fixed.height"),
+    ("wrist", "width", True, "wrist.width"),
+    ("fixed", "frame_id", "wrist_camera_optical_frame", "frame_id"),
+    ("fixed", "device", WORKSPACE, "未知参数"),
+    ("fixed", "fps", 25, "fixed.fps"),
+    ("wrist", "fps", 30.0, "wrist.fps"),
+    ("fixed", "publish_reliability", "invalid", "publish_reliability"),
 ])
-def test_record_rejects_invalid_camera(tmp_path: Path, key: str, value: object, error: str) -> None:
-    """启动前拒绝无效设备、重复路径、不支持的帧率或分辨率。"""
-    pytest.importorskip("launch_ros.actions")
-    cameras = runpy.run_path(str(RECORD))["_camera_nodes"]
-    config = tmp_path / "record.yaml"
-    params = {"end_camera_device": WRIST, "workspace_camera_device": WORKSPACE, key: value}
-    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": params}}))
+def test_record_rejects_invalid_camera(record_launch, name: str, key: str, value: object, error: str) -> None:
+    """启动前拒绝无效设备、重复路径和不支持的采集参数。"""
+    prepare, config, context, _ = record_launch
+    cameras = {"wrist": {"video_device": WRIST}, "fixed": {"video_device": WORKSPACE}}
+    cameras[name][key] = value
+    config.write_text(yaml.safe_dump({"cameras": cameras}))
     with pytest.raises(ValueError, match=error):
-        cameras(config)
+        prepare(context)
+
+
+def test_duplicate_camera_keys(record_launch) -> None:
+    """保留上游组合驱动对重名相机和重复参数的检查。"""
+    prepare, config, context, _ = record_launch
+    config.write_text("cameras:\n  wrist: {}\n  wrist: {}\n")
+    with pytest.raises(ValueError, match="重复配置项"):
+        prepare(context)

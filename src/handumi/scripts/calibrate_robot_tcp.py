@@ -33,9 +33,37 @@ from handumi.scripts._umi_session import atomic_write_yaml
 from handumi.visualize.tcp_calibration import log_tcp_frames, open_tcp_preview
 
 DEFAULT_TELEOP_CONFIG = Path("ros2/src/umi_teleop/config/teleop.yaml")
-DEFAULT_RECORD_CONFIG = Path("ros2/src/umi_record/config/record.yaml")
-DEFAULT_IMAGE_TOPIC = "/usb_camera/image_raw/compressed"
+DEFAULT_WRIST_CALIBRATION = Path("configs/calibration/robot_tcp/local/wrist.yaml")
+DRIVER_ROOT = Path("ros2/3rd_ros2/robot_control/src")
+DEFAULT_IMAGE_TOPIC = "/usb_camera/wrist/image_raw/compressed"
 WRIST_IMAGE_PATH = "calibration/wrist"
+
+
+def _driver_config(package: str, filename: str) -> Path:
+    """优先使用工作区已安装的驱动参数，尚未构建时允许直接从源码标定。"""
+    installed = Path("ros2/install") / package / "share" / package / "config" / filename
+    if installed.is_file():
+        return installed
+    return DRIVER_ROOT / package / "config" / filename
+
+
+def _live_wrist(config: Path, resolution: tuple[int, int]) -> tuple[Path, int]:
+    """按组合驱动的腕相机清单和默认采集模式校验内参分辨率，返回设备和帧率。"""
+    cameras = load_yaml(config).get("cameras")
+    wrist = cameras.get("wrist") if isinstance(cameras, dict) else None
+    if not isinstance(wrist, dict) or wrist.get("enabled", True) is not True:
+        raise ValueError(f"{config} 需要启用 cameras.wrist")
+    device = _config_path(config, wrist.get("video_device"), "cameras.wrist.video_device")
+    if not all(key in wrist for key in ("width", "height", "fps")):
+        defaults = load_yaml(_driver_config("usb_camera", "usb_camera.yaml"))["/**"]["ros__parameters"]
+        wrist = {**defaults, **wrist}
+    fps = wrist["fps"]
+    if type(fps) is not int or fps < 1:
+        raise ValueError("cameras.wrist.fps 须为正整数")
+    size = (wrist["width"], wrist["height"])
+    if any(type(value) is not int for value in size) or size != tuple(resolution):
+        raise ValueError(f"相机清单中的腕相机分辨率 {size} 与内参 {resolution} 不一致")
+    return device, fps
 
 
 def _config_path(config: Path, value: object, name: str) -> Path:
@@ -64,11 +92,12 @@ def _camera_frames(
 def _calibrate(args: argparse.Namespace) -> Path:
     """校验输入、聚合双标签位姿并原子写出遥操节点读取的米制外参。"""
     teleop = args.teleop_config.expanduser().resolve()
-    config = args.record_config.expanduser().resolve()
+    config = args.wrist_calibration.expanduser().resolve()
+    cameras = args.cameras_config.expanduser().resolve()
     control = load_yaml(teleop)["umi_teleop"]["ros__parameters"]
-    params = load_yaml(config)["umi_record"]["ros__parameters"]
-    if not isinstance(control, dict) or not isinstance(params, dict):
-        raise ValueError("遥操和录制配置的 ros__parameters 须为映射")
+    params = load_yaml(config)
+    if not isinstance(control, dict):
+        raise ValueError("遥操配置的 ros__parameters 须为映射")
     intrinsics = _config_path(config, params.get("end_camera_intrinsics"), "end_camera_intrinsics")
     hand_eye = _config_path(config, params.get("end_camera_hand_eye"), "end_camera_hand_eye")
     aruco = (args.aruco_config or teleop.with_name("end_gripper_aruco.yaml")).expanduser()
@@ -77,7 +106,8 @@ def _calibrate(args: argparse.Namespace) -> Path:
         teleop, control.get("robot_tcp_calibration"), "robot_tcp_calibration"
     )
     output = output.expanduser()
-    input_paths = [teleop, config, intrinsics, hand_eye, aruco, tag_tcp]
+    input_paths = [teleop, config, cameras, _driver_config("usb_camera", "usb_camera.yaml"),
+                   intrinsics, hand_eye, aruco, tag_tcp]
     if args.input is not None:
         input_paths.append(args.input.expanduser())
     if any(output.resolve() == source.resolve() for source in input_paths):
@@ -93,14 +123,8 @@ def _calibrate(args: argparse.Namespace) -> Path:
     with ExitStack() as stack:
         viewer = None
         if args.input is None:
-            device = _config_path(config, params.get("end_camera_device"), "end_camera_device")
-            fps = params.get("end_camera_fps")
-            if type(fps) is not int or fps < 1:
-                raise ValueError("end_camera_fps 须为正整数")
             width, height = estimator.resolution
-            size = (params.get("end_camera_width", 1920), params.get("end_camera_height", 1080))
-            if any(type(value) is not int for value in size) or size != (width, height):
-                raise ValueError(f"录制配置的腕相机分辨率 {size} 与内参 {(width, height)} 不一致")
+            device, fps = _live_wrist(cameras, (width, height))
             if not args.no_preview:
                 viewer = stack.enter_context(
                     open_tcp_preview(
@@ -185,7 +209,11 @@ def main(argv: list[str] | None = None) -> None:
     """运行腕相机标定命令，失败时对终端报告原因并返回非零状态。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--teleop-config", type=Path, default=DEFAULT_TELEOP_CONFIG, help="遥操参数 YAML")
-    parser.add_argument("--record-config", type=Path, default=DEFAULT_RECORD_CONFIG, help="含腕相机配置的录制参数 YAML")
+    parser.add_argument("--wrist-calibration", type=Path, default=DEFAULT_WRIST_CALIBRATION,
+                        help="腕相机内参和手眼外参路径配置")
+    parser.add_argument("--cameras-config", type=Path,
+                        default=_driver_config("robot_control_bringup", "usb_cameras.yaml"),
+                        help="实时采集使用的组合驱动相机清单")
     parser.add_argument("--input", type=Path, help="腕相机原始视频、MCAP 文件或 rosbag2 目录")
     parser.add_argument("--image-topic", default=DEFAULT_IMAGE_TOPIC, help="MCAP 中的压缩图像话题")
     parser.add_argument("--aruco-config", type=Path, help="覆盖双 ArUco 标签定义 YAML")

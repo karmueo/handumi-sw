@@ -31,7 +31,11 @@ def _launch_nodes(context):
         config[name] = value
 
     bringup_config = {name: value for name, value in config.items() if name != "teleop_config"}
-    bringup_config["enable_usb_camera"] = "false"
+    # 只转发联合入口处理过的清单，避免从外层继承同名的 cameras_config 并重复启动固定相机。
+    cameras = LaunchConfiguration("umi_record_driver_cameras", default="").perform(context)
+    bringup_config["enable_usb_camera"] = "true" if cameras else "false"
+    if cameras:
+        bringup_config["cameras_config"] = cameras
     bringup = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             str(get_package_share_path("robot_control_bringup") / "launch" / "rm75_dex1.launch.py")

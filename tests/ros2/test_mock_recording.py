@@ -126,6 +126,24 @@ def test_record_rejects_teleop_config(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
+@pytest.mark.parametrize(("cameras", "reason"), [
+    ({"wrist": {"enabled": False}}, "启用 cameras.wrist"),
+    ({"wrist": {}, "fixed": "wrong"}, "cameras.fixed 须为映射"),
+    ({"wrist": {}, "fixed": {"publish_reliability": "wrong"}}, "cameras.fixed.publish_reliability"),
+])
+def test_record_rejects_invalid_manifest(tmp_path: Path, cameras: dict, reason: str) -> None:
+    """录制端在启动写盘进程前拒绝关闭腕相机或固定相机配置错误的清单。"""
+    manifest = tmp_path / "usb_cameras.yaml"
+    manifest.write_text(yaml.safe_dump({"cameras": cameras}))
+    result = subprocess.run(
+        ["ros2", "run", "umi_record", "record", "--cameras-config", str(manifest),
+         "--no-preview", "--handumi-python", str(tmp_path / "missing-python")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0 and reason in result.stderr
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
 def test_record_config_precedence(tmp_path: Path) -> None:
     """文件中的非法阈值会阻止启动，显式 ROS 参数能依次覆盖它们。"""
     env = {**os.environ, "HANDUMI_PYTHON": sys.executable, "ROS_LOCALHOST_ONLY": "1",
@@ -581,10 +599,18 @@ def _mock_record_session(
     env.pop("ROS_DISCOVERY_SERVER", None)
     root = tmp_path / "raw"
     config = tmp_path / "record.yaml"
-    device = "/dev/v4l/by-path/mock-video-index0" if (tmp_path / "workspace").exists() else ""
-    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": {
-        "workspace_camera_device": device, "sync_skew_ms": sync_skew_ms,
-    }}}))
+    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": {"sync_skew_ms": sync_skew_ms}}}))
+    cameras = tmp_path / "usb_cameras.yaml"
+    fixed = {
+        "enabled": (tmp_path / "workspace").exists() and not (tmp_path / "disable_fixed").exists(),
+        "video_device": "/dev/v4l/by-path/fixed-video-index0",
+    }
+    if (tmp_path / "fixed_best_effort").exists():
+        fixed["publish_reliability"] = "best_effort"
+    cameras.write_text(yaml.safe_dump({"cameras": {
+        "wrist": {"video_device": "/dev/v4l/by-path/wrist-video-index0"},
+        "fixed": fixed,
+    }}))
     with contextlib.ExitStack() as stack:
         mock = stack.enter_context(subprocess.Popen(
             ["/usr/bin/python3", "-u", str(Path(__file__).with_name("mock_robot.py")), str(jpeg), "--reliable"],
@@ -593,7 +619,7 @@ def _mock_record_session(
         stack.callback(_stop, mock)
         record = stack.enter_context(subprocess.Popen(
             ["ros2", "run", "umi_record", "record", "--no-preview", "--output-dir", str(root),
-             "--record-config", str(config)],
+             "--record-config", str(config), "--cameras-config", str(cameras)],
             cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True,
         ))
@@ -606,11 +632,31 @@ def _mock_record_session(
 
 
 @pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
-def test_workspace_recovery_between_episodes(tmp_path: Path) -> None:
-    """固定视角开录时过期则只录腕图，中途恢复仅参与下一回合，按 H 时继续录制。"""
+def test_disabled_fixed_camera_ignores_live_publisher(tmp_path: Path) -> None:
+    """清单关闭固定视角时，即使同名话题在线也只录制腕相机。"""
+    (tmp_path / "workspace").touch()
+    (tmp_path / "disable_fixed").touch()
+    with _mock_record_session(tmp_path) as (record, _):
+        assert record.stdin and record.stdout
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(record.stdout.fileno(), record, "已开始，仅录腕相机")
+        time.sleep(0.35)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(record.stdout.fileno(), record, "已保存，累计 1 个回合")
+    assert not list((tmp_path / "raw/episodes/000000").glob("workspace.*"))
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要本机 ROS 回环通信")
+@pytest.mark.parametrize("reliability", ["default", "best_effort"])
+def test_workspace_recovery_between_episodes(tmp_path: Path, reliability: str) -> None:
+    """两种图像可靠性下，过期固定视角恢复后均从下一回合加入，按 H 时继续录制。"""
     import pyarrow.parquet as pq
 
     (tmp_path / "workspace").touch()
+    if reliability == "best_effort":
+        (tmp_path / "fixed_best_effort").touch()
     stale = tmp_path / "stale_workspace"
     stale.touch()
     with _mock_record_session(tmp_path) as (record, _):

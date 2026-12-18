@@ -207,22 +207,22 @@ def wrist_tcp_inputs(tmp_path):
     tag_from_tcp[:3, 3] = [0.0, 0.12, -0.018]
     config = tmp_path / "ros2/src/umi_teleop/config/teleop.yaml"
     config.parent.mkdir(parents=True)
-    record = tmp_path / "ros2/src/umi_record/config/record.yaml"
-    record.parent.mkdir(parents=True)
+    calibration = tmp_path / "configs/calibration/robot_tcp/local/wrist.yaml"
+    calibration.parent.mkdir(parents=True)
     output = config.with_name("T_end_tcp.local.yaml")
     files = {
         config: {"umi_teleop": {"ros__parameters": {"robot_tcp_calibration": output.name}}},
-        record: {"umi_record": {"ros__parameters": {
+        calibration: {
             "end_camera_intrinsics": "intrinsics.yaml",
             "end_camera_hand_eye": "hand_eye.yaml",
-        }}},
-        record.with_name("intrinsics.yaml"): {"cam0": {
+        },
+        calibration.with_name("intrinsics.yaml"): {"cam0": {
             "distortion_model": "fisheye",
             "distortion_coeffs": snapshot["distortion"],
             "intrinsics": snapshot["intrinsics"],
             "resolution": snapshot["resolution"],
         }},
-        record.with_name("hand_eye.yaml"): {"cam0": {"T_cam_hand": np.linalg.inv(flange_from_camera).tolist()}},
+        calibration.with_name("hand_eye.yaml"): {"cam0": {"T_cam_hand": np.linalg.inv(flange_from_camera).tolist()}},
         config.with_name("end_gripper_aruco.yaml"): gripper,
         config.with_name("T_d_tag_tcp.yaml"): {"T_d_tag_tcp": tag_from_tcp.tolist()},
     }
@@ -230,13 +230,13 @@ def wrist_tcp_inputs(tmp_path):
         path.write_text(yaml.safe_dump(data), encoding="utf-8")
     image = _render_dual_aruco_fisheye(snapshot, camera_from_tag)
     expected = flange_from_camera @ camera_from_tag @ tag_from_tcp
-    return config, record, output, image, expected, flange_from_camera
+    return config, calibration, output, image, expected, flange_from_camera
 
 
 @pytest.mark.parametrize("mode", ["mcap", "video"])
 def test_robot_tcp_cli_writes_link7_transform(mode, wrist_tcp_inputs, tmp_path, capsys, monkeypatch):
     """覆盖默认与显式配置路径，并用部署加载器读取离线求解结果。"""
-    config, record, output, image, expected, flange_from_camera = wrist_tcp_inputs
+    config, calibration, output, image, expected, flange_from_camera = wrist_tcp_inputs
     bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
     args = ["calibrate", "robot-tcp"]
     if mode == "mcap":
@@ -250,8 +250,8 @@ def test_robot_tcp_cli_writes_link7_transform(mode, wrist_tcp_inputs, tmp_path, 
         args.extend(["--image-topic", "/camera/image_raw/compressed"])
     else:
         source = tmp_path / "wrist.avi"
-        args.extend(["--teleop-config", str(config), "--record-config", str(record)])
-        record.with_name("hand_eye.yaml").write_text(
+        args.extend(["--teleop-config", str(config), "--wrist-calibration", str(calibration)])
+        calibration.with_name("hand_eye.yaml").write_text(
             yaml.safe_dump({"T_flange_cam": flange_from_camera.tolist()}), encoding="utf-8"
         )
         video = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*"MJPG"), 30, (640, 480))
@@ -297,16 +297,14 @@ def test_robot_tcp_live_preview(wrist_tcp_inputs, monkeypatch, tcp_preview_recor
     import rerun as rr
     import rerun.blueprint as rrb
 
-    config, record, output, image, _, flange_from_camera = wrist_tcp_inputs
-    params = yaml.safe_load(record.read_text(encoding="utf-8"))
-    params["umi_record"]["ros__parameters"].update(
-        end_camera_device="/dev/mock", end_camera_fps=30, end_camera_width=640, end_camera_height=480,
-    )
-    record.write_text(yaml.safe_dump(params), encoding="utf-8")
-    monkeypatch.setattr(
-        calibrate_robot_tcp, "_camera_frames",
-        lambda *args: (frame for frame in (image, np.zeros_like(image))),
-    )
+    config, calibration, output, image, _, flange_from_camera = wrist_tcp_inputs
+    cameras = calibration.with_name("usb_cameras.yaml")
+    cameras.write_text(yaml.safe_dump({"cameras": {"wrist": {
+        "video_device": "/dev/v4l/by-path/wrist-video-index0", "fps": 30, "width": 640, "height": 480,
+    }}}))
+    frames = Mock(side_effect=lambda *args: (frame for frame in (image, np.zeros_like(image))))
+    monkeypatch.setattr(calibrate_robot_tcp, "_camera_frames", frames)
+
     def check_saved():
         """等待关窗时应能读取最终外参并继续查看记录流。"""
         assert "T_end_tcp" in yaml.safe_load(output.read_text(encoding="utf-8"))
@@ -314,11 +312,12 @@ def test_robot_tcp_live_preview(wrist_tcp_inputs, monkeypatch, tcp_preview_recor
 
     wait = Mock(side_effect=check_saved)
     monkeypatch.setattr(ManagedRerunViewer, "wait_for_close", wait)
-    args = ["calibrate", "robot-tcp", "--teleop-config", str(config), "--record-config", str(record),
-            "--min-frames", "1"]
+    args = ["calibrate", "robot-tcp", "--teleop-config", str(config), "--wrist-calibration", str(calibration),
+            "--cameras-config", str(cameras), "--min-frames", "1"]
     if not preview:
         args.append("--no-preview")
     cli.main(args)
+    frames.assert_called_once_with(Path("/dev/v4l/by-path/wrist-video-index0"), 640, 480, 30, 5.0)
     saved_tcp = np.asarray(yaml.safe_load(output.read_text(encoding="utf-8"))["T_end_tcp"])
     if not preview:
         wait.assert_not_called()
@@ -356,29 +355,42 @@ def test_robot_tcp_live_preview(wrist_tcp_inputs, monkeypatch, tcp_preview_recor
     stream.disconnect.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["分辨率", "输出路径", "end_camera_fps"])
+@pytest.mark.parametrize("failure", ["分辨率", "输出路径", "wrist.fps", "启用 cameras.wrist"])
 def test_robot_tcp_rejects_conflicting_config(wrist_tcp_inputs, failure, capsys):
-    """实时采集前拒绝错误参数和覆盖录制配置的输出路径。"""
-    config, record, *_ = wrist_tcp_inputs
-    params = yaml.safe_load(record.read_text())
-    params["umi_record"]["ros__parameters"].update(
-        end_camera_device="/dev/mock", end_camera_fps=0 if failure == "end_camera_fps" else 30,
-    )
-    original = yaml.safe_dump(params)
-    record.write_text(original)
-    args = ["--teleop-config", str(config), "--record-config", str(record), "--no-preview"]
+    """实时采集前拒绝无效的腕相机参数及与输入冲突的输出路径。"""
+    config, calibration, *_ = wrist_tcp_inputs
+    cameras = calibration.with_name("usb_cameras.yaml")
+    original = yaml.safe_dump({"cameras": {"wrist": {
+        "video_device": "/dev/v4l/by-path/wrist-video-index0", "enabled": failure != "启用 cameras.wrist",
+        "fps": 0 if failure == "wrist.fps" else 30, "width": 1920, "height": 1080,
+    }}})
+    cameras.write_text(original)
+    args = ["--teleop-config", str(config), "--wrist-calibration", str(calibration),
+            "--cameras-config", str(cameras), "--no-preview"]
     if failure == "输出路径":
-        args.extend(["--output", str(record)])
+        args.extend(["--output", str(cameras)])
     with pytest.raises(SystemExit) as error:
         calibrate_robot_tcp.main(args)
     assert error.value.code == 1 and failure in capsys.readouterr().err
-    assert record.read_text() == original
+    assert cameras.read_text() == original
+
+
+def test_robot_tcp_inherits_driver_defaults(tmp_path, monkeypatch):
+    """实时标定从驱动默认配置继承采集模式，清单的显式项优先。"""
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path / "ros2/3rd_ros2/robot_control/src/usb_camera/config/usb_camera.yaml"
+    base.parent.mkdir(parents=True)
+    base.write_text(yaml.safe_dump({"/**": {"ros__parameters": {"width": 640, "height": 480, "fps": 15}}}))
+    manifest = tmp_path / "usb_cameras.yaml"
+    device = "/dev/v4l/by-path/wrist-video-index0"
+    manifest.write_text(yaml.safe_dump({"cameras": {"wrist": {"video_device": device, "fps": 30}}}))
+    assert calibrate_robot_tcp._live_wrist(manifest, (640, 480)) == (Path(device), 30)
 
 
 @pytest.mark.parametrize("failure", ["missing_target_tag", "分辨率"])
 def test_robot_tcp_preserves_previous_output(failure, wrist_tcp_inputs, tmp_path, capsys):
     """有效观测不足或分辨率不符时，命令保留上一份结果。"""
-    config, record, output, image, _, _ = wrist_tcp_inputs
+    config, calibration, output, image, _, _ = wrist_tcp_inputs
     output.write_text("existing TCP", encoding="utf-8")
     if failure == "missing_target_tag":
         tag_path = config.with_name("end_gripper_aruco.yaml")
@@ -395,7 +407,7 @@ def test_robot_tcp_preserves_previous_output(failure, wrist_tcp_inputs, tmp_path
 
     with pytest.raises(SystemExit) as error:
         calibrate_robot_tcp.main([
-            "--teleop-config", str(config), "--record-config", str(record), "--input", str(source),
+            "--teleop-config", str(config), "--wrist-calibration", str(calibration), "--input", str(source),
             "--image-topic", "/camera/image_raw/compressed",
         ])
     assert error.value.code == 1
