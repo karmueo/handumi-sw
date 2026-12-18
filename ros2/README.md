@@ -35,7 +35,7 @@ cd \
 | --- | --- | --- | --- |
 | 目录（位置参数） | 设置当前工作目录 | 输入目录 | 省略时进入主目录，此处从仓库根目录进入 `ros2/` |
 
-在 `ros2/` 中用 vcstool 导入驱动。清单固定了构建使用的版本。[依赖清单](dependencies.repos)
+[依赖清单](dependencies.repos)跟踪 `robot_control` 的 `master` 分支。首次在 `ros2/` 中用 vcstool 导入该分支的最新提交。
 
 ```bash
 # 导入 robot_control 驱动源码
@@ -51,6 +51,16 @@ vcs import \
 | --- | --- | --- | --- |
 | `--input` | 读取依赖清单 | 输入文件或 URL | 省略时从标准输入读取，此处用 `dependencies.repos` |
 | 目录（位置参数） | 选择导入根目录 | 输出目录 | 省略时使用当前目录，此处为 `ros2/` |
+
+已有工作区不会随构建自动更新。在 `ros2/` 中先检查并备份本机配置改动。若之前按提交号导入，先切换到 `master`，再快进到远端版本。
+
+```bash
+git -C 3rd_ros2/robot_control status --short --branch
+git -C 3rd_ros2/robot_control switch master
+git -C 3rd_ros2/robot_control pull --ff-only origin master
+```
+
+更新后按第 1.2 节核对网络配置，再按第 1.3 节重新构建并加载工作区。
 
 ### 1.2 配置机械臂网络
 
@@ -75,7 +85,7 @@ fi
 | --- | --- | --- | --- |
 | `arm_config`（Shell 变量） | 指定要修改的驱动配置 | 输入兼输出文件 | 脚本使用上方链接的 YAML |
 | `udp_ip`（Shell 变量） | 保存查询到的本机地址 | 中间值 | 自动提取首个 `src`，未找到时为空 |
-| `arm_ip` | 连接机械臂控制器 | 输入 IPv4 地址 | [清单](dependencies.repos)固定版本为 `10.6.6.50` |
+| `arm_ip` | 连接机械臂控制器 | 输入 IPv4 地址 | 示例值为 `10.6.6.50` |
 | `tcp_port` | 连接控制器 TCP 服务 | 输入端口号 | 默认 `8080` |
 | `udp_ip` | 接收状态反馈 | 输入 IPv4 地址 | 随附值为 `10.6.6.183`，改为路由中的本机 `src` |
 | `udp_port` | 接收 UDP 状态包 | 输入端口号 | 默认 `8089` |
@@ -239,7 +249,7 @@ uv run pytest \
 
 ### 3.2 启动驱动与遥操
 
-**启动前在控制器上配置现场电子围栏。** 按驱动文档核对网络、设备权限和现场 YAML，关闭占用夹爪串口的节点或旧服务。腕相机与手持 UMI 相机使用独立设备，腕相机设为 MJPEG、30 FPS。[机械臂和夹爪配置](3rd_ros2/robot_control/src/robot_control_bringup/README.md#2-一键启动) · [腕相机配置](3rd_ros2/robot_control/src/usb_camera/README.md#12-配置相机)
+**启动前在控制器上配置现场电子围栏。** 按驱动文档核对网络、设备权限和现场 YAML，关闭占用夹爪串口的节点或旧服务。腕相机与手持 UMI 相机使用独立设备，腕相机设为 MJPEG、30 FPS。[机械臂和夹爪配置](3rd_ros2/robot_control/src/robot_control_bringup/README.md#21-机械臂与夹爪) · [腕相机配置](3rd_ros2/robot_control/src/usb_camera/README.md#12-配置相机)
 
 在新终端从仓库根目录执行。
 
@@ -267,7 +277,7 @@ ros2 launch \
 | 包名（位置参数） | 定位遥操包 | 输入包名 | 此处为 `umi_teleop` |
 | 启动文件（位置参数） | 选择启动入口 | 输入文件名 | 使用包名时必填，此处为 `rm75b.launch.py` |
 | `teleop_config` | 指定表 9 的配置 | 输入 YAML 绝对路径 | 默认用已安装的 `umi_teleop/config/teleop.yaml` |
-| `camera_config` | 指定腕相机驱动配置 | 输入 YAML 绝对路径 | 必填，无默认值 |
+| `camera_config` | 指定腕相机驱动配置，使用[单相机模式](3rd_ros2/robot_control/src/robot_control_bringup/README.md#34-兼容旧版单相机)保留 `/usb_camera` 命名空间 | 输入 YAML 绝对路径 | 必填，无默认值 |
 | `arm_config` | 指定机械臂驱动配置 | 输入 YAML 绝对路径 | 默认用已安装的 `rm_driver/config/rm_75_config.yaml`，修改源码配置后需重新构建 `rm_driver` |
 | `gripper_config_file` | 指定夹爪串口配置 | 输入 YAML 绝对路径 | 优先用已安装的 `unitree_gripper/config/gripper.local.yaml`，缺省时使用同目录的 `gripper.yaml` |
 
@@ -323,14 +333,14 @@ ros2 run \
 - 按空格保存或按 **H** 回位完成后，录制端继续等待保存前已收到的 JPEG 取得同戳状态，等待上限为 `sync_skew_ms`。保存后收到的新图像不写入本回合。若超时仍有图像缺少状态，或封口前右夹爪反馈失效、代次改变，整回合取消，不触发保存后的自动回位。
 - 固定相机显示「未启用」「等待画面」「正常」「录制中」或「画面超时」。开录时，两路最近有效帧的接收时间和 ROS 采集时间都须在 `source_timeout_ms` 内，且取戳时刻相同（均为曝光开始 SOE 或均为帧结束 EOF），才录双路。否则立即只录腕相机，恢复后从下一回合加入。终端日志会注明本回合录制的视角。
 - 双路录制期间，包括按 **H** 录回位时，固定相机漏帧不补图。断流超过 `source_timeout_ms`（默认 150 ms）、JPEG 无效、时间戳不递增、队列满或写盘失败都会取消整回合。固定相机 JPEG 在后台解码校验，写盘保留原始字节。若校验跟不上采集，保存时会补验剩余帧，全部通过后才发布回合。单路与双路可在同一目录续录。首个保存的双路回合确定固定相机分辨率，变更时请使用新目录。
-- Rerun 左侧显示腕相机和采集状态，右侧显示两组 TCP。拖动或暂停时间轴时，画面和状态继续更新。预览宽高各为原图的四分之一，最高 10 FPS。录制保存 30 FPS 原始 JPEG。若末端相机一直等待画面，请[检查相机话题](3rd_ros2/robot_control/src/usb_camera/README.md#161-检查运行中的相机)。
+- Rerun 左侧显示腕相机和采集状态，右侧显示两组 TCP。拖动或暂停时间轴时，画面和状态继续更新。预览宽高各为原图的四分之一，最高 10 FPS。录制保存 30 FPS 原始 JPEG。若末端相机一直等待画面，请[检查相机话题](3rd_ros2/robot_control/src/usb_camera/README.md#41-检查运行中的相机)。
 - 自动最大化需要 X11 或 XWayland 及 `python3-gi`、`gir1.2-gtk-3.0`、`x11-utils`。不支持时可手动最大化。
 
 <a id="142-接合录制与回位"></a>
 
 ### 4.3 接合、录制与回位
 
-等待终端显示「【就绪】已保存 … 个回合」。**按 E 或空格接合前握稳 UMI。按空格保存或按 H 前，确认初始位姿和回位路径安全。按 H 前还须确认可以松开物体。** 回位路径可能弯曲。启动前核对[驱动实现](3rd_ros2/robot_control/src/rm_driver/src/rm_driver.cpp)和实际加载的配置。[依赖清单](dependencies.repos)固定版本的关节回位速度为 20%。逆解和第四轴余量检查仅适用于手持跟随。回位结束且机械臂停稳后再接合。[驱动回位服务](3rd_ros2/robot_control/src/robot_control_bringup/README.md)
+等待终端显示「【就绪】已保存 … 个回合」。**按 E 或空格接合前握稳 UMI。按空格保存或按 H 前，确认初始位姿和回位路径安全。按 H 前还须确认可以松开物体。** 回位路径可能弯曲。启动前核对[驱动实现](3rd_ros2/robot_control/src/rm_driver/src/rm_driver.cpp)和实际加载的配置。当前驱动的关节回位速度为 20%，更新后请重新核对。逆解和第四轴余量检查仅适用于手持跟随。回位结束且机械臂停稳后再接合。[驱动回位服务](3rd_ros2/robot_control/src/robot_control_bringup/README.md)
 
 表 12 录制终端按键
 
