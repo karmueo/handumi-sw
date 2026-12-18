@@ -310,7 +310,7 @@ source \
 ros2 run umi_record record
 ```
 
-确认终端显示的数据集标识、目录、任务和模式。仅用终端时追加 `--no-preview`。续录时追加 `--resume --output-dir 已有原始目录`，保持数据集标识、任务文本和腕相机分辨率一致。[录制参数定义](src/umi_record/src/record.cpp) · [续录校验](src/umi_record/scripts/record_dataset.py)
+确认终端显示的数据集标识、目录、任务和模式。仅用终端时追加 `--no-preview`。续录时追加 `--resume --output-dir 已有原始目录`。省略的 `--repo-id` 和 `--task` 会分别从已有目录的 `meta/info.json` 读取。显式指定的值和腕相机分辨率须与原数据集一致。[录制参数定义](src/umi_record/src/record.cpp) · [续录校验](src/umi_record/scripts/record_dataset.py)
 
 表 11 录制参数
 
@@ -324,8 +324,8 @@ ros2 run umi_record record
 | `--handumi-python` | 指定写入和预览进程的 Python | 输入可执行文件 | 默认取 `HANDUMI_PYTHON`，未设置时用当前目录的 `.venv/bin/python` |
 | `HANDUMI_PYTHON`（环境变量） | 提供 Python 路径 | 输入可执行文件 | 默认未设置，显式命令行参数优先 |
 | `--output-dir` | 保存 ROS 原始回合 | 输出目录，续录时兼作输入 | 默认按本地时间生成 `outputs/umi_teleop_record_YYYYMMDDHHMMSS`，续录时必填且须已有保存的回合 |
-| `--repo-id` | 设置数据集标识 | 输入字符串 | 默认 `crystal/umi`，格式为 `OWNER/NAME` |
-| `--task` | 设置样本任务文本 | 输入字符串 | 默认 `pick and place`，含空格时加引号 |
+| `--repo-id` | 设置数据集标识 | 输入字符串 | 续录沿用原标识，新建默认 `crystal/umi`，格式为 `OWNER/NAME` |
+| `--task` | 设置样本任务文本 | 输入字符串 | 续录沿用原任务，新建默认 `pick and place`，含空格时加引号 |
 | `--resume` | 向已有兼容的数据集追加回合 | 行为控制项 | 默认创建新数据集 |
 | `--no-preview` | 关闭 Rerun 预览，保留交互终端数采状态和按键提示 | 行为控制项 | 省略时开启预览 |
 | `-h`、`--help` | 显示录制命令用法 | 行为控制项 | 默认运行录制 |

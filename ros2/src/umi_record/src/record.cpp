@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <initializer_list>
 #include <iostream>
@@ -244,8 +245,8 @@ struct Options
   std::optional<rclcpp::QoS> fixed_qos;  ///< 固定视角关闭时为空，否则匹配清单中的图像可靠性。
   std::string python;  ///< HandUMI 环境的 Python 解释器。
   std::string output_dir;  ///< 原始 MJPEG 和逐帧数据的输出目录。
-  std::string repo_id{"crystal/umi"};  ///< 数据集标识，格式为 OWNER/NAME。
-  std::string task{"pick and place"};  ///< 写入每条样本的任务文本。
+  std::string repo_id;  ///< 数据集标识，格式为 OWNER/NAME。
+  std::string task;  ///< 写入每条样本的任务文本。
   bool resume{false};  ///< 是否续录已有数据集。
   bool preview{true};  ///< 是否启动 Rerun 并向它发送预览。
 
@@ -334,6 +335,51 @@ std::optional<rclcpp::QoS> fixed_camera_qos(const std::string & path)
   return rclcpp::QoS(20).reliable();
 }
 
+/**
+ * @brief 补齐终端和写盘进程共用的参数，显式值仍由写盘进程在加锁后校验。
+ * @param[in,out] options 已解析的命令行参数，空字符串表示未指定。
+ * @throws std::invalid_argument 续录所需的元数据无法读取或字段无效。
+ */
+void fill_dataset_options(Options & options)
+{
+  if (!options.resume) {
+    if (options.repo_id.empty()) {
+      options.repo_id = "crystal/umi";
+    }
+    if (options.task.empty()) {
+      options.task = "pick and place";
+    }
+    return;
+  }
+  if (!options.repo_id.empty() && !options.task.empty()) {
+    return;
+  }
+
+  const auto path = std::filesystem::path(options.output_dir) / "meta/info.json";  // 原始数据集清单。
+  std::ifstream input(path);  // 只读打开，不创建或修改数据集。
+  Json::Value info;  // 数据集发布时保存的录制参数。
+  std::string errors;  // JSON 解析失败的位置和原因。
+  if (!input) {
+    throw std::invalid_argument("无法读取续录元数据：" + path.string());
+  }
+  if (!Json::parseFromStream(Json::CharReaderBuilder{}, input, &info, &errors) || !info.isObject()) {
+    throw std::invalid_argument("续录元数据格式错误：" + path.string() + " " + errors);
+  }
+  const auto read_field = [&](const char * key) {  // 缺失或无效的字段不能回退到新建默认值。
+      const auto & value = info[key];  // 原样保留任务文本中的空格。
+      if (!value.isString() || value.asString().find_first_not_of(" \t\r\n") == std::string::npos) {
+        throw std::invalid_argument(path.string() + " 缺少有效的 " + key);
+      }
+      return value.asString();
+    };
+  if (options.repo_id.empty()) {
+    options.repo_id = read_field("repo_id");
+  }
+  if (options.task.empty()) {
+    options.task = read_field("task");
+  }
+}
+
 /** @brief 解析录制命令，新建时补齐默认值，续录时要求明确选择已有目录。 */
 Options parse_options(const std::vector<std::string> & arguments)
 {
@@ -382,6 +428,7 @@ Options parse_options(const std::vector<std::string> & arguments)
     }
     options.output_dir = default_output_dir();
   }
+  fill_dataset_options(options);
   if (record_config.empty()) {
     record_config = ament_index_cpp::get_package_share_directory("umi_record") +
       "/config/record.yaml";
@@ -1904,8 +1951,8 @@ int main(int argc, char ** argv)
         "  --cameras-config 路径 指定组合启动的相机清单，默认使用已安装的 usb_cameras.yaml\n"
         "  --record-config 路径  录制参数 YAML，默认使用已安装的 config/record.yaml\n"
         "  --output-dir 路径     默认 outputs/umi_teleop_record_YYYYMMDDHHMMSS（本地时间）\n"
-        "  --repo-id OWNER/NAME  默认 crystal/umi\n"
-        "  --task 任务           默认 \"pick and place\"\n"
+        "  --repo-id OWNER/NAME  新建默认 crystal/umi，续录默认沿用原标识\n"
+        "  --task 任务           新建默认 \"pick and place\"，续录默认沿用原任务\n"
         "  --handumi-python 路径 指定写入进程的 Python 解释器\n"
         "  --resume             续录已有 ROS 原始目录，需指定 --output-dir\n"
         "  --no-preview         关闭 Rerun 预览，保留交互终端数采状态\n"

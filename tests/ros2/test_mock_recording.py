@@ -112,6 +112,76 @@ def test_record_defaults(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
+@pytest.mark.parametrize(("args", "matches"), [
+    ([], True),
+    (["--repo-id", "local/demo"], True),
+    (["--task", "拿起 杯子"], True),
+    (["--repo-id", "crystal/umi"], False),
+    (["--task", "pick and place"], False),
+])
+def test_record_resume_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], matches: bool,
+) -> None:
+    """续录只继承省略的参数，即使显式填写新建默认值也必须校验。"""
+    import cv2
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ros2/src/umi_record/scripts"))
+    from record_dataset import RecordDataset
+
+    root = tmp_path / "raw"
+    with RecordDataset(root, "local/demo", "拿起 杯子") as dataset:
+        episode = dataset.episode()
+        ok, jpeg = cv2.imencode(".jpg", np.zeros((64, 96, 3), dtype=np.uint8))
+        assert ok
+        for index in range(4):
+            episode.add(1 + index * 33_333_333, [0.0] * 8, [0.0] * 8, jpeg.tobytes())
+        episode.finish()
+
+    env = {**os.environ, "HANDUMI_PYTHON": sys.executable, "ROS_LOG_DIR": str(tmp_path / "ros-log"),
+           "ROS_LOCALHOST_ONLY": "1", "ROS_DOMAIN_ID": str(120 + os.getpid() % 80)}
+    env.pop("ROS_DISCOVERY_SERVER", None)
+    with subprocess.Popen(
+        ["ros2", "run", "umi_record", "record", "--resume", "--output-dir", str(root), "--no-preview", *args],
+        cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    ) as record:
+        try:
+            assert record.stdout is not None and record.stdin is not None
+            if not matches:
+                _wait_for_text(record.stdout.fileno(), record, "repo-id 或 task 不匹配")
+                assert record.wait(timeout=15) != 0
+                return
+            banner = _wait_for_text(record.stdout.fileno(), record, "【就绪】已保存 1 个回合")
+            assert "local/demo  ·  拿起 杯子".encode() in banner
+            record.stdin.write(b"\x1b")
+            record.stdin.flush()
+            assert record.wait(timeout=15) == 0
+        finally:
+            _stop(record)
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
+@pytest.mark.parametrize(("content", "reason"), [
+    (None, "无法读取续录元数据"),
+    ("{", "续录元数据格式错误"),
+    ('{"task":"pick"}', "缺少有效的 repo_id"),
+    ('{"repo_id":"local/demo","task":42}', "缺少有效的 task"),
+])
+def test_record_resume_invalid_metadata(tmp_path: Path, content: str | None, reason: str) -> None:
+    """缺失或损坏的元数据应在启动写盘进程前报错并指出清单路径。"""
+    info = tmp_path / "meta/info.json"
+    if content is not None:
+        info.parent.mkdir()
+        info.write_text(content)
+    result = subprocess.run(
+        ["ros2", "run", "umi_record", "record", "--resume", "--output-dir", str(tmp_path)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0
+    assert reason in result.stderr and str(info) in result.stderr
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
 def test_record_rejects_teleop_config(tmp_path: Path) -> None:
     """误传遥操参数时直接报错，避免静默按单路相机录制。"""
     config = tmp_path / "teleop.yaml"
