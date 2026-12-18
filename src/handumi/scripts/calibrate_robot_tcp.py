@@ -32,7 +32,8 @@ from handumi.cameras.v4l2 import V4L2MjpegCamera
 from handumi.scripts._umi_session import atomic_write_yaml
 from handumi.visualize.tcp_calibration import log_tcp_frames, open_tcp_preview
 
-DEFAULT_CONFIG = Path("ros2/src/umi_teleop/config/teleop.yaml")
+DEFAULT_TELEOP_CONFIG = Path("ros2/src/umi_teleop/config/teleop.yaml")
+DEFAULT_RECORD_CONFIG = Path("ros2/src/umi_record/config/record.yaml")
 DEFAULT_IMAGE_TOPIC = "/usb_camera/image_raw/compressed"
 WRIST_IMAGE_PATH = "calibration/wrist"
 
@@ -62,17 +63,21 @@ def _camera_frames(
 
 def _calibrate(args: argparse.Namespace) -> Path:
     """校验输入、聚合双标签位姿并原子写出遥操节点读取的米制外参。"""
-    config = args.teleop_config.expanduser().resolve()
-    params = load_yaml(config)["umi_teleop"]["ros__parameters"]
+    teleop = args.teleop_config.expanduser().resolve()
+    config = args.record_config.expanduser().resolve()
+    control = load_yaml(teleop)["umi_teleop"]["ros__parameters"]
+    params = load_yaml(config)["umi_record"]["ros__parameters"]
+    if not isinstance(control, dict) or not isinstance(params, dict):
+        raise ValueError("遥操和录制配置的 ros__parameters 须为映射")
     intrinsics = _config_path(config, params.get("end_camera_intrinsics"), "end_camera_intrinsics")
     hand_eye = _config_path(config, params.get("end_camera_hand_eye"), "end_camera_hand_eye")
-    aruco = (args.aruco_config or config.with_name("end_gripper_aruco.yaml")).expanduser()
-    tag_tcp = (args.d_tag_tcp or config.with_name("T_d_tag_tcp.yaml")).expanduser()
+    aruco = (args.aruco_config or teleop.with_name("end_gripper_aruco.yaml")).expanduser()
+    tag_tcp = (args.d_tag_tcp or teleop.with_name("T_d_tag_tcp.yaml")).expanduser()
     output = args.output or _config_path(
-        config, params.get("robot_tcp_calibration"), "robot_tcp_calibration"
+        teleop, control.get("robot_tcp_calibration"), "robot_tcp_calibration"
     )
     output = output.expanduser()
-    input_paths = [config, intrinsics, hand_eye, aruco, tag_tcp]
+    input_paths = [teleop, config, intrinsics, hand_eye, aruco, tag_tcp]
     if args.input is not None:
         input_paths.append(args.input.expanduser())
     if any(output.resolve() == source.resolve() for source in input_paths):
@@ -92,6 +97,10 @@ def _calibrate(args: argparse.Namespace) -> Path:
             fps = params.get("end_camera_fps")
             if type(fps) is not int or fps < 1:
                 raise ValueError("end_camera_fps 须为正整数")
+            width, height = estimator.resolution
+            size = (params.get("end_camera_width", 1920), params.get("end_camera_height", 1080))
+            if any(type(value) is not int for value in size) or size != (width, height):
+                raise ValueError(f"录制配置的腕相机分辨率 {size} 与内参 {(width, height)} 不一致")
             if not args.no_preview:
                 viewer = stack.enter_context(
                     open_tcp_preview(
@@ -102,7 +111,6 @@ def _calibrate(args: argparse.Namespace) -> Path:
                         tag_name="d_tag",
                     )
                 )
-            width, height = estimator.resolution
             frames = _camera_frames(device, width, height, fps, args.duration)
             print(f"采集腕相机 {device}，请保持标签 {estimator.left_marker_id}、"
                   f"{estimator.right_marker_id} 同时可见且夹爪开度固定。", flush=True)
@@ -176,7 +184,8 @@ def _calibrate(args: argparse.Namespace) -> Path:
 def main(argv: list[str] | None = None) -> None:
     """运行腕相机标定命令，失败时对终端报告原因并返回非零状态。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--teleop-config", type=Path, default=DEFAULT_CONFIG, help="遥操参数 YAML")
+    parser.add_argument("--teleop-config", type=Path, default=DEFAULT_TELEOP_CONFIG, help="遥操参数 YAML")
+    parser.add_argument("--record-config", type=Path, default=DEFAULT_RECORD_CONFIG, help="含腕相机配置的录制参数 YAML")
     parser.add_argument("--input", type=Path, help="腕相机原始视频、MCAP 文件或 rosbag2 目录")
     parser.add_argument("--image-topic", default=DEFAULT_IMAGE_TOPIC, help="MCAP 中的压缩图像话题")
     parser.add_argument("--aruco-config", type=Path, help="覆盖双 ArUco 标签定义 YAML")

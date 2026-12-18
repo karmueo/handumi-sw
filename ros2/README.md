@@ -203,7 +203,7 @@ uv run pytest \
 
 编辑 `ros2/src/umi_teleop/config/teleop.yaml` 中的 `umi_teleop.ros__parameters`，填写本机标定和依赖文件的绝对路径。两份桌面标定须使用相同的轴方向。改动在节点重启后生效。[遥操配置](src/umi_teleop/config/teleop.yaml) · [节点参数](src/umi_teleop/src/teleop.cpp) · [标定校验](src/umi_teleop/src/hardware.cpp)
 
-表 9 遥操与 TCP 标定配置
+表 9 遥操配置
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
@@ -211,12 +211,6 @@ uv run pytest \
 | `desk_frame` | 载入 Vive 三点桌面标定 | 输入 `desk.frame` | 必填，见 [桌面坐标系标定](../README.md#23-桌面坐标系标定) |
 | `robot_table_calibration` | 载入 `robot_from_table` 的旋转 | 输入 YAML | 必填，使用已核验的 [RM75B 桌面标定](../README.md#28-机械臂基坐标系到桌面坐标系的标定) |
 | `robot_tcp_calibration` | 载入 Dex1-1 相对 `Link7` 的 TCP 外参，也是 TCP 标定的默认输出 | 输入兼输出 YAML | 遥操必填，使用 [法兰到 TCP 标定](../README.md#27-机械臂末端法兰到-tcp-标定) 的结果或已核验的 HandUMI 标定 |
-| `workspace_camera_device` | 指定固定相机，随遥操启动 | 仅接受 `/dev/v4l/by-path/*-video-index0` | 随附配置为 `/dev/v4l/by-path/platform-3610000.usb-usb-0:1.4.4:1.0-video-index0`，缺项或填 `""` 关闭 |
-| `workspace_camera_width`、`workspace_camera_height` | 固定相机图像宽、高 | 输入正整数，单位为像素 | 默认 1920、1080，需支持该分辨率下的 MJPEG、30 FPS |
-| `end_camera_device` | 选择实时 TCP 标定的腕相机 | 输入 V4L2 设备路径 | 实时标定必填，无默认值 |
-| `end_camera_fps` | 设置实时 TCP 标定的采集帧率 | 输入整数 | 实时标定必填，填相机支持的正整数 FPS |
-| `end_camera_intrinsics` | 提供 TCP 标定的腕相机鱼眼内参 | 输入 YAML | 实时与离线标定均必填，无默认值 |
-| `end_camera_hand_eye` | 提供 TCP 标定的相机与 Link7 手眼外参 | 输入 YAML | 实时与离线标定均必填，无默认值 |
 | `robot_urdf` | 载入关节限位 | 输入 URDF | 必填，使用 [RM75B URDF](../assets/rm75b/rm75b.urdf) |
 | `handumi_python` | 启动 ArUco 识别进程 | 输入可执行文件 | 必填，使用仓库的 `.venv/bin/python` |
 | `survive_configfile` | 指定 Vive 配置 | 输入文件 | 默认空，沿用 libsurvive 默认配置 |
@@ -237,7 +231,24 @@ uv run pytest \
 
 目标预览显示已下发关节指令对应的 TCP 位姿。受限时仅执行通过检查的部分，停手后保持。疑似定位跳变时机械臂和夹爪先保持，恢复跟随前可能重置手持锚点。异常持续 80 ms 会脱开。请在启动终端检查 Tracker 采样间隔和法兰验回误差。
 
-`end_camera_*` 用于 TCP 标定。录制的腕相机参数由表 10 的 `camera_config` 指定。[TCP 标定入口](../src/handumi/scripts/calibrate_robot_tcp.py)
+录制时从仓库根目录复制[录制模板](src/umi_record/config/record.yaml)，编辑副本的 `umi_record.ros__parameters`。本机副本不提交、不安装，联合启动和录制终端需显式指定同一份文件。更改配置后重启两端。
+
+```bash
+# 已有本机配置时保留原文件
+cp -n ros2/src/umi_record/config/record.yaml ros2/src/umi_record/config/record.local.yaml
+```
+
+| 录制配置项 | 作用 | 取值与约束 |
+| --- | --- | --- |
+| `end_camera_device` | 腕相机设备，联合启动和实时 TCP 标定共用 | 联合启动必填 `/dev/v4l/by-path/*-video-index0` |
+| `end_camera_width`、`end_camera_height` | 腕相机宽高 | 默认 1920 × 1080 像素，实时标定时须与内参分辨率一致 |
+| `end_camera_intrinsics`、`end_camera_hand_eye` | 腕相机鱼眼内参和手眼外参 | 仅 [TCP 标定](../README.md#27-机械臂末端法兰到-tcp-标定)必填，相对路径以录制配置文件所在目录为准 |
+| `workspace_camera_device` | 固定相机设备 | 同腕相机路径格式，须为另一台设备。省略、空字符串或全空白关闭 |
+| `workspace_camera_width`、`workspace_camera_height` | 固定相机宽高 | 默认 1920 × 1080 像素 |
+| `end_camera_fps`、`workspace_camera_fps` | 两路相机帧率 | 联合启动时启用的相机均须设为整数 30，使用 MJPEG |
+| `sync_skew_ms`、`camera_gap_ms`、`source_timeout_ms` | 对齐容差、腕相机帧间隔上限、数据源超时 | 默认分别为 40、50、150 ms，范围见表 11 |
+
+从旧版迁移时，把 `teleop.yaml` 中的 `end_camera_*` 和 `workspace_camera_*` 移到录制副本，核对原 `camera_config` 中的腕相机设备、宽高和帧率。新入口直接配置驱动。`TeleopStatus` 已移除 `workspace_camera_configured`，请按第 1.3 节同步重建两个包并重新加载环境。手持 UMI 相机仍由 `umi_calibration` 配置，用于夹爪开度识别。
 
 固定相机使用独立设备。启动前会检查路径格式，填写 `/dev/video0` 等不支持的路径会报错。路径格式正确但设备暂未接入时仍可启动遥操。固定相机发布 `/workspace_camera/image_raw/compressed`。驱动退出后每 5 秒重试，不会关闭遥操。更新时请同步[依赖清单](dependencies.repos)中的驱动，按第 1.3 节重建并加载所有包。旧版驱动缺少相机时间状态或右侧夹爪接口，无法满足开录条件。
 
@@ -249,7 +260,7 @@ uv run pytest \
 
 ### 3.2 启动驱动与遥操
 
-**启动前在控制器上配置现场电子围栏。** 按驱动文档核对网络、设备权限和现场 YAML，关闭占用夹爪串口的节点或旧服务。腕相机与手持 UMI 相机使用独立设备，腕相机设为 MJPEG、30 FPS。[机械臂和夹爪配置](3rd_ros2/robot_control/src/robot_control_bringup/README.md#21-机械臂与夹爪) · [腕相机配置](3rd_ros2/robot_control/src/usb_camera/README.md#12-配置相机)
+**启动前在控制器上配置现场电子围栏。** 按驱动文档核对网络、设备权限和现场 YAML，关闭占用夹爪串口的节点或旧服务。腕相机与手持 UMI 相机使用独立设备，腕相机设为 MJPEG、30 FPS。[机械臂和夹爪配置](3rd_ros2/robot_control/src/robot_control_bringup/README.md#21-机械臂与夹爪) · [录制相机配置](src/umi_record/config/record.yaml)
 
 在新终端从仓库根目录执行。
 
@@ -260,24 +271,26 @@ source \
 ```
 
 ```bash
-# 启动机械臂、夹爪、腕相机与遥操节点
+# 启动机械臂、夹爪、遥操节点、腕相机和可选的固定相机
 ros2 launch \
-  umi_teleop \
+  umi_record \
   rm75b.launch.py \
   teleop_config:="$PWD/ros2/src/umi_teleop/config/teleop.yaml" \
-  camera_config:="$PWD/ros2/3rd_ros2/robot_control/src/usb_camera/config/usb_camera.yaml"
+  record_config:="$PWD/ros2/src/umi_record/config/record.local.yaml"
 ```
 
-保留启动终端查看日志。按现场配置替换示例路径，必要时在命令末尾追加 `arm_config:=绝对路径` 或 `gripper_config_file:=绝对路径`。[启动参数定义](src/umi_teleop/launch/rm75b.launch.py)
+保留启动终端查看日志。按现场配置替换示例路径，必要时在命令末尾追加 `arm_config:=绝对路径` 或 `gripper_config_file:=绝对路径`。[联合启动入口](src/umi_record/launch/rm75b.launch.py)
+
+只需启动控制设备时，单独运行 `ros2 launch umi_teleop rm75b.launch.py`。该[遥操入口](src/umi_teleop/launch/rm75b.launch.py)不启动录制相机，接合仍需操作终端心跳。联合启动已包含此入口，请勿重复启动。
 
 表 10 组合启动参数
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
-| 包名（位置参数） | 定位遥操包 | 输入包名 | 此处为 `umi_teleop` |
+| 包名（位置参数） | 定位联合启动包 | 输入包名 | 此处为 `umi_record` |
 | 启动文件（位置参数） | 选择启动入口 | 输入文件名 | 使用包名时必填，此处为 `rm75b.launch.py` |
 | `teleop_config` | 指定表 9 的配置 | 输入 YAML 绝对路径 | 默认用已安装的 `umi_teleop/config/teleop.yaml` |
-| `camera_config` | 指定腕相机驱动配置，使用[单相机模式](3rd_ros2/robot_control/src/robot_control_bringup/README.md#34-兼容旧版单相机)保留 `/usb_camera` 命名空间 | 输入 YAML 绝对路径 | 必填，无默认值 |
+| `record_config` | 指定录制相机配置 | 输入 YAML 绝对路径 | 默认使用安装的 `umi_record/config/record.yaml`，公共模板未填腕相机设备，现场须指定已填写的文件 |
 | `arm_config` | 指定机械臂驱动配置 | 输入 YAML 绝对路径 | 默认用已安装的 `rm_driver/config/rm_75_config.yaml`，修改源码配置后需重新构建 `rm_driver` |
 | `gripper_config_file` | 指定夹爪串口配置 | 输入 YAML 绝对路径 | 优先用已安装的 `unitree_gripper/config/gripper.local.yaml`，缺省时使用同目录的 `gripper.yaml` |
 
@@ -297,7 +310,8 @@ source \
 # 启动录制终端和 Rerun 预览
 ros2 run \
   umi_record \
-  record
+  record \
+  --record-config "$PWD/ros2/src/umi_record/config/record.local.yaml"
 ```
 
 确认终端显示的数据集标识、目录、任务和模式。仅用终端时追加 `--no-preview`。续录时追加 `--resume --output-dir 已有原始目录`，保持数据集标识、任务文本和腕相机分辨率一致。[录制参数定义](src/umi_record/src/record.cpp) · [续录校验](src/umi_record/scripts/record_dataset.py)
@@ -309,6 +323,7 @@ ros2 run \
 | 包名（位置参数） | 定位录制包 | 输入包名 | 必填，此处为 `umi_record` |
 | 可执行名（位置参数） | 选择录制节点 | 输入名称 | 必填，此处为 `record` |
 | `--prefix` | 在录制程序前加启动命令 | 输入命令字符串 | 默认直接运行，指定时放在包名前 |
+| `--record-config` | 指定与联合启动相同的录制文件 | 输入 YAML 文件 | 默认使用安装的 `umi_record/config/record.yaml`，固定相机默认关闭 |
 | `--handumi-python` | 指定写入和预览进程的 Python | 输入可执行文件 | 默认取 `HANDUMI_PYTHON`，未设置时用当前目录的 `.venv/bin/python` |
 | `HANDUMI_PYTHON`（环境变量） | 提供 Python 路径 | 输入可执行文件 | 默认未设置，显式命令行参数优先 |
 | `--output-dir` | 保存 ROS 原始回合 | 输出目录，续录时兼作输入 | 默认按本地时间生成 `outputs/umi_teleop_record_YYYYMMDDHHMMSS`，续录时必填且须已有保存的回合 |
@@ -317,7 +332,7 @@ ros2 run \
 | `--resume` | 向已有兼容的数据集追加回合 | 行为控制项 | 默认创建新数据集 |
 | `--no-preview` | 关闭 Rerun 预览，保留交互终端数采状态和按键提示 | 行为控制项 | 省略时开启预览 |
 | `-h`、`--help` | 显示录制命令用法 | 行为控制项 | 默认运行录制 |
-| `--ros-args` | 向录制节点传递 ROS 参数 | 输入参数列表 | 可省略，省略时使用节点默认值 |
+| `--ros-args` | 向录制节点传递 ROS 参数 | 输入参数列表 | 显式 `-p` 优先于录制文件，其次使用节点默认值 |
 | `-p`、`--param` | 在 `--ros-args` 后覆盖节点参数 | 输入 `名称:=值` | 可重复指定下列节点参数 |
 | `sync_skew_ms` | 设置图像对齐容差和等待上限 | 输入整数 | 默认 40 ms，范围 1～150 ms |
 | `camera_gap_ms` | 触发腕相机帧间隔检查 | 输入整数 | 默认 50 ms，范围 34～150 ms |
@@ -453,7 +468,8 @@ ros2 run \
 raw=outputs/umi_teleop_record_20261210111549
 ros2 run umi_record migrate_tcp "$raw" --dry-run
 ros2 run umi_record migrate_tcp "$raw"
-ros2 run umi_record record --resume --output-dir "$raw"
+ros2 run umi_record record --resume --output-dir "$raw" \
+  --record-config "$PWD/ros2/src/umi_record/config/record.local.yaml"
 ```
 
 默认使用已安装的 `umi_teleop/config/teleop.yaml` 中的 `robot_tcp_calibration`。若录制时使用了其他工具外参，预检和正式迁移都要加上 `--tcp-calibration /path/to/T_end_tcp.yaml`。续录时保持原来的数据集标识、任务和分辨率。

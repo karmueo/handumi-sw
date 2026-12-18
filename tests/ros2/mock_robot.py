@@ -182,13 +182,12 @@ class MockRobot(Node):
             self.enabled = False
             self.delayed_fault = TeleopStatus(
                 header=Header(stamp=stamp), engagement_id=self.engagement_id,
-                enabled=False, detail="offline mock fault", workspace_camera_configured=self.workspace is not None,
+                enabled=False, detail="offline mock fault",
             )
             self.fault_deadline = time.monotonic() + 0.065
             print("MOCK_FAULT_PENDING", flush=True)
         status = TeleopStatus(
             header=Header(stamp=stamp), engagement_id=self.engagement_id,
-            workspace_camera_configured=self.workspace is not None,
             enabled=self.enabled, detail="mock", operator_stop_confirmed=self._stopped(),
         )
         if self.delayed_fault is not None:

@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+import yaml
 
 
 def _wait_for_text(fd: int, process: subprocess.Popen, expected: str, *, complete_panel: bool = False) -> bytes:
@@ -108,6 +109,37 @@ def test_record_defaults(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "续录时请用 --output-dir" in result.stderr
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
+def test_record_rejects_teleop_config(tmp_path: Path) -> None:
+    """误传遥操参数时直接报错，避免静默按单路相机录制。"""
+    config = tmp_path / "teleop.yaml"
+    config.write_text("umi_teleop:\n  ros__parameters:\n    translation_scale: 1.5\n")
+    result = subprocess.run(
+        ["ros2", "run", "umi_record", "record", "--record-config", str(config),
+         "--no-preview", "--handumi-python", str(tmp_path / "missing-python")],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode != 0
+    assert f"{config} 缺少 umi_record.ros__parameters" in result.stderr
+
+
+@pytest.mark.skipif(os.environ.get("HANDUMI_ROS_INTEGRATION") != "1", reason="需要已加载的 ROS 录制包")
+def test_record_config_precedence(tmp_path: Path) -> None:
+    """文件中的非法阈值会阻止启动，显式 ROS 参数能依次覆盖它们。"""
+    env = {**os.environ, "HANDUMI_PYTHON": sys.executable, "ROS_LOCALHOST_ONLY": "1",
+           "ROS_LOG_DIR": str(tmp_path / "ros-log"), "ROS_DOMAIN_ID": str(120 + os.getpid() % 80)}
+    config = tmp_path / "record.yaml"
+    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": {
+        "sync_skew_ms": 0, "camera_gap_ms": 5, "source_timeout_ms": 10,
+    }}}))
+    command = ["ros2", "run", "umi_record", "record", "--record-config", str(config), "--no-preview",
+               "--ros-args"]
+    for name, value in (("sync_skew_ms", 40), ("camera_gap_ms", 50), ("source_timeout_ms", 150)):
+        result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0 and f"{name} 须在" in result.stderr
+        command.extend(["-p", f"{name}:={value}"])
 
 
 @pytest.mark.skipif(
@@ -548,6 +580,11 @@ def _mock_record_session(
     }
     env.pop("ROS_DISCOVERY_SERVER", None)
     root = tmp_path / "raw"
+    config = tmp_path / "record.yaml"
+    device = "/dev/v4l/by-path/mock-video-index0" if (tmp_path / "workspace").exists() else ""
+    config.write_text(yaml.safe_dump({"umi_record": {"ros__parameters": {
+        "workspace_camera_device": device, "sync_skew_ms": sync_skew_ms,
+    }}}))
     with contextlib.ExitStack() as stack:
         mock = stack.enter_context(subprocess.Popen(
             ["/usr/bin/python3", "-u", str(Path(__file__).with_name("mock_robot.py")), str(jpeg), "--reliable"],
@@ -556,7 +593,7 @@ def _mock_record_session(
         stack.callback(_stop, mock)
         record = stack.enter_context(subprocess.Popen(
             ["ros2", "run", "umi_record", "record", "--no-preview", "--output-dir", str(root),
-             "--ros-args", "-p", f"sync_skew_ms:={sync_skew_ms}"],
+             "--record-config", str(config)],
             cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True,
         ))

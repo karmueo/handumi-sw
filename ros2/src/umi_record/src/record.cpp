@@ -30,7 +30,9 @@
 #include <unistd.h>
 
 #include <ament_index_cpp/get_package_prefix.hpp>
+#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <rclcpp/parameter_map.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/compressed_image.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
@@ -234,15 +236,33 @@ private:
   Steady::time_point escape_deadline_{};  ///< 等待余下转义序列的截止时刻。
 };
 
-/** @brief ROS 参数由 rclcpp 处理，以下参数用于创建 Python 写入进程。 */
+/** @brief 录制文件中的节点默认值和本次写盘任务的命令行选项。 */
 struct Options
 {
+  std::vector<rclcpp::Parameter> defaults;  ///< 只取 umi_record 节点的配置，显式 ROS 参数优先。
   std::string python;  ///< HandUMI 环境的 Python 解释器。
   std::string output_dir;  ///< 原始 MJPEG 和逐帧数据的输出目录。
   std::string repo_id{"crystal/umi"};  ///< 数据集标识，格式为 OWNER/NAME。
   std::string task{"pick and place"};  ///< 写入每条样本的任务文本。
   bool resume{false};  ///< 是否续录已有数据集。
   bool preview{true};  ///< 是否启动 Rerun 并向它发送预览。
+
+  /**
+   * @brief 从录制文件中读取 ROS 参数默认值。
+   * @param name 录制节点参数名。
+   * @param fallback 文件缺项时的内置值。
+   * @return 声明节点参数时使用的默认值。
+   */
+  template<typename T>
+  T configured(const std::string & name, T fallback) const
+  {
+    for (const auto & parameter : defaults) {
+      if (parameter.get_name() == name) {
+        return parameter.get_value<T>();
+      }
+    }
+    return fallback;
+  }
 };
 
 /** @brief 构造写盘进程入口与数据集参数。 */
@@ -279,6 +299,7 @@ std::string default_output_dir()
 Options parse_options(const std::vector<std::string> & arguments)
 {
   Options options;  // 传递给录制节点和写盘进程的参数。
+  std::string record_config;  // 联合启动和录制终端共用的 ROS 参数文件路径。
   const char * configured_python = std::getenv("HANDUMI_PYTHON");  // 可由工作区脚本设置。
   options.python = configured_python ? configured_python :
     (std::filesystem::current_path() / ".venv/bin/python").string();
@@ -293,7 +314,9 @@ Options parse_options(const std::vector<std::string> & arguments)
       continue;
     }
     std::string * value = nullptr;  // 当前命令行选项要覆盖的字段。
-    if (argument == "--output-dir") {
+    if (argument == "--record-config") {
+      value = &record_config;
+    } else if (argument == "--output-dir") {
       value = &options.output_dir;
     } else if (argument == "--repo-id") {
       value = &options.repo_id;
@@ -317,6 +340,17 @@ Options parse_options(const std::vector<std::string> & arguments)
     }
     options.output_dir = default_output_dir();
   }
+  if (record_config.empty()) {
+    record_config = ament_index_cpp::get_package_share_directory("umi_record") +
+      "/config/record.yaml";
+  }
+  // 直接把错误节点的 YAML 传给 ROS 会静默使用默认值，可能漏录固定视角。
+  auto nodes = rclcpp::parameter_map_from_yaml_file(record_config);  // 按节点全名分组的参数。
+  const auto record = nodes.find("/umi_record");  // 录制节点对应的配置段。
+  if (record == nodes.end()) {
+    throw std::invalid_argument(record_config + " 缺少 umi_record.ros__parameters");
+  }
+  options.defaults = std::move(record->second);
   return options;
 }
 }  // namespace
@@ -331,11 +365,11 @@ public:
    */
   explicit RecordNode(const Options & options)
   : Node("umi_record"),
-    bridge_(options.python, writer_arguments(options)),
     preview_(options.preview),
-    sync_skew_(milliseconds_param("sync_skew_ms", 40, 1, 150)),
-    max_camera_gap_(milliseconds_param("camera_gap_ms", 50, 34, 150)),
-    source_timeout_(milliseconds_param("source_timeout_ms", 150, 50, 1000))
+    sync_skew_(milliseconds_param(options, "sync_skew_ms", 40, 1, 150)),
+    max_camera_gap_(milliseconds_param(options, "camera_gap_ms", 50, 34, 150)),
+    source_timeout_(milliseconds_param(options, "source_timeout_ms", 150, 50, 1000)),
+    bridge_(options.python, writer_arguments(options))
   {
     const auto sensor_qos = rclcpp::SensorDataQoS().keep_last(16);  // 兼容可靠和 best effort 驱动。
     const auto teleop_qos = rclcpp::QoS(32).reliable();  // 保留接合边沿与已发送的连续动作标签。
@@ -366,6 +400,16 @@ public:
         }
       });
     subscribe_timing(wrist_, "/usb_camera/timestamp_status");
+    // 仅设备路径决定是否订阅，回合开始时再检查图像和取戳状态。
+    const auto device = declare_parameter<std::string>(
+      "workspace_camera_device", options.configured<std::string>("workspace_camera_device", ""));
+    if (device.find_first_not_of(" \t\r\n") != std::string::npos) {
+      // 固定相机驱动使用可靠发布，保留订阅即可在驱动重启时重新发现。
+      subscribe_timing(workspace_, "/workspace_camera/timestamp_status");
+      workspace_sub_ = create_subscription<Image>(
+        "/workspace_camera/image_raw/compressed", rclcpp::QoS(20).reliable(),
+        [this](Image::ConstSharedPtr image) {queue_image(workspace_, std::move(image));});
+    }
     command_sub_ = create_subscription<Command>(
       "/umi/teleop/command", teleop_qos, [this](Command::ConstSharedPtr data) {
         const auto stamp = stamp_ns(data->header.stamp);  // 控制节点实际发布的 ROS 时间。
@@ -451,9 +495,9 @@ private:
 
   /** @brief 声明毫秒参数，检查区间并转换成纳秒。 */
   std::chrono::nanoseconds milliseconds_param(
-    const std::string & name, int value, int minimum, int maximum)
+    const Options & options, const std::string & name, int64_t value, int minimum, int maximum)
   {
-    const auto configured = declare_parameter<int>(name, value);  // 用户提供的毫秒值。
+    const auto configured = declare_parameter<int64_t>(name, options.configured(name, value));  // 毫秒值。
     if (configured < minimum || configured > maximum) {
       throw std::invalid_argument(
         name + " 须在 " + std::to_string(minimum) + "～" + std::to_string(maximum) + " 毫秒之间");
@@ -616,13 +660,6 @@ private:
     }
     if (previous && stamp < stamp_ns(previous->header.stamp)) {
       return;
-    }
-    if (status->workspace_camera_configured && !workspace_sub_) {
-      // 固定相机驱动使用可靠发布，保留订阅即可在驱动重启时重新发现。
-      subscribe_timing(workspace_, "/workspace_camera/timestamp_status");
-      workspace_sub_ = create_subscription<Image>(
-        "/workspace_camera/image_raw/compressed", rclcpp::QoS(20).reliable(),
-        [this](Image::ConstSharedPtr image) {queue_image(workspace_, std::move(image));});
     }
     status_ = std::move(status);
     status_rx_ = Steady::now();
@@ -794,7 +831,7 @@ private:
    */
   bool workspace_fresh(Timestamp time_ns) const
   {
-    return status_ && status_->workspace_camera_configured && fresh(workspace_rx_) &&
+    return workspace_sub_ && fresh(workspace_rx_) &&
            std::abs(time_ns - workspace_stamp_) <= source_timeout_.count();
   }
 
@@ -1012,7 +1049,7 @@ private:
     if (record_workspace_ && workspace_.source != wrist_.source) {
       record_workspace_ = false;
       print("【录制】两路相机取戳时刻不一致（SOE/EOF），仅录腕相机");
-    } else if (status_->workspace_camera_configured && !record_workspace_) {
+    } else if (workspace_sub_ && !record_workspace_) {
       const auto problem = timing_problem(workspace_);  // 不延长开录等待。
       if (!problem.empty()) {
         print("【录制】固定相机" + problem);
@@ -1029,7 +1066,7 @@ private:
     phase_ = Phase::Capturing;
     print("【录制】回合 " + std::to_string(episode_) + " 已开始" +
       (record_workspace_ ? "，腕相机和固定相机双路录制" :
-      (status_->workspace_camera_configured ? "，固定相机不可用，仅录腕相机" : "，仅录腕相机")));
+      (workspace_sub_ ? "，固定相机不可用，仅录腕相机" : "，仅录腕相机")));
   }
 
   /** @brief 丢弃尚未封口的回合，并在子进程确认前拒绝开始新回合。 */
@@ -1092,7 +1129,7 @@ private:
     auto header = message("preview");  // 仅用于显示，不包含训练数据。
     header["status"] = std::string(phase) + " · " +
       (status_ && fresh(status_rx_) ? status_->detail : "等待遥操状态");
-    header["workspace_configured"] = status_ && status_->workspace_camera_configured;
+    header["workspace_configured"] = workspace_sub_ != nullptr;
     header["workspace_recording"] = recording_active() && record_workspace_;
     if (workspace_stamp_ > 0) {
       header["workspace_ok"] = workspace_fresh(time_ns);
@@ -1738,11 +1775,11 @@ private:
   PoseClient::SharedPtr home_client_, save_client_;  ///< 回位及设置初始位姿服务。
   std::optional<PoseClient::FutureAndRequestId> pose_request_;  ///< 等待初始位姿操作结果。
   Keyboard keyboard_;  ///< 交互终端原始输入和退出恢复。
-  WorkerBridge bridge_;  ///< 非阻塞 Python 子进程桥。
   const bool preview_;  ///< 是否向 Rerun 发送预览。
   const std::chrono::nanoseconds sync_skew_;  ///< 允许的最大观察偏差、命令年龄和对齐等待时间。
   const std::chrono::nanoseconds max_camera_gap_;  ///< 相邻相机帧允许的最大时间间隔。
   const std::chrono::nanoseconds source_timeout_;  ///< ROS 输入的本机接收超时。
+  WorkerBridge bridge_;  ///< 同步参数校验通过后启动的非阻塞 Python 子进程桥。
   Timeline<Pose::ConstSharedPtr> actual_tcp_;  ///< 基座系实测 TCP，按反馈发布时间索引。
   Timeline<Pose::ConstSharedPtr> target_tcp_;  ///< 基座系目标 TCP，按指令发布时间索引。
   Timeline<Arm> joints_;  ///< 实测关节时间线。
@@ -1825,6 +1862,7 @@ int main(int argc, char ** argv)
         "用法\n"
         "  ros2 run umi_record record [选项]\n\n"
         "可选参数\n"
+        "  --record-config 路径  录制参数 YAML，默认使用已安装的 config/record.yaml\n"
         "  --output-dir 路径     默认 outputs/umi_teleop_record_YYYYMMDDHHMMSS（本地时间）\n"
         "  --repo-id OWNER/NAME  默认 crystal/umi\n"
         "  --task 任务           默认 \"pick and place\"\n"

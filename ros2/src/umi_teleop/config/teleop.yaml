@@ -1,33 +1,36 @@
 # 本机遥操配置。实测标定和站点硬件参数不提交。
 umi_teleop:
   ros__parameters:
+    # 手持端、桌面及机械臂工具标定。
     umi_calibration: /home/scl/work/handumi-sw/configs/calibration/umi/local/calibration.yaml
     desk_frame: /home/scl/work/handumi-sw/configs/calibration/umi/local/desk.frame
     robot_table_calibration: /home/scl/work/handumi-sw/configs/calibration/table/local/rm75b.yaml
     robot_tcp_calibration: /home/scl/work/handumi-sw/ros2/src/umi_teleop/config/T_end_tcp.local.yaml
-    # robot-tcp 标定命令读取腕相机设备、帧率、鱼眼内参和第 2.6 节手眼外参。
-    end_camera_device: /dev/v4l/by-path/platform-3610000.usb-usb-0:4.2:1.0-video-index0
-    end_camera_fps: 30
-    end_camera_intrinsics: /home/scl/work/handumi-sw/configs/calibration/end_camera/calib.yaml
-    end_camera_hand_eye: /home/scl/work/hand_eye_calibration_mcap/dataset/hand_eye/session_20261201_141644/hand_eye_result/T_cam_end.yaml
-    # 固定视角使用 MJPEG、30 FPS。删除设备项或置为 "" 可关闭，宽高单位为像素。
-    workspace_camera_device: /dev/v4l/by-path/platform-3610000.usb-usb-0:1.4.4:1.0-video-index0
-    workspace_camera_width: 1920
-    workspace_camera_height: 1080
+
+    # 机械臂模型与手持夹爪识别环境。
     robot_urdf: /home/scl/work/handumi-sw/assets/rm75b/rm75b.urdf
     handumi_python: /home/scl/work/handumi-sw/.venv/bin/python
+
+    # Vive 追踪设备。
     survive_configfile: /home/scl/work/handumi-sw/configs/calibration/lighthouse_config.json
     tracker_serial: ""
+
+    # 控制与反馈超时，单位 ms。
     tracker_timeout_ms: 100
     feedback_timeout_ms: 100
     operator_timeout_ms: 500
+
+    # 夹爪识别超时（ms）及归一化开度每秒变化上限。
     gripper_fresh_ms: 100
     gripper_loss_timeout_ms: 500
+    gripper_slew_per_s: 2.0
+
     # 手持夹爪尖端到机械臂 TCP 的三轴平移倍率，1.0 等比例，2.0 放大一倍。姿态和开度不变。
     translation_scale: 1.5
+
+    # 关节运动约束与正解校验。
     max_joint_speed_rad_s: 1.0
     max_ik_jump_rad: 0.15
     max_tracking_error_rad: 0.20
     max_fk_position_m: 0.003
     max_fk_angle_rad: 0.03
-    gripper_slew_per_s: 2.0

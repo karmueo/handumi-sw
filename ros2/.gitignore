@@ -2,3 +2,4 @@
 /log/
 /3rd_ros2/robot_control/
 /src/umi_teleop/config/*.local.yaml
+/src/umi_record/config/*.local.yaml

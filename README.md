@@ -598,11 +598,14 @@ ros2 run hand_eye_calibration_solver solve_hand_eye \
 
 ### 2.7 标定 RM75B 法兰到 TCP
 
-准备第 2.6 节的腕相机内外参和遥操配置。保持 Dex1-1 开度固定，两枚标签完整可见。默认 `DICT_4X4_50`、16 mm、左 43、右 44。实时采集前释放腕相机。[遥操配置](ros2/src/umi_teleop/config/teleop.yaml) · [标签定义](ros2/src/umi_teleop/config/end_gripper_aruco.yaml) · [抓取中心几何](ros2/src/umi_teleop/config/T_d_tag_tcp.yaml)
+按[录制配置说明](ros2/README.md#31-填写现场配置)创建 `record.local.yaml`，将第 2.6 节的腕相机内参和手眼外参路径填入 `end_camera_intrinsics` 和 `end_camera_hand_eye`。实时采集还需填写腕相机设备和帧率，宽高须与内参一致。标定输出路径由 `teleop.yaml` 中的 `robot_tcp_calibration` 指定。
+
+保持 Dex1-1 开度固定，两枚标签完整可见。默认 `DICT_4X4_50`、16 mm、左 43、右 44。实时采集前释放腕相机。[遥操配置](ros2/src/umi_teleop/config/teleop.yaml) · [标签定义](ros2/src/umi_teleop/config/end_gripper_aruco.yaml) · [抓取中心几何](ros2/src/umi_teleop/config/T_d_tag_tcp.yaml)
 
 ```bash
 # 实时求解 Link7 到抓取中心的外参
-uv run handumi calibrate robot-tcp
+uv run handumi calibrate robot-tcp \
+  --record-config ros2/src/umi_record/config/record.local.yaml
 ```
 
 Rerun 的 `TCP (Final)` 为写入的位姿。核对抓取中心、轴向和终端的重投影 P95、位姿 RMS。默认输出 `ros2/src/umi_teleop/config/T_end_tcp.local.yaml`，其中 `T_end_tcp` 将 TCP 坐标变换到 Link7。失败时保留旧标定，成功后关闭窗口或按 `Ctrl+C` 退出。[ROS 2 遥操说明](ros2/README.md#13-标定与启动)
@@ -611,7 +614,8 @@ Rerun 的 `TCP (Final)` 为写入的位姿。核对抓取中心、轴向和终�
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
-| `--teleop-config` | 指定含腕相机配置和标定输出路径的遥操参数 | 输入 YAML 文件 | 默认 `ros2/src/umi_teleop/config/teleop.yaml` |
+| `--teleop-config` | 指定标定输出路径及默认标签文件所在的遥操配置 | 输入 YAML 文件 | 默认 `ros2/src/umi_teleop/config/teleop.yaml` |
+| `--record-config` | 指定腕相机采集参数及标定输入路径 | 输入 YAML 文件 | 默认 `ros2/src/umi_record/config/record.yaml`，相对路径以配置文件所在目录为准 |
 | `--input` | 使用腕相机录制文件离线求解 | 输入文件或目录 | 省略时实时采集。支持 OpenCV 可读取的视频、`.mcap` 文件或直接包含 `.mcap` 文件的 rosbag2 目录 |
 | `--image-topic` | 选择 MCAP 中的压缩图像话题 | 输入话题名 | 默认 `/usb_camera/image_raw/compressed`，仅用于 MCAP 输入，消息类型为 `sensor_msgs/msg/CompressedImage` |
 | `--duration` | 设置实时采集时长 | 输入值（秒） | 默认 `5.0`，支持有限正数 |
@@ -627,6 +631,7 @@ Rerun 的 `TCP (Final)` 为写入的位姿。核对抓取中心、轴向和终�
 ```bash
 # 从腕相机录包离线求解
 uv run handumi calibrate robot-tcp \
+  --record-config ros2/src/umi_record/config/record.local.yaml \
   --input /path/to/wrist.mcap
 ```
 
