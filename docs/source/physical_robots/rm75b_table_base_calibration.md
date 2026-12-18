@@ -92,4 +92,4 @@ T_table_tagk_ref  = T_table_M @ T_M_tagk
 
 - 实验记录保留 `T_table_base`、原始采集数据、使用的外参和验证误差。将桌面下的示教目标换到控制器 base 时，使用 `T_base_tcp = inv(T_table_base) @ T_table_tcp`，其中 TCP 位姿按项目的示教与部署工具约定解释。
 - RM75B 模型根 `base_link` 与 SDK 原生 base 重合，部署字段 `calibration.robot_from_table` 直接保存 `inv(T_table_base)`。RM75B 模型的末端链接是 `Link7` 法兰。
-- `solve` 生成 `candidate.yaml`，记录实验室标识、米制位置和 xyzw 四元数，标记为 `verified: false`。核对独立腕部验收报告后，按仓库根目录 README 第 2.8.7 节运行 `publish`。通过后部署文件标记为 `verified: true`，默认保存在 `configs/calibration/table/local/rm75b.yaml`，由回放通过本机 rig 查找。
+- `solve` 生成 `candidate.yaml`，记录实验室标识、米制位置和 xyzw 四元数，标记为 `verified: false`。核对独立腕部验收报告后，按仓库根目录 README 第 2.8.8 节运行 `publish`。通过后部署文件标记为 `verified: true`，默认保存在 `configs/calibration/table/local/rm75b.yaml`，由回放通过本机 rig 查找。
