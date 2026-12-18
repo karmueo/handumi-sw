@@ -113,7 +113,7 @@ WorkerBridge::~WorkerBridge()
   }
 }
 
-bool WorkerBridge::enqueue(Json::Value header, const Jpeg & jpeg)
+bool WorkerBridge::enqueue(Json::Value header, const Jpeg & jpeg, const Jpeg & workspace_jpeg)
 {
   if (closed_) {
     return false;
@@ -132,12 +132,17 @@ bool WorkerBridge::enqueue(Json::Value header, const Jpeg & jpeg)
     header["jpeg_size"] = Json::UInt64(jpeg ? jpeg->size() : 0);
     packet.jpeg = jpeg;
   }
-  if (packet.preview &&
-    std::any_of(pending_.begin(), pending_.end(), [](const Packet & queued) {
-      return queued.preview;
-    }))
-  {
-    return false;
+  if (packet.preview) {
+    // 两张预览图一起入队或丢弃，避免其中一路长期抢占唯一的预览名额。
+    if ((workspace_jpeg && workspace_jpeg->size() > kMaxJpegBytes) ||
+      std::any_of(pending_.begin(), pending_.end(), [](const Packet & queued) {
+        return queued.preview;
+      }))
+    {
+      return false;
+    }
+    header["workspace_jpeg_size"] = Json::UInt64(workspace_jpeg ? workspace_jpeg->size() : 0);
+    packet.workspace_jpeg = workspace_jpeg;
   }
   Json::StreamWriterBuilder writer;  // JSON 头部按单行编码。
   writer["indentation"] = "";
@@ -177,8 +182,15 @@ void WorkerBridge::send_pending()
       data = packet.header.data() + packet.sent;
       remaining = packet.header.size() - packet.sent;
     } else {
-      data = reinterpret_cast<const char *>(packet.jpeg->data()) + (packet.sent - packet.header.size());
-      remaining = packet.size() - packet.sent;
+      const auto offset = packet.sent - packet.header.size();  // 正文内已发送的字节数。
+      const auto first_size = packet.jpeg ? packet.jpeg->size() : 0;  // 腕相机断流时可为零。
+      if (offset < first_size) {
+        data = reinterpret_cast<const char *>(packet.jpeg->data()) + offset;
+        remaining = first_size - offset;
+      } else {
+        data = reinterpret_cast<const char *>(packet.workspace_jpeg->data()) + (offset - first_size);
+        remaining = packet.size() - packet.sent;
+      }
     }
     const auto count = write(fd_, data, std::min(budget, remaining));
     if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {

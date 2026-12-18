@@ -165,11 +165,19 @@ def test_record_config_precedence(tmp_path: Path) -> None:
     reason="需要已加载的 ROS 录制包和本机 DDS loopback",
 )
 def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
-    """测量腕部预览节拍，并验证手持相机断流、过期和恢复时的独立状态。"""
+    """验证两路预览限帧和独立恢复，同时检查双路原始视频的帧率、尺寸和 JPEG 字节。"""
+    import av
     import cv2
 
     jpeg_path = tmp_path / "wrist.jpg"
     assert cv2.imwrite(str(jpeg_path), np.full((64, 64, 3), 80, np.uint8))
+    fixed_path = tmp_path / "fixed.jpg"
+    assert cv2.imwrite(str(fixed_path), np.full((96, 160, 3), 150, np.uint8))
+    (tmp_path / "workspace").touch()
+    manifest = tmp_path / "usb_cameras.yaml"
+    manifest.write_text(yaml.safe_dump({"cameras": {
+        name: {"video_device": f"/dev/v4l/by-path/{name}-video-index0"} for name in ("wrist", "fixed")
+    }}))
     python = tmp_path / "probe-python"
     python.write_text(
         f"#!{sys.executable}\n" + dedent('''\
@@ -189,12 +197,14 @@ def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
                 """让相机在写入进程发出就绪消息前有时间开始发布。"""
                 time.sleep(1)
 
-            def update(self, header: dict, jpeg: bytes, _saved: int) -> None:
-                """保存消息到达时刻（ns）及图像有无，并报告手持相机状态。"""
+            def update(self, header: dict, wrist: bytes, fixed: bytes) -> None:
+                """记录两路图像到达时刻（ns），检查 IPC 分段并报告独立的相机状态。"""
+                assert not wrist or wrist == Path("wrist.jpg").read_bytes()
+                assert not fixed or fixed == Path("fixed.jpg").read_bytes()
                 with Path("preview.log").open("a", encoding="ascii") as stream:
-                    print(time.monotonic_ns(), int(bool(jpeg)), file=stream)
-                if jpeg:
-                    print("PREVIEW_IMAGE", header.get("umi_camera_ok"), flush=True)
+                    print(time.monotonic_ns(), int(bool(wrist)), int(bool(fixed)), file=stream)
+                if wrist or fixed:
+                    print("PREVIEW_IMAGE", header.get("umi_camera_ok"), bool(wrist), bool(fixed), flush=True)
                 elif Path("camera_stopped").exists():
                     print("PREVIEW_CLEARED", flush=True)
 
@@ -219,7 +229,8 @@ def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
         "/usr/bin/python3", "-u", str(Path(__file__).with_name("mock_robot.py")),
         str(jpeg_path), "--reliable",
     ]
-    record_command = ["ros2", "run", "umi_record", "record", "--handumi-python", str(python)]
+    record_command = ["ros2", "run", "umi_record", "record", "--handumi-python", str(python),
+                      "--cameras-config", str(manifest), "--output-dir", str(tmp_path / "raw")]
     with contextlib.ExitStack() as processes:
         mock = processes.enter_context(subprocess.Popen(
             mock_command, cwd=tmp_path, env=env, stdout=subprocess.DEVNULL,
@@ -234,7 +245,7 @@ def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
         assert record.stdout is not None and record.stdin is not None
         pause = tmp_path / "pause_umi_camera"
         stale = tmp_path / "stale_umi_camera"
-        _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE True")
+        _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE True True True")
         pause.touch()
         _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE False")
         pause.unlink()
@@ -242,8 +253,19 @@ def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
         stale.touch()
         _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE False")
         stale.unlink()
-        _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE True")
+        for marker, expected in (("pause_workspace", "True False"), ("pause_wrist", "False True")):
+            missing = tmp_path / marker
+            missing.touch()
+            _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE True " + expected)
+            missing.unlink()
+            _wait_for_text(record.stdout.fileno(), record, "PREVIEW_IMAGE True True True")
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(record.stdout.fileno(), record, "腕相机和固定相机双路录制")
         time.sleep(1)
+        record.stdin.write(b" ")
+        record.stdin.flush()
+        _wait_for_text(record.stdout.fileno(), record, "已保存，累计 1 个回合")
         _stop(mock)
         (tmp_path / "camera_stopped").touch()
         _wait_for_text(record.stdout.fileno(), record, "PREVIEW_CLEARED")
@@ -252,11 +274,20 @@ def test_record_limits_camera_preview_before_renderer(tmp_path: Path) -> None:
         assert record.wait(timeout=15) == 0
 
     samples = [line.split() for line in (tmp_path / "preview.log").read_text().splitlines()]
-    frames = [int(stamp) for stamp, has_jpeg in samples if has_jpeg == "1"]
-    assert len(frames) >= 8
-    # 按持续到达率区分 10 Hz 和旧的 30 Hz，允许 DDS 和 IPC 唤醒抖动。
-    assert (len(frames) - 1) * 1e9 / (frames[-1] - frames[0]) <= 12
-    assert samples[-1][1] == "0"
+    assert samples[-1][1:] == ["0", "0"]
+    episode = tmp_path / "raw/episodes/000000"
+    for column, filename, source, size in (
+        (1, "right_wrist.avi", jpeg_path, (64, 64)), (2, "workspace.avi", fixed_path, (160, 96)),
+    ):
+        frames = [int(row[0]) for row in samples if row[column] == "1"]
+        assert len(frames) >= 8
+        # 按持续到达率区分 10 Hz 和 30 Hz，允许 DDS 和 IPC 唤醒抖动。
+        assert (len(frames) - 1) * 1e9 / (frames[-1] - frames[0]) <= 12
+        with av.open(str(episode / filename)) as video:
+            stream = video.streams.video[0]
+            assert (stream.width, stream.height) == size and stream.average_rate == 30
+            packets = [bytes(packet) for packet in video.demux(stream) if packet.size]
+            assert len(packets) >= 25 and set(packets) == {source.read_bytes()}
 
 
 @pytest.mark.skipif(

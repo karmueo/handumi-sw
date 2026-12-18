@@ -532,6 +532,7 @@ private:
     rclcpp::Subscription<Timing>::SharedPtr subscription;  ///< 可靠接收取戳异常和有效状态。
     std::deque<Timestamp> stamps;  ///< 尚未收到 JPEG 的状态，驱动可能丢弃旧图像。
     std::deque<PendingImage> images;  ///< 先于取戳状态到达的 JPEG。
+    WorkerBridge::Jpeg preview;  ///< 本路最近一帧有效的原始 JPEG，仅供低帧率预览取样。
     Timestamp last_status{0};  ///< 最近有效状态的 ROS 纳秒时间。
     uint8_t source{Timing::SOURCE_UNKNOWN};  ///< 本路当前使用的 SOE 或 EOF。
     std::string problem;  ///< 尚未恢复的取戳故障，供开录诊断使用。
@@ -771,10 +772,10 @@ private:
     camera.last_status = 0;
     camera.source = Timing::SOURCE_UNKNOWN;
     camera.problem = reason;
+    camera.preview.reset();
     const bool wrist = &camera == &wrist_;  // 腕相机是所有回合必需的主采样源。
     if (wrist) {
       image_rx_ = {};
-      preview_image_.reset();
     } else {
       workspace_rx_ = {};
     }
@@ -905,6 +906,9 @@ private:
     }
     workspace_rx_ = frame.arrival;
     workspace_stamp_ = frame.stamp;
+    if (preview_) {
+      workspace_.preview = WorkerBridge::Jpeg(frame.image, &bytes);
+    }
     if (!active || !episode_open()) {
       return;
     }
@@ -934,7 +938,7 @@ private:
     image_rx_ = frame.arrival;
     image_stamp_ = frame.stamp;
     if (preview_) {
-      preview_image_ = frame.image;
+      wrist_.preview = WorkerBridge::Jpeg(frame.image, &bytes);
     }
     if (phase_ == Phase::Saving && !active && !after_save_stamp_) {
       after_save_stamp_ = frame.stamp;
@@ -1208,7 +1212,7 @@ private:
     return header;
   }
 
-  /** @brief 最多每 100 ms 投递一次最新预览，腕相机断流时继续发送手持相机状态和 TCP。 */
+  /** @brief 每 100 ms 独立取样两路最新有效图像，超时只清空对应视角，TCP 继续更新。 */
   void send_preview()
   {
     // 写盘进程完成初始化后才接收消息，避免它启动时集中处理旧预览帧。
@@ -1220,22 +1224,15 @@ private:
       return;
     }
     const auto time_ns = now().nanoseconds();  // 预览数据源使用同一台机器的 ROS 时钟。
-    if (preview_image_ && !wrist_fresh(time_ns)) {
-      preview_image_.reset();
+    if (!wrist_fresh(time_ns)) {
+      wrist_.preview.reset();
     }
-    if (!preview_image_ && time < next_status_preview_) {
-      return;
+    if (!workspace_fresh(time_ns)) {
+      workspace_.preview.reset();
     }
-    auto header = status_header(time_ns);  // 只向启用预览的写盘进程发送状态。
-    const auto jpeg = preview_image_ ?
-      WorkerBridge::Jpeg(preview_image_, &preview_image_->data) : WorkerBridge::Jpeg{};  // 共享原图。
-    const bool queued = bridge_.enqueue(std::move(header), jpeg);  // 背压时本次预览可跳过。
-    const auto attempted = Steady::now();  // 本次入队尝试结束的单调时刻。
-    next_preview_ = attempted + 100ms;  // 以实际尝试时间为基准，避免停顿后补发。
-    if (queued && jpeg) {
-      preview_image_.reset();
-      next_status_preview_ = attempted + source_timeout_;
-    }
+    // 仅共享图像缓冲区，背压时跳过预览，不改变两路原始帧的入队节拍。
+    bridge_.enqueue(status_header(time_ns), wrist_.preview, workspace_.preview);
+    next_preview_ = Steady::now() + 100ms;
   }
 
   /** @brief 处理 Python 回复，区分启动、回合错误和连接退出。 */
@@ -1834,7 +1831,6 @@ private:
   FrameClock camera_clock_;  ///< 当前回合使用的 30 FPS 时间轴检查。
   std::optional<Timestamp> after_save_stamp_;  ///< 保存后首张图的时间戳（ns），只用于判断节拍。
   Image::ConstSharedPtr previous_image_;  ///< 同一回合上一次已对齐的真实图像，仅供孤立缺帧复用。
-  Image::ConstSharedPtr preview_image_;  ///< 尚未成功投递的最新预览图像。
   Status::ConstSharedPtr status_;  ///< 最新遥操状态。
   rclcpp::Subscription<Header>::SharedPtr umi_camera_sub_;  ///< 手持相机帧时间订阅。
   Timestamp umi_camera_stamp_{0};  ///< 手持相机最近解码帧的 ROS 采集时间，单位 ns。
@@ -1858,7 +1854,6 @@ private:
   Steady::time_point command_rx_{};  ///< 最新有效目标消息的本机接收时间。
   Steady::time_point status_rx_{};  ///< 最新遥操状态接收时间。
   Steady::time_point next_preview_{};  ///< 本机下一次可尝试投递预览的单调时刻。
-  Steady::time_point next_status_preview_{};  ///< 图像投递后最早可发送无图状态的单调时刻。
   Steady::time_point next_heartbeat_{};  ///< 本机下一次操作员心跳发送时间。
   Steady::time_point request_after_{};  ///< 服务请求的最早发送时间。
   Steady::time_point request_deadline_{};  ///< 在途服务调用截止时间。

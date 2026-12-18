@@ -1,4 +1,4 @@
-"""以独立进程显示腕部画面与 TCP 坐标，不阻塞原始回合写盘。"""
+"""以独立进程显示腕部和固定相机画面与 TCP 坐标，不阻塞原始回合写盘。"""
 
 from __future__ import annotations
 
@@ -17,35 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from handumi.visualize.rerun_viewer import ManagedRerunViewer
-
-
-def _status_markdown(header: dict, saved: int, camera_ok: bool) -> str:
-    """显示已保存回合、采集时长、电量和设备状态，分别判断手持与末端相机。"""
-    from handumi.tracking.battery import TrackerBatteryStatus, format_battery_status_markdown
-
-    battery = TrackerBatteryStatus(
-        percent=header.get("battery_percent"), charging=header.get("charging"),
-    )
-    duration = header.get("elapsed_s")
-    phase, _, detail = header.get("status", "等待状态").partition(" · ")
-    progress = f"{phase}　·　已保存 {saved} 个 Episode"
-    if duration is not None:
-        progress += f"　·　{duration:.1f} s"
-    tracking = "追踪正常" if header.get("tracker") is not None else "等待定位"
-    wrist_camera = "正常" if camera_ok else "等待画面"
-    umi_camera = "等待画面"
-    if "umi_camera_ok" in header:
-        umi_camera = "正常" if header["umi_camera_ok"] else "画面超时"
-    arm = "正常" if header.get("actual_tcp") is not None else "等待反馈"
-    gripper = "正常" if header.get("gripper_ok") else "等待反馈"
-    lines = [
-        progress,
-        f"Vive Tracker　{tracking}　·　电量 {format_battery_status_markdown(battery)}",
-        f"UMI 相机 {umi_camera}　·　末端相机 {wrist_camera}",
-        f"机械臂 {arm}　·　夹爪 {gripper}",
-        detail,
-    ]
-    return "\n\n".join(f"# {line}" for line in lines if line)
 
 
 def _axes(
@@ -114,7 +85,7 @@ def _maximize_viewer(pid: int | None) -> None:
 
 
 def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
-    """以较低 CPU 调度优先级显示末端相机、采集状态和两组 TCP。"""
+    """以较低 CPU 调度优先级显示末端相机、固定相机和两组 TCP。"""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # 降低预览子进程的优先级，随后启动的 Viewer 会继承该设置。
     with suppress(OSError):
@@ -138,8 +109,7 @@ def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
                     rrb.Horizontal(
                         rrb.Vertical(
                             rrb.Spatial2DView(origin="/wrist", name="机械臂末端相机"),
-                            rrb.TextDocumentView(origin="/status", name="数采状态"),
-                            row_shares=[3, 2],
+                            rrb.Spatial2DView(origin="/fixed", name="固定相机"),
                         ),
                         rrb.Vertical(
                             rrb.Spatial3DView(
@@ -169,33 +139,31 @@ def _run_preview(updates: Any, stop: Any, parent_pid: int) -> None:
 def _render_updates(
     viewer: ManagedRerunViewer, updates: Any, stop: Any, parent_pid: int
 ) -> None:
-    """实时显示腕部画面和采集状态，并按时间轴记录 TCP 位姿。"""
+    """在同一预览时间轴上记录两路低分辨率画面、断流清屏事件和 TCP 位姿。"""
     import cv2
     import numpy as np
 
     visible_poses: set[str] = set()
     distances = {"umi": 0.0, "robot": 0.0}
-    wrist_visible = False
+    visible_cameras: set[str] = set()
     while not stop.is_set() and os.getppid() == parent_pid:
         try:
-            header, jpeg, saved_episodes = updates.get(timeout=0.1)
+            header, wrist, fixed = updates.get(timeout=0.1)
         except Empty:
             continue
         viewer.set_time("preview", duration=time.monotonic())
-        # 解码时将预览宽高降至四分之一，减少送往 Viewer 的未压缩像素。
-        frame = None
-        if jpeg:
-            with suppress(cv2.error):
-                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_4)
-        # 静态组件用最新值覆盖上一帧，暂停或拖动时间轴时也能监看实时画面。
-        if frame is not None:
-            viewer.log("wrist", viewer.Image(frame, color_model="BGR"), static=True)
-            wrist_visible = True
-        elif wrist_visible:
-            viewer.log("wrist", viewer.Clear(recursive=False), static=True)
-            wrist_visible = False
-        summary = _status_markdown(header, saved_episodes, frame is not None)
-        viewer.log("status", viewer.TextDocument(summary, media_type="text/markdown"), static=True)
+        # 图像和清屏都随时间变化，避免 gRPC 代理把每帧当作需保留的静态数据。
+        for path, jpeg in (("wrist", wrist), ("fixed", fixed)):
+            frame = None
+            if jpeg:
+                with suppress(cv2.error):
+                    frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_4)
+            if frame is not None:
+                viewer.log(path, viewer.Image(frame, color_model="BGR"))
+                visible_cameras.add(path)
+            elif path in visible_cameras:
+                viewer.log(path, viewer.Clear(recursive=False))
+                visible_cameras.remove(path)
         for key, path, label, color, length in _POSES:
             pose = header.get(key)
             if pose is None:
@@ -228,12 +196,12 @@ class RecordPreview:
         )
         self._process.start()
 
-    def update(self, header: dict, jpeg: bytes, saved_episodes: int) -> None:
-        """提交本次预览状态及可选 JPEG，绘制较慢时不等待。"""
+    def update(self, header: dict, wrist: bytes, fixed: bytes) -> None:
+        """提交位姿与两路可选 JPEG，空字节串表示对应画面不可用，绘制较慢时不等待。"""
         if not self._process.is_alive():
             return
         with suppress(Full):
-            self._updates.put_nowait((header, jpeg, saved_episodes))
+            self._updates.put_nowait((header, wrist, fixed))
 
     def close(self) -> None:
         """关闭预览进程，并对停止等待设置上限。"""

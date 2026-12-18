@@ -1,5 +1,7 @@
 """无窗口验证 ROS 录制预览使用的 Rerun 蓝图和数据类型。"""
 
+import io
+import json
 import os
 import runpy
 import signal
@@ -18,35 +20,6 @@ from handumi.visualize import rerun_viewer
 
 
 PREVIEW = Path(__file__).resolve().parents[2] / "ros2/src/umi_record/scripts/record_preview.py"
-
-
-def test_status_shows_valid_battery_and_saved_episodes() -> None:
-    """区分未知、低电和充电，显示已落盘计数与当前回合时长。"""
-    status = runpy.run_path(str(PREVIEW))["_status_markdown"]
-    header = {"status": "录制中 · 遥操已接合", "elapsed_s": 12.34}
-    waiting = status(header, 7, False)
-    assert "# 录制中" in waiting and "已保存 7 个 Episode" in waiting
-    assert "12.3 s" in waiting and "遥操已接合" in waiting
-    assert "等待上报" in waiting and "等待定位" in waiting and "等待画面" in waiting
-    header.update(battery_percent=9, tracker=[0] * 7, charging=False)
-    assert "低电量报警" in status(header, 7, True)
-    header["charging"] = True
-    charging = status(header, 7, True)
-    assert "9%（充电中）" in charging and "低电量报警" not in charging
-    assert "追踪正常" in charging
-
-
-def test_umi_camera_status_is_independent_of_wrist_and_gripper() -> None:
-    """手持相机等待首帧、出图、超时和恢复均独立于腕相机和夹爪反馈。"""
-    status = runpy.run_path(str(PREVIEW))["_status_markdown"]
-    assert "UMI 相机 等待画面" in status({}, 0, True)
-    streaming = status({"umi_camera_ok": True}, 0, False)
-    assert "UMI 相机 正常" in streaming and "末端相机 等待画面" in streaming
-    assert "夹爪 等待反馈" in streaming
-    timeout = status({"umi_camera_ok": False, "gripper_ok": True}, 0, True)
-    assert "UMI 相机 画面超时" in timeout and "末端相机 正常" in timeout
-    assert "夹爪 正常" in timeout
-    assert "UMI 相机 正常" in status({"umi_camera_ok": True}, 0, True)
 
 
 @pytest.mark.parametrize(
@@ -91,9 +64,23 @@ def test_preview_forwards_camera_frames_without_second_throttle() -> None:
     preview._process = Mock()
     preview._updates = Queue(maxsize=1)
     for index in range(10):
-        preview.update({"index": index}, b"jpeg", 0)
-        preview.update({}, b"overflow", 0)
-        assert preview._updates.get_nowait() == ({"index": index}, b"jpeg", 0)
+        preview.update({"index": index}, b"jpeg", b"fixed")
+        preview.update({}, b"overflow", b"")
+        assert preview._updates.get_nowait() == ({"index": index}, b"jpeg", b"fixed")
+
+
+@pytest.mark.parametrize(("size", "error"), [
+    (-1, ValueError), (True, ValueError), (8 * 1024 * 1024 + 1, ValueError), (6, EOFError),
+])
+def test_invalid_fixed_preview_payload(
+    monkeypatch: pytest.MonkeyPatch, size: int | bool, error: type[Exception],
+) -> None:
+    """固定视角的长度越界或数据截断时拒收整个预览包，避免后续写盘指令错位。"""
+    monkeypatch.syspath_prepend(str(PREVIEW.parent))
+    read = runpy.run_path(str(PREVIEW.with_name("record_worker.py")))["_read_message"]
+    header = {"kind": "preview", "jpeg_size": 5, "workspace_jpeg_size": size}
+    with pytest.raises(error):
+        read(io.BytesIO(json.dumps(header).encode() + b"\nwristfixed"))
 
 
 def test_maximize_only_managed_viewer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,27 +115,37 @@ def test_maximize_matches_exact_window_pid(monkeypatch: pytest.MonkeyPatch) -> N
     window.return_value.maximize.assert_called_once_with()
 
 
-def test_preview_writes_wrist_and_tcp_to_rerun(
+def test_preview_writes_both_cameras_and_tcp_to_rerun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """验证画面和状态独立于时间轴，并覆盖断流、坏帧和恢复。"""
+    """验证两路图像与清屏事件随时间轴更新，只有固定场景元素使用静态缓存。"""
     import rerun as rr
+    import rerun.blueprint as rrb
 
     preview = runpy.run_path(str(PREVIEW))
     logged = set()
-    wrist_updates = []
-    status_updates = []
+    static_paths = []
+    cameras = {"wrist": [], "fixed": []}
     original_log = rerun_viewer.ManagedRerunViewer.log
+    blueprints = []
+    original_send = rerun_viewer.ManagedRerunViewer.send_blueprint
+
+    def send_blueprint(viewer, blueprint):
+        """记录实际发送的视图布局，并继续通过 Rerun SDK 校验。"""
+        blueprints.append(blueprint)
+        return original_send(viewer, blueprint)
+
+    monkeypatch.setattr(rerun_viewer.ManagedRerunViewer, "send_blueprint", send_blueprint)
     nice = Mock(side_effect=PermissionError("无法调整调度优先级"))
     monkeypatch.setattr(os, "nice", nice)
 
     def log(viewer, path, *args, **kwargs):
         """记录实体路径，同时使用真实 SDK 序列化全部数据。"""
         logged.add(path)
-        if path == "wrist":
-            wrist_updates.append((args[0], kwargs.get("static", False)))
-        elif path == "status":
-            status_updates.append((args[0].text.as_arrow_array()[0].as_py(), kwargs.get("static", False)))
+        if kwargs.get("static"):
+            static_paths.append(path)
+        if path in cameras:
+            cameras[path].append(args[0])
         return original_log(viewer, path, *args, **kwargs)
 
     monkeypatch.setattr(rerun_viewer.ManagedRerunViewer, "log", log)
@@ -178,16 +175,18 @@ def test_preview_writes_wrist_and_tcp_to_rerun(
     samples = Updates()
     pose = [0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 1.0]
     header = {
-        "status": "录制中", "tracker": pose, "umi_tcp": pose, "target_tcp": pose, "actual_tcp": pose,
+        "tracker": pose, "umi_tcp": pose, "target_tcp": pose, "actual_tcp": pose,
     }
     colors = [(10, 40, 200), (180, 50, 20)]
     frames = []
-    for color in colors:
-        ok, jpeg = cv2.imencode(".jpg", np.full((32, 64, 3), color, dtype=np.uint8))
+    for color, size in zip(colors, [(32, 64, 3), (48, 80, 3)], strict=True):
+        ok, jpeg = cv2.imencode(".jpg", np.full(size, color, dtype=np.uint8))
         assert ok
         frames.append(jpeg.tobytes())
-    for data in [*frames, b"", frames[0], b"\xff\xd8broken", frames[1]]:
-        samples.put((header, data, 2))
+    wrist, fixed = frames
+    broken = b"invalid JPEG"
+    for pair in [(wrist, fixed), (wrist, b""), (b"", fixed), (broken, fixed), (wrist, broken), (wrist, fixed)]:
+        samples.put((header, *pair))
 
     previous_sigint = signal.getsignal(signal.SIGINT)
     try:
@@ -198,16 +197,24 @@ def test_preview_writes_wrist_and_tcp_to_rerun(
     nice.assert_called_once_with(10)
     assert "Rerun 预览不可用" not in capsys.readouterr().err
     assert recording.stat().st_size > 1024
-    assert all(static for _, static in wrist_updates)
-    assert all(static for _, static in status_updates)
-    wrist = [item for item, _ in wrist_updates]
-    statuses = [status for status, _ in status_updates]
-    assert [type(item) for item in wrist] == [rr.Image, rr.Image, rr.Clear, rr.Image, rr.Clear, rr.Image]
-    assert ["末端相机 正常" in status for status in statuses] == [True, True, False, True, False, True]
-    for frame, color in zip(wrist[:2], colors, strict=True):
-        pixels = np.array(frame.buffer.as_arrow_array()[0].as_py()).reshape(8, 16, 3)
-        np.testing.assert_allclose(pixels[0, 0], color, atol=3)
+    left, right = blueprints[0].root_container.contents
+    assert [(view.origin, view.name) for view in left.contents] == [
+        ("/wrist", "机械臂末端相机"), ("/fixed", "固定相机"),
+    ]
+    assert all(isinstance(view, rrb.Spatial2DView) for view in left.contents)
+    assert [view.origin for view in right.contents] == ["/umi", "/robot"]
+    assert "status" not in logged
+    assert sorted(static_paths) == sorted(
+        root + suffix for root in ("umi", "robot") for suffix in ("", "/reference/axes", "/reference/origin", "/eye")
+    )
+    assert [type(item) for item in cameras["wrist"]] == [rr.Image, rr.Image, rr.Clear, rr.Image, rr.Image]
+    assert [type(item) for item in cameras["fixed"]] == [rr.Image, rr.Clear, rr.Image, rr.Image, rr.Clear, rr.Image]
+    for name, color, size in zip(cameras, colors, [(8, 16, 3), (12, 20, 3)], strict=True):
+        for frame in cameras[name]:
+            if isinstance(frame, rr.Image):
+                pixels = np.array(frame.buffer.as_arrow_array()[0].as_py()).reshape(size)
+                np.testing.assert_allclose(pixels[0, 0], color, atol=3)
     assert {
-        "wrist", "status", "umi/reference/axes", "umi/tracker/axes", "umi/tcp/axes",
+        "wrist", "fixed", "umi/reference/axes", "umi/tracker/axes", "umi/tcp/axes",
         "robot/reference/axes", "robot/actual/axes", "robot/target/axes", "umi/eye", "robot/eye",
     } <= logged

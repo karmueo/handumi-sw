@@ -30,6 +30,7 @@ class MockRobot(Node):
         """启动 30 Hz 录制相机、手持相机帧时间和独立的遥操反馈时钟。"""
         super().__init__("handumi_mock_robot")
         self.jpeg = jpeg
+        self.fixed_jpeg = Path("fixed.jpg").read_bytes() if Path("fixed.jpg").exists() else jpeg
         self.frame = 0
         self.enabled = False
         self.engagement_id = 0
@@ -271,7 +272,7 @@ class MockRobot(Node):
                 stamp.sec -= 1
             self._publish_camera("workspace", CompressedImage(
                 header=Header(stamp=stamp), format="jpeg",
-                data=b"bad" if Path("bad_workspace").exists() else self.jpeg,
+                data=b"bad" if Path("bad_workspace").exists() else self.fixed_jpeg,
             ))
         if Path("skip_frame").exists():
             Path("skip_frame").unlink()

@@ -40,9 +40,10 @@ public:
    * @brief 排队发送一条控制、录制或预览消息，不等待子进程。
    * @param header JSON 行头部。
    * @param jpeg 头部之后发送的原始 JPEG，无图时为空。
+   * @param workspace_jpeg 仅双视角预览使用，跟在腕相机数据后，可独立为空。
    * @return 是否入队；预览可跳过，录制帧未入队时必须丢弃回合。
    */
-  bool enqueue(Json::Value header, const Jpeg & jpeg = {});
+  bool enqueue(Json::Value header, const Jpeg & jpeg = {}, const Jpeg & workspace_jpeg = {});
 
   /**
    * @brief 丢掉尚未发送的回合帧，继续发送已开始的消息以保持协议对齐。
@@ -64,13 +65,18 @@ private:
   {
     std::string header;  ///< 带换行分隔符的 JSON 头。
     Jpeg jpeg;  ///< 正文中的图片，可为空。
+    Jpeg workspace_jpeg;  ///< 预览包中可选的固定视角原图，与录制队列共享缓冲区。
     std::size_t sent{0};  ///< 已发送头和正文的总字节数。
     bool preview{false};  ///< 是否允许在队列满时丢掉此包。
     bool frame{false};  ///< 是否为回合数据包。
     std::uint64_t episode{0};  ///< 数据包所属的回合请求编号。
 
     /** @brief 返回头和正文占用的总字节数。 */
-    std::size_t size() const {return header.size() + (jpeg ? jpeg->size() : 0);}
+    std::size_t size() const
+    {
+      return header.size() + (jpeg ? jpeg->size() : 0) +
+             (workspace_jpeg ? workspace_jpeg->size() : 0);
+    }
   };
 
   /** @brief 在非阻塞 socket 上发送队列中已经就绪的数据。 */

@@ -21,8 +21,8 @@ _FRAME_KINDS = {"frame", "workspace_frame"}
 _MAX_JPEG_BYTES = 8 * 1024 * 1024
 
 
-def _read_message(stream: BinaryIO) -> tuple[dict, bytes] | None:
-    """读取受限大小的 JSON 行及随后的原始 JPEG 字节。"""
+def _read_message(stream: BinaryIO) -> tuple[dict, bytes, bytes] | None:
+    """读取消息头、主 JPEG 和仅预览携带的固定视角 JPEG，缺失的图像返回空字节串。"""
     line = stream.readline(_MAX_HEADER_BYTES + 1)
     if not line:
         return None
@@ -33,14 +33,20 @@ def _read_message(stream: BinaryIO) -> tuple[dict, bytes] | None:
         raise ValueError("IPC 消息缺少 kind")
     kind = header["kind"]
     if kind not in _FRAME_KINDS and kind != "preview":
-        return header, b""
-    size = header.get("jpeg_size")
+        return header, b"", b""
+    jpeg = _read_jpeg(stream, header.get("jpeg_size"))
+    workspace = _read_jpeg(stream, header.get("workspace_jpeg_size")) if kind == "preview" else b""
+    return header, jpeg, workspace
+
+
+def _read_jpeg(stream: BinaryIO, size: object) -> bytes:
+    """按声明的字节数读取单张 JPEG，逐路检查长度和连接中断。"""
     if type(size) is not int or not 0 <= size <= _MAX_JPEG_BYTES:
         raise ValueError("IPC 消息的 JPEG 大小无效")
     jpeg = stream.read(size)
     if len(jpeg) != size:
         raise EOFError("IPC 连接在 JPEG 消息传输中断开")
-    return header, jpeg
+    return jpeg
 
 
 def _reply(channel: BinaryIO, kind: str, **fields: str | int) -> None:
@@ -58,11 +64,11 @@ def _handle_messages(
     try:
         _reply(channel, "ready", saved_episodes=dataset.saved_episodes)
         while (message := _read_message(stream)) is not None:
-            header, jpeg = message
+            header, jpeg, workspace = message
             kind = header["kind"]
             if kind == "preview":
                 if preview is not None:
-                    preview.update(header, jpeg, dataset.saved_episodes)
+                    preview.update(header, jpeg, workspace)
                 continue
             if kind == "quit":
                 break
