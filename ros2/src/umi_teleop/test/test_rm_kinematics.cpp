@@ -2,6 +2,7 @@
  * @file test_rm_kinematics.cpp
  * @brief 使用本机 SDK 离线验证 RM75B 法兰正逆解及弧度接口。
  */
+#include "control.hpp"
 #include "hardware.hpp"
 
 #include <gtest/gtest.h>
@@ -56,11 +57,15 @@ MotionLimits rm_test_limits()
   return limits;
 }
 
-/** @brief 用离线 SDK 验证第四轴带动 TCP 快速移动时限速、同向和停手不补发。 */
-TEST(RmKinematics, ContinuousJointFourMotionDropsExcessWithoutFalseJump)
+/** @brief 使用相同的离线 RM75B 运动学输入验证两种控制周期。 */
+class RmControlPeriod : public testing::TestWithParam<ControlMode> {};
+
+/** @brief 验证第四轴带动 TCP 快速移动时限速、同向和停手不补发。 */
+TEST_P(RmControlPeriod, ContinuousJointFourMotionDropsExcessWithoutFalseJump)
 {
   Rm75Kinematics solver;  // 仅使用 SDK 离线运动学。
-  const auto limits = rm_test_limits();  // 模拟 50 Hz、1 rad/s 的遥操限制。
+  auto limits = rm_test_limits();  // 模拟两种模式下相同的单轴速度限制。
+  limits.command_period_ns = GetParam().period_ns();
   RelativeMotion controller(
     solver, limits, Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
   Joints input{0.21, -0.4, -0.31, 1.25, 0.2, 0.79, 0.53};  // 用正解构造手持输入。
@@ -76,7 +81,7 @@ TEST(RmKinematics, ContinuousJointFourMotionDropsExcessWithoutFalseJump)
     const auto command = controller.advance(
       next_hand, measured, {now, now, 0.2}, now);
     for (size_t i = 0; i < measured.size(); ++i) {
-      EXPECT_LE(std::abs(command.joint_rad[i] - measured[i]), 0.020001);
+      EXPECT_LE(std::abs(command.joint_rad[i] - measured[i]), limits.command_period_ns * 1e-9 + 1e-6);
     }
     const auto tcp = controller.actual_tcp(command.joint_rad);  // 以 SDK 正解检查指令位姿。
     EXPECT_TRUE(command.base_from_tcp.matrix().isApprox(tcp.matrix(), 1e-9));
@@ -93,6 +98,9 @@ TEST(RmKinematics, ContinuousJointFourMotionDropsExcessWithoutFalseJump)
     hand = next_hand;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(FollowModes, RmControlPeriod,
+  testing::Values(ControlMode::parse("low_50hz"), ControlMode::parse("high_100hz")));
 
 /** @brief 用 SDK 正解产生连续快转腕，验证首拍保持、后续七轴限速及停手不补发。 */
 TEST(RmKinematics, ConfirmedFastWristRotationFollowsWithJointBudget)

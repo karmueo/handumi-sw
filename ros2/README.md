@@ -209,6 +209,7 @@ uv run pytest \
 
 | 支持的参数／配置项 | 参数作用 | 输入/输出 | 默认值/支持的值 |
 | --- | --- | --- | --- |
+| `control_mode` | 选择 CANFD 跟随模式与周期 | 输入字符串 | 随附配置及缺省值均为 `low_50hz`（20 ms，低跟随），可选 `high_100hz`（10 ms，高跟随） |
 | `umi_calibration` | 载入手持端 `tracker_tcp`、相机与夹爪标定 | 输入 YAML | 必填，见 [Vive Tracker 到 TCP 标定](../README.md#25-vivetracker到tcp标定) |
 | `desk_frame` | 载入 Vive 三点桌面标定 | 输入 `desk.frame` | 必填，见 [桌面坐标系标定](../README.md#23-桌面坐标系标定) |
 | `robot_table_calibration` | 载入 `robot_from_table` 的旋转 | 输入 YAML | 必填，使用已核验的 [RM75B 桌面标定](../README.md#28-机械臂基坐标系到桌面坐标系的标定) |
@@ -230,6 +231,12 @@ uv run pytest \
 | `max_fk_position_m` | 限制正解位置误差 | 输入正有限浮点数 | 默认 0.003 m |
 | `max_fk_angle_rad` | 限制正解姿态误差 | 输入正有限浮点数 | 默认 0.03 rad |
 | `gripper_slew_per_s` | 限制归一化开度变化率 | 输入正有限浮点数 | 默认 2.0/s |
+
+**切换控制模式**。在 `teleop.yaml` 中用 `control_mode` 选择跟随模式。两种模式都向 `/rm_driver/movej_canfd_cmd` 发布标准关节指令，`high_100hz` 设置 `follow=true`，`low_50hz` 设置 `follow=false`。
+
+**高跟随平滑设置**。在驱动的 [rm_75_config.yaml](3rd_ros2/robot_control/src/rm_driver/config/rm_75_config.yaml) 的 `rm_driver.ros__parameters` 下设置 `trajectory_mode: 1` 启用曲线拟合，`radio` 为 0 至 100 的整数。系数越大，平滑效果越强，跟随滞后也会增加。使用同一驱动标准透传接口的其他高跟随程序也会使用这些设置。该驱动是独立仓库，重新导入后请核对这两个值。修改源码配置后重新构建对应包，或按第 3.2 节用 `arm_config` 和 `teleop_config` 指定各自的 YAML 绝对路径，再重启节点。
+
+**检查控制节拍**。接合期间每 5 秒及脱开时汇总回调间隔、执行耗时和 ROS 关节指令发布间隔，依次显示均值、最大值（均为 ms）、超周期次数和样本数。执行耗时超过一拍或间隔达到两拍时输出警告，统计本身不触发停机。[厂商透传协议](https://develop.realman-robotics.com/robot/json/motionConfig/)要求高跟随周期不超过 10 ms。ROS 发布统计无法确认控制器实际收包间隔。真机验收时需核对驱动发送节拍、抖动和停手后的残余运动。
 
 目标预览显示已下发关节指令对应的 TCP 位姿。受限时仅执行通过检查的部分，停手后保持。疑似定位跳变时机械臂和夹爪先保持，恢复跟随前可能重置手持锚点。异常持续 80 ms 会脱开。请在启动终端检查 Tracker 采样间隔和法兰验回误差。
 

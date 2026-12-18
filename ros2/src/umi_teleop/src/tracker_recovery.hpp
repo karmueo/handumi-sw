@@ -42,16 +42,23 @@ public:
     error_m_ = initial_angle_ = angle_ = 0;
     reason_ = "可信历史不足";
     if (size_ < 4) {return;}
-    const auto &anchor = history_.back();  // 最后可信的本体位姿。
-    const double span = anchor.time - history_.front().time;  // 可信历史跨度，s。
+    const auto &anchor = history_[size_ - 1];  // 最后可信的本体位姿。
+    // 优先沿用最近四个样本。100 Hz 下若跨度不足，向前补取独立样本。
+    size_t start = size_ - 4;  // 外推速度使用的历史起点。
+    while (start > 0 && anchor.time - history_[start].time < 0.030 - kTimeToleranceS) {--start;}
+    const double span = anchor.time - history_[start].time;  // 可信历史跨度，s。
     reason_ = "历史间隔或角速度超限";
-    if (span < 0.030 || span > 0.080 || sample.seq <= anchor.seq || sample.time <= anchor.time) {return;}
-    for (size_t i = 1; i < size_; ++i) {
+    if (span < 0.030 - kTimeToleranceS || span > 0.080 + kTimeToleranceS ||
+      sample.seq <= anchor.seq || sample.time <= anchor.time)
+    {
+      return;
+    }
+    for (size_t i = start + 1; i < size_; ++i) {
       const double dt = history_[i].time - history_[i-1].time;  // 设备间隔，s。
       if (dt <= 0 || history_[i].seq <= history_[i-1].seq ||
         angle(history_[i], history_[i-1]) > dt) {return;}
     }
-    velocity_ = (anchor.pose.translation() - history_.front().pose.translation()) / span;
+    velocity_ = (anchor.pose.translation() - history_[start].pose.translation()) / span;
     measure(sample);
     initial_angle_ = angle_;
     eligible_ = error_m_ <= 0.015 && angle_ >= 0.10 && angle_ <= 0.40;
@@ -64,7 +71,9 @@ public:
     if (!eligible_ || (sample.seq == last_.seq && sample.time == last_.time)) {return false;}
     const double previous_angle = angle_;  // 上个独立样本相对可信姿态的偏差，rad。
     measure(sample);
-    if (sample.seq <= last_.seq || sample.time <= last_.time || sample.time - last_.time > 0.040) {
+    if (sample.seq <= last_.seq || sample.time <= last_.time ||
+      sample.time - last_.time > 0.040 + kTimeToleranceS)
+    {
       reason_ = "样本时序异常";
     } else if (!local || error_m_ > 0.015) {
       reason_ = "局部步长或位置外推误差超限";
@@ -73,12 +82,13 @@ public:
     } else {
       last_ = sample;
       ++count_;
-      if (count_ < 3) {return false;}
-      if (sample.time - first_.time >= 0.040 && angle_ <= 0.18 && angle_ <= 0.70 * initial_angle_) {
-        reason_ = "连续三拍收敛";
+      // 三个新样本在 100 Hz 下仅跨过 30 ms，继续验证后续样本直至满 40 ms。
+      if (count_ < 3 || sample.time - first_.time < 0.040 - kTimeToleranceS) {return false;}
+      if (angle_ <= 0.18 && angle_ <= 0.70 * initial_angle_) {
+        reason_ = "姿态连续收敛";
         return true;
       }
-      reason_ = "第三拍收敛幅度或跨度不足";
+      reason_ = "姿态收敛幅度不足";
     }
     eligible_ = false;
     return false;
@@ -105,12 +115,13 @@ private:
   /** @brief 更新相对可信轨迹的位置误差和相对可信姿态的角度。 */
   void measure(const BodySample &sample)
   {
-    const auto &anchor = history_.back();
+    const auto &anchor = history_[size_ - 1];
     error_m_ = (sample.pose.translation() - anchor.pose.translation() -
       velocity_ * (sample.time - anchor.time)).norm();
     angle_ = angle(sample, anchor);
   }
-  std::array<BodySample, 4> history_;  ///< 最近四个可信样本。
+  static constexpr double kTimeToleranceS = 1e-9;  ///< 设备秒数相减的边界舍入容差，1 ns。
+  std::array<BodySample, 8> history_;  ///< 最近的独立可信样本，允许高频采样时回溯。
   size_t size_{0};  ///< 有效历史长度。
   BodySample first_, last_;  ///< 保持起点和最近参与收敛检查的样本。
   Eigen::Vector3d velocity_;  ///< 桌面系本体外推速度，m/s。

@@ -15,6 +15,9 @@ umi_teleop:
     survive_configfile: /home/scl/work/handumi-sw/configs/calibration/lighthouse_config.json
     tracker_serial: ""
 
+    # CANFD 跟随模式，low_50hz 低跟随或 high_100hz 高跟随。重启节点生效。
+    control_mode: low_50hz
+
     # 控制与反馈超时，单位 ms。
     tracker_timeout_ms: 100
     feedback_timeout_ms: 100

@@ -2,6 +2,7 @@
  * @file teleop.cpp
  * @brief 将桌面系 UMI 相对运动转换为受约束的 RM75B 和 Dex1-1 ROS 命令。
  */
+#include "canfd.hpp"
 #include "hardware.hpp"
 #include "initial_pose.hpp"
 #include "stop_sequence.hpp"
@@ -10,7 +11,6 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <rm_ros_interfaces/msg/jointpos.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/empty.hpp>
@@ -24,10 +24,12 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
-#include <filesystem>
 #include <deque>
+#include <filesystem>
+#include <iomanip>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -40,7 +42,6 @@ using JointState = sensor_msgs::msg::JointState;
 using PoseStamped = geometry_msgs::msg::PoseStamped;
 using SetBool = std_srvs::srv::SetBool;
 using Trigger = std_srvs::srv::Trigger;
-using Jointpos = rm_ros_interfaces::msg::Jointpos;
 using Header = std_msgs::msg::Header;  ///< 手持相机已解码帧的采集时间。
 using Empty = std_msgs::msg::Empty;
 using TeleopCommand = msg::TeleopCommand;
@@ -52,9 +53,8 @@ constexpr int64_t kNsPerSec = 1'000'000'000;  ///< 秒转换为纳秒。
 constexpr int64_t kStopTimeoutNs = 500 * kNsPerMs;  ///< 驱动停止服务的应答期限。
 constexpr int64_t kStopQuietNs = 80 * kNsPerMs;  ///< 停发后等待 DDS 旧透传过期的窗口。
 constexpr auto kExitStopWait = 1200ms;  ///< 为两次驱动停止请求留出应答和定时器调度时间。
-constexpr auto kControlPeriod = 20ms;  ///< 低跟随 CANFD 发送周期。
-constexpr auto kCommandLifespan = 2 * kControlPeriod;  ///< DDS 透传目标最大寿命。
-static_assert(kStopQuietNs > std::chrono::nanoseconds(kCommandLifespan).count());
+static_assert(kStopQuietNs > std::chrono::nanoseconds(ControlMode{false}.lifespan()).count());
+static_assert(kStopQuietNs > std::chrono::nanoseconds(ControlMode{true}.lifespan()).count());
 volatile std::sig_atomic_t exit_requested = 0;  ///< 信号处理程序只设置退出请求。
 
 /** @brief 请求在 ROS 上下文仍存活时停止机械臂并正常退出。 */
@@ -136,7 +136,7 @@ public:
     limits.gripper_slew_per_s = positive_parameter("gripper_slew_per_s", 2.0);
     limits.gripper_fresh_ns = std::min(timeout_parameter("gripper_fresh_ms", 100), gripper_loss_ns_);
     limits.gripper_loss_ns = gripper_loss_ns_;
-    limits.command_period_ns = std::chrono::nanoseconds(kControlPeriod).count();
+    limits.command_period_ns = mode_.period_ns();
     load_joint_limits(path_parameter("robot_urdf"),
       positive_parameter("max_joint_speed_rad_s", 1.0), limits);
     motion_ = std::make_unique<RelativeMotion>(
@@ -165,7 +165,7 @@ public:
       [this](const Empty &) { operator_ns_ = monotonic_ns(); });
 
     // 透传目标只适用于当前控制时刻，禁止 DDS 在超龄后再次交付旧目标。
-    const auto control_qos = rclcpp::QoS(1).lifespan(rclcpp::Duration(kCommandLifespan));
+    const auto control_qos = rclcpp::QoS(1).lifespan(rclcpp::Duration(mode_.lifespan()));
     joint_pub_ = create_publisher<Jointpos>("/rm_driver/movej_canfd_cmd", control_qos);
     gripper_pub_ = create_publisher<Opening>("/motion_control/right_gripper_command", control_qos);
     command_pub_ = create_publisher<TeleopCommand>("/umi/teleop/command", rclcpp::QoS(20));
@@ -191,7 +191,15 @@ public:
       "/umi/teleop/set_enabled", [this](const SetBool::Request::SharedPtr request,
       SetBool::Response::SharedPtr response) { set_enabled(request->data, *response); });
 
-    timer_ = create_wall_timer(kControlPeriod, [this] { tick(); });
+    timer_ = create_wall_timer(mode_.period(), [this] {
+      if (enabled_) {monitor_.begin_tick(monotonic_ns());}
+      tick();
+      if (enabled_ && monitor_.end_tick(monotonic_ns())) {
+        report_timing();
+      }
+    });
+    RCLCPP_INFO(get_logger(), "CANFD %s，轨迹参数由 rm_driver 配置",
+      mode_.high_follow ? "高跟随 100 Hz" : "低跟随 50 Hz");
     publish_status("等待硬件反馈与操作终端");
   }
 
@@ -394,6 +402,7 @@ private:
   /** @brief 立即停发关节与夹爪目标并启动两次停止序列，显式脱开可以重试失败。 */
   void disengage(const std::string &reason, bool retry)
   {
+    const bool was_enabled = enabled_;  // 仅在本次接合结束后输出剩余统计。
     const bool should_stop = enabled_ || initial_pose_->moving() ||
       (retry && stop_sequence_.failed());  // 回位期间 D 和退出同样要停机。
     if (initial_pose_->moving()) {
@@ -408,6 +417,7 @@ private:
       stop_sequence_.begin(monotonic_ns());
       send_stop_request();
     }
+    if (was_enabled) {report_timing();}
     publish_status(reason);
   }
 
@@ -496,6 +506,9 @@ private:
       enabled_ = true;
       operator_detached_ = false;
       last_stop_reason_.clear();
+      monitor_.engage(now_ns);
+      // 从接合首条指令重新起算高跟随周期，避免与原有定时器紧邻发出两条目标。
+      if (mode_.high_follow) {timer_->reset();}
       publish_command(start);
       RCLCPP_INFO(get_logger(),
         "遥操接合，joint1 至 joint7 起始实测角 [%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f] rad",
@@ -514,19 +527,15 @@ private:
   /** @brief 发送七轴和夹爪命令，供录制器记录的命令只在两条消息成功发布后发出。 */
   void publish_command(const MotionCommand &motion)
   {
-    Jointpos joint;  // RM 驱动的七轴低跟随透传（关节弧度，扩展轴固定零）。
-    joint.joint.assign(motion.joint_rad.begin(), motion.joint_rad.end());
-    joint.dof = 7;
-    joint.expand = 0.0F;
-    joint.follow = false;
+    TeleopCommand command;  // 先统一转换为驱动的 float32 弧度值，发布成功后再记录。
+    std::copy(motion.joint_rad.begin(), motion.joint_rad.end(), command.joint_position_rad.begin());
+    const auto joint = joint_command(mode_, command.joint_position_rad);  // 本模式的七轴指令。
     const auto gripper = right_target(gripper_feedback_, motion.gripper_opening);  // 跟随当前右侧代次。
+    monitor_.publish(monotonic_ns());
     joint_pub_->publish(joint);
     gripper_pub_->publish(gripper);
-
-    TeleopCommand command;  // 已发布至 ROS 的指令计入训练标签。
     command.header.stamp = now();
     command.engagement_id = engagement_id_;
-    std::copy(joint.joint.begin(), joint.joint.end(), command.joint_position_rad.begin());
     command.gripper_opening = gripper.opening;
     command_pub_->publish(command);
     target_tcp_pub_->publish(pose_message(motion.base_from_tcp, command.header.stamp, "base_link"));
@@ -561,6 +570,32 @@ private:
         (sample.stamp_ns - previous.stamp_ns) * 1e-6, (now_ns - sample.stamp_ns) * 1e-6,
         pos.x(), pos.y(), pos.z(), q.x(), q.y(), q.z(), q.w());
     }
+  }
+
+  /** @brief 输出本窗口的控制节拍，间隔达到两拍或计算超期时输出警告。 */
+  void report_timing()
+  {
+    const auto &interval = monitor_.interval;  // 控制回调之间的间隔。
+    const auto &duration = monitor_.duration;  // 回调开始到完成的时间。
+    const auto &command = monitor_.command;  // ROS 发布间隔，不含驱动和网络传输。
+    if (!duration.count && !command.count) {return;}
+    const auto two_periods = std::chrono::nanoseconds(mode_.lifespan()).count();  // 两拍，ns。
+    std::ostringstream out;  // 只在汇总时格式化日志。
+    out << std::fixed << std::setprecision(3) << "控制周期 " << mode_.period().count()
+        << " ms，均值/最大值(ms)/超周期次数/样本数";
+    const auto append = [&out](const char *name, const TimingStats &stats) {  // 各项共用相同单位和顺序。
+      out << "，" << name << " " << stats.mean_ms() << "/" << stats.max_ns * 1e-6
+          << "/" << stats.over << "/" << stats.count;
+    };
+    append("回调间隔", interval);
+    append("执行耗时", duration);
+    append("ROS 关节发布间隔", command);
+    if (duration.over || interval.max_ns >= two_periods || command.max_ns >= two_periods) {
+      RCLCPP_WARN(get_logger(), "%s", out.str().c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "%s", out.str().c_str());
+    }
+    monitor_.clear_window(monotonic_ns());
   }
 
   /** @brief 检查所有输入和停止应答，运行单次控制及状态刷新。 */
@@ -660,6 +695,9 @@ private:
     publish_status(problem.empty() ? "已就绪，按 E 接合" : problem);
   }
 
+  const ControlMode mode_ = ControlMode::parse(
+    setting<std::string>("control_mode", "low_50hz"));  ///< 启动时固定跟随模式和周期。
+  ControlMonitor monitor_{mode_};  ///< 仅统计接合期间的控制节拍。
   std::deque<TrackerPose> tracker_history_;  ///< 最近六个控制拍的原生定位快照。
   int64_t last_tracker_dump_ns_{0};  ///< 上次保持诊断输出的单调时刻，单位 ns。
   int64_t tracker_hold_start_{0};  ///< 保持开始的单调时间 ns。
@@ -691,7 +729,7 @@ private:
   rclcpp::Subscription<JointState>::SharedPtr joint_sub_;  ///< 实测机械臂反馈订阅。
   rclcpp::Subscription<Opening>::SharedPtr gripper_sub_;  ///< 实测夹爪状态订阅。
   rclcpp::Subscription<Empty>::SharedPtr heartbeat_sub_;  ///< 终端操作心跳订阅。
-  rclcpp::Publisher<Jointpos>::SharedPtr joint_pub_;  ///< RM75B 透传命令发布。
+  rclcpp::Publisher<Jointpos>::SharedPtr joint_pub_;  ///< 两种模式共用驱动的标准透传话题。
   rclcpp::Publisher<Opening>::SharedPtr gripper_pub_;  ///< Dex1-1 开度命令发布。
   rclcpp::Publisher<TeleopCommand>::SharedPtr command_pub_;  ///< 录制使用的带时间戳命令流。
   rclcpp::Publisher<TeleopStatus>::SharedPtr status_pub_;  ///< 接合状态和异常原因。
@@ -703,7 +741,7 @@ private:
   rclcpp::Publisher<PoseStamped>::SharedPtr actual_tcp_pub_;  ///< 机器人基座系实测 TCP 位姿。
   rclcpp::Service<SetBool>::SharedPtr enable_service_;  ///< 交互终端独立接合和脱开。
   rclcpp::Client<Trigger>::SharedPtr stop_client_;  ///< 现有机器人驱动的停止服务。
-  rclcpp::TimerBase::SharedPtr timer_;  ///< 20 ms 低跟随控制循环。
+  rclcpp::TimerBase::SharedPtr timer_;  ///< 按启动模式调度的控制循环。
 };
 }  // namespace umi_teleop
 

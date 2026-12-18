@@ -2,6 +2,7 @@
  * @file test_motion.cpp
  * @brief 不使用 ROS 或实机验证相对映射、IK 约束与夹爪漏检边界。
  */
+#include "control.hpp"
 #include "motion.hpp"
 #include "stop_sequence.hpp"
 
@@ -201,6 +202,80 @@ TEST(Motion, RejectsInvalidTranslationScale)
   {
     EXPECT_THROW(RelativeMotion(solver, test_limits(), Eigen::Matrix3d::Identity(),
       Eigen::Isometry3d::Identity(), scale), std::invalid_argument);
+  }
+}
+
+/** @brief 验证启动选项同时决定跟随模式、控制周期和 DDS 寿命。 */
+TEST(ControlMode, CouplesFollowAndPeriodAndRejectsUnknownValues)
+{
+  using namespace std::chrono_literals;
+  const auto low = ControlMode::parse("low_50hz");  // 兼容原始控制模式。
+  EXPECT_FALSE(low.high_follow);
+  EXPECT_EQ(low.period(), 20ms);
+  EXPECT_EQ(low.lifespan(), 40ms);
+  const auto high = ControlMode::parse("high_100hz");  // 透传周期不超过 10 ms。
+  EXPECT_TRUE(high.high_follow);
+  EXPECT_EQ(high.period(), 10ms);
+  EXPECT_EQ(high.lifespan(), 20ms);
+  EXPECT_THROW(ControlMode::parse("high_50hz"), std::invalid_argument);
+  EXPECT_THROW(ControlMode::parse(""), std::invalid_argument);
+}
+
+/** @brief 用模拟时钟区分回调、耗时与发布超期，跨窗口保留节拍，跨接合清空。 */
+TEST(ControlMonitor, TracksDeadlinesAndResetsAtEngagement)
+{
+  for (const auto mode : {ControlMode::parse("low_50hz"), ControlMode::parse("high_100hz")}) {
+    const auto period = mode.period_ns();  // 目标周期，ns。
+    ControlMonitor monitor(mode);  // 不依赖 ROS 调度。
+    monitor.engage(kStart);
+    monitor.publish(kStart);
+    monitor.begin_tick(kStart + period);
+    monitor.publish(kStart + period);
+    EXPECT_FALSE(monitor.end_tick(kStart + period + kMs));
+    EXPECT_EQ(monitor.interval.count, 0u);
+    EXPECT_EQ(monitor.command.over, 0u);
+    monitor.begin_tick(kStart + 2 * period);
+    monitor.publish(kStart + 2 * period + kMs);
+    EXPECT_FALSE(monitor.end_tick(kStart + 3 * period + kMs));
+    EXPECT_EQ(monitor.interval.over, 0u);
+    EXPECT_EQ(monitor.duration.over, 1u);
+    EXPECT_EQ(monitor.command.over, 1u);
+    EXPECT_DOUBLE_EQ(monitor.command.mean_ms(), mode.period().count() + 0.5);
+    const auto boundary = kStart + 5000 * kMs;  // 汇总时刻，单调纳秒。
+    monitor.begin_tick(boundary - kMs);
+    EXPECT_TRUE(monitor.end_tick(boundary));
+    EXPECT_EQ(monitor.interval.over, 1u);
+    monitor.clear_window(boundary);
+    EXPECT_EQ(monitor.duration.count, 0u);
+    monitor.begin_tick(boundary + period);
+    EXPECT_EQ(monitor.interval.max_ns, period + kMs);
+    monitor.publish(boundary + period);
+    EXPECT_EQ(monitor.command.over, 1u);
+    monitor.engage(boundary + 1000 * kMs);
+    monitor.publish(boundary + 1000 * kMs);
+    monitor.begin_tick(boundary + 1000 * kMs);
+    EXPECT_EQ(monitor.interval.count, 0u);
+    EXPECT_EQ(monitor.command.count, 0u);
+  }
+}
+
+/** @brief 控制拍迟到时两种模式都只允许前进一拍，夹爪与关节使用同一时间预算。 */
+TEST(Motion, LimitsLateStepInBothModes)
+{
+  for (const auto mode : {ControlMode::parse("low_50hz"), ControlMode::parse("high_100hz")}) {
+    StubKinematics solver;  // 第一轴直接映射为法兰 X。
+    auto limits = test_limits();  // 关节速度 1 rad/s，夹爪开度每秒变化 2。
+    limits.command_period_ns = mode.period_ns();
+    RelativeMotion controller(solver, limits, Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+    auto hand = Eigen::Isometry3d::Identity();  // 起始手持位姿。
+    const GripperVision vision{kStart, kStart, 1.0};  // 目标全开。
+    controller.engage(hand, {}, 0.2, vision, kStart);
+    hand.translation().x() = 0.1;
+    const auto step = controller.advance(hand, {}, vision, kStart + 50 * kMs);  // 模拟一次迟到。
+    const double seconds = limits.command_period_ns * 1e-9;  // 单拍时间上限，s。
+    EXPECT_GT(step.joint_rad[0], 0.0);
+    EXPECT_LE(step.joint_rad[0], seconds + 1e-10);
+    EXPECT_NEAR(step.gripper_opening, 0.2 + 2.0 * seconds, 1e-10);
   }
 }
 
@@ -573,6 +648,45 @@ TEST(Motion, LogsFlangeResidualsWithUnitsAndStage)
     const std::string reason = failure.what();
     for (const auto fragment : {"路径候选", "10/3 mm", "0/0.03 rad", "目标 xyzw", "种子(rad)"}) {
       EXPECT_NE(reason.find(fragment), std::string::npos) << reason;
+    }
+  }
+}
+
+/** @brief 100 Hz 遥操下兼容短历史间隔和重复定位，满 40 ms 前不恢复，超时仍脱开。 */
+TEST(Motion, HighRateRecoveryWaitsForElapsedDeviceTime)
+{
+  for (bool converges : {true, false}) {
+    StubKinematics solver;  // 不连接硬件的运动学。
+    auto limits = test_limits();  // 高跟随时间预算。
+    limits.command_period_ns = 10 * kMs;
+    RelativeMotion motion(solver, limits, Eigen::Matrix3d::Identity(), Eigen::Isometry3d::Identity());
+    BodySample body{Eigen::Isometry3d::Identity(), 100.0, 1};  // 非零设备时钟，覆盖秒数相减的舍入。
+    const GripperVision vision{kStart, kStart, 0.2};  // 保持夹爪不动。
+    motion.engage(body.pose, {}, 0.2, vision, kStart, body.time, &body);
+    for (int i = 1; i <= 4; ++i) {
+      ++body.seq;
+      body.time = 100.0 + i * 0.008;  // 最近四个样本只跨 24 ms，需要回溯第五个。
+      motion.advance(body.pose, {}, vision, kStart + i * 10 * kMs, body.time, &body);
+    }
+    const auto hold_start = kStart + 50 * kMs;  // 第一次异常定位的控制时刻。
+    for (int tick = 0; tick <= 5; ++tick) {
+      if (tick != 4) {  // 第三次收敛之后复用一拍，设备时间不前进。
+        ++body.seq;
+        const int index = std::min(tick, 4);  // 独立定位样本编号。
+        body.time = 100.042 + index * 0.010;
+        const double angle = converges ? 0.25 - index * 0.03 : 0.25;  // 偏离可信姿态，rad。
+        body.pose.linear() = Eigen::AngleAxisd(angle, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      }
+      const auto now = hold_start + tick * 10 * kMs;  // 当前控制时刻。
+      const auto step = motion.advance(body.pose, {}, vision, now, body.time, &body);  // 恢复拍不跳动。
+      EXPECT_EQ(step.tracker_hold, !converges || tick < 5);
+      EXPECT_EQ(step.joint_rad, Joints{});
+    }
+    const auto deadline = hold_start + 80 * kMs;  // 保持超时与频率无关。
+    if (converges) {
+      EXPECT_FALSE(motion.advance(body.pose, {}, vision, deadline, body.time, &body).tracker_hold);
+    } else {
+      EXPECT_THROW(motion.advance(body.pose, {}, vision, deadline, body.time, &body), MotionRejected);
     }
   }
 }

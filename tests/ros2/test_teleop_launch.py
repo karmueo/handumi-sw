@@ -66,8 +66,10 @@ def test_teleop_launch_forwards_installed_device_configs(
 
 
 def test_shipped_configs() -> None:
-    """遥操保留平移倍率，录制模板包含同步默认值且无现场相机路径。"""
+    """遥操默认低跟随并由驱动管理轨迹参数，录制模板包含同步默认值且无现场相机路径。"""
     control = yaml.safe_load((SRC / "umi_teleop/config/teleop.yaml").read_text())["umi_teleop"]["ros__parameters"]
+    assert control["control_mode"] == "low_50hz"
+    assert {"trajectory_mode", "radio"}.isdisjoint(control)
     assert control["translation_scale"] == 1.5
     assert not any(key.startswith(("end_camera_", "workspace_camera_")) for key in control)
     params = yaml.safe_load((SRC / "umi_record/config/record.yaml").read_text())["umi_record"]["ros__parameters"]
