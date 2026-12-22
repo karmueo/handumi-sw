@@ -31,6 +31,10 @@ cameras:
     fps: 30
     # 4 字符视频编码格式（FourCC），例如 MJPG、YUYV 等。
     fourcc: MJPG
+    # handumi mcap 启动时固定以下参数。按相机支持范围和现场光照调整，省略则不设置对应项。
+    exposure_us: 5000  # 曝光时间（微秒），须为 100 的正整数倍。
+    # gain: 0  # 仅当驱动提供 gain 控件时启用，按设备范围填写。
+    white_balance_k: 4500  # 白平衡色温（K）。
 
 # 原生 Vive UMI 标定与运行时配置。
 umi:

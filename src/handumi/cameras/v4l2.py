@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as c
+import errno
 import fcntl
 import mmap
 import os
@@ -73,6 +74,73 @@ def _ioctl(fd: int, number: int, data: c.Structure | c.Array | c.c_uint32, direc
     fcntl.ioctl(fd, request, data, True)
 
 
+class _Control(c.Structure):
+    """VIDIOC_G_CTRL 和 VIDIOC_S_CTRL 使用的控件编号与有符号整数值。"""
+
+    _fields_ = [("id", _U32), ("value", c.c_int32)]
+
+
+@dataclass(frozen=True, slots=True)
+class V4L2Controls:
+    """手动曝光时间（微秒）、驱动增益值和白平衡色温（K），未指定的参数保持原状。"""
+
+    exposure_us: int | None = None
+    gain: int | None = None
+    white_balance_k: int | None = None
+
+    def __post_init__(self) -> None:
+        """检查整数范围及 V4L2 绝对曝光时间的 100 微秒步长。"""
+        for name, value in (
+            ("exposure_us", self.exposure_us),
+            ("gain", self.gain),
+            ("white_balance_k", self.white_balance_k),
+        ):
+            if value is not None and (type(value) is not int or not 0 <= value <= 0x7FFFFFFF):
+                raise ValueError(f"{name} 必须为非负的 32 位有符号整数")
+        if self.exposure_us is not None and (not self.exposure_us or self.exposure_us % 100):
+            raise ValueError("exposure_us 必须是 100 的正整数倍（微秒）")
+        if self.white_balance_k == 0:
+            raise ValueError("white_balance_k 必须为正整数（K）")
+
+    def apply(self, fd: int) -> None:
+        """在采集设备上关闭相关自动控制，写入并回读全部指定值，不一致时终止采集。"""
+        # linux/v4l2-controls.h 中用户类与相机类控件的起始编号。
+        user, camera = 0x00980900, 0x009A0900
+        modes: list[tuple[str, int, int]] = []
+        values: list[tuple[str, int, int]] = []
+        if self.exposure_us is not None:
+            modes.append(("手动曝光", camera + 1, 1))
+            values.append(("exposure_us（单位 100 微秒）", camera + 2, self.exposure_us // 100))
+        if self.gain is not None:
+            # 部分 UVC 相机由曝光模式控制增益，没有独立的自动增益开关。
+            try:
+                _ioctl(fd, 27, _Control(user + 18))
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise OSError(f"无法查询 V4L2 自动增益：{exc}") from exc
+            else:
+                modes.append(("自动增益", user + 18, 0))
+            values.append(("gain", user + 19, self.gain))
+        if self.white_balance_k is not None:
+            modes.append(("自动白平衡", user + 12, 0))
+            values.append(("white_balance_k", user + 26, self.white_balance_k))
+
+        controls = modes + values
+        for name, cid, target in controls:
+            try:
+                _ioctl(fd, 28, _Control(cid, target))
+            except OSError as exc:
+                raise OSError(f"无法设置 V4L2 {name}={target}：{exc}") from exc
+        for name, cid, target in controls:
+            actual = _Control(cid)
+            try:
+                _ioctl(fd, 27, actual)
+            except OSError as exc:
+                raise OSError(f"无法回读 V4L2 {name}：{exc}") from exc
+            if actual.value != target:
+                raise OSError(f"V4L2 {name} 设置失败，期望 {target}，回读 {actual.value}")
+
+
 @dataclass(frozen=True, slots=True)
 class MjpegFrame:
     """持有已归还内核缓冲的 JPEG 字节，时间单位为单调时钟纳秒。"""
@@ -102,17 +170,21 @@ def is_v4l2_supported() -> bool:
 class V4L2MjpegCamera:
     """独占打开并管理一台单平面 Linux MJPEG 相机。"""
 
-    def __init__(self, device: str | int, width: int, height: int, fps: int = 30) -> None:
-        """保存 V4L2 设备和请求模式，进入上下文时开始流式采集。"""
+    def __init__(
+        self, device: str | int, width: int, height: int, fps: int = 30,
+        *, controls: V4L2Controls = V4L2Controls(),
+    ) -> None:
+        """保存设备、视频模式和手动参数，进入上下文时应用设置并开流。"""
         self.device = f"/dev/video{device}" if isinstance(device, int) else device
         self.width, self.height, self.fps = width, height, fps
+        self.controls = controls
         self._resources = ExitStack()
         self._maps: list[mmap.mmap] = []
         self._timestamp_source: str | None = None
         self._fd = -1
 
     def __enter__(self) -> Self:
-        """配置真实分辨率和帧率，再映射并启动驱动缓冲。"""
+        """设置视频模式并核对手动参数，再映射缓冲并启动采集。"""
         if not is_v4l2_supported():
             raise OSError("V4L2 采集需要 64 位 Linux")
         with ExitStack() as resources:
@@ -135,6 +207,7 @@ class V4L2MjpegCamera:
             numerator, denominator = params.words[2:4]
             if not numerator or abs(denominator / numerator - self.fps) > 0.5:
                 raise OSError(f"相机未接受 {self.fps} FPS 模式")
+            self.controls.apply(fd)
             req = _RequestBuffers(count=8, type=_CAPTURE, memory=_MMAP)
             _ioctl(fd, 8, req)
             if req.count < 2:
@@ -218,12 +291,14 @@ class V4L2MjpegCameraDevice(CameraDevice):
         fps: int = 30,
         *,
         buffer_size: int = 64,
+        controls: V4L2Controls = V4L2Controls(),
     ) -> None:
-        """保存设备配置与环形缓冲容量，连接后启动后台采集线程。"""
+        """保存设备、手动参数和缓冲容量，连接后启动后台采集线程。"""
         self.device = device
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
+        self.controls = controls
         self._samples: deque[V4L2CameraSample] = deque(maxlen=max(8, int(buffer_size)))
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -264,13 +339,15 @@ class V4L2MjpegCameraDevice(CameraDevice):
             return self._error
 
     def connect(self) -> None:
-        """打开 V4L2 设备并启动后台读帧线程。"""
+        """打开 V4L2 设备并应用手动参数，成功后启动后台读帧线程。"""
         if self._thread is not None and self._thread.is_alive():
             raise RuntimeError("V4L2 相机后台读取线程仍在运行")
         if self._camera is not None:
             raise RuntimeError("V4L2 相机尚未断开连接")
 
-        camera = V4L2MjpegCamera(self.device, self.width, self.height, self.fps)
+        camera = V4L2MjpegCamera(
+            self.device, self.width, self.height, self.fps, controls=self.controls
+        )
         camera.__enter__()
         with self._lock:
             self._samples.clear()
