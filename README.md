@@ -640,6 +640,8 @@ handumi calibrate umi vive-tcp \
   --apply-calibration
 ```
 
+**导入新的 `tracker_camera` 后，请重新运行上述命令。** 导入相机外参不会自动更新 `tracker_tcp`。上述命令使用 `configs/calibration/umi/local/calibration.yaml` 中的 `tracker_camera` 求解 TCP 外参。标定成功后，`--apply-calibration` 会将新的 `tracker_tcp` 写回该文件，保留原有的 `tracker_camera` 和 `time`。省略该选项时，结果仅保存到 `--output` 指定的文件。
+
 核对有效帧数、内点数、重投影 P95、平移与旋转 RMS，以及 Rerun 中 Tracker、相机、`u_tag` 和 TCP 的相对位姿。输出包含 `tracker_tcp`、中间变换及 `metrics`。保存后关闭窗口或按 `Ctrl+C` 退出。
 
 <a id="table-29"></a>
