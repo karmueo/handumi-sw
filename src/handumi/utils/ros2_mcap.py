@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import struct
 from collections.abc import Sequence
@@ -18,6 +19,9 @@ _MAX_ROS2_TIME_NS = (1 << 63) - 1  # rosbag2 空包使用的默认起始时间�
 V4L2_METADATA_NAME = "handumi.v4l2"  # 按图像话题记录驱动实际返回的取戳点。
 
 _SEPARATOR = "=" * 80
+
+LIGHTHOUSE_TOPIC = "/tracker/lighthouse"
+LIGHTHOUSE_SCHEMA_NAME = "std_msgs/msg/String"
 
 POSE_STAMPED_SCHEMA_NAME = "geometry_msgs/msg/PoseStamped"
 POSE_STAMPED_SCHEMA_TEXT = "\n".join(
@@ -243,6 +247,17 @@ class BagSummary:
     start_time_ns: int | None
     end_time_ns: int | None
     duration_ns: int
+    lighthouse_count: int = 0
+
+
+def validate_bag_topics(image_topic: str, pose_topic: str, *, lighthouse: bool) -> None:
+    """在采集或建包前检查话题名称，启用基站诊断时保留其专用话题。"""
+    if not image_topic.strip() or not pose_topic.strip():
+        raise ValueError("topic 名称不能为空")
+    if image_topic == pose_topic:
+        raise ValueError("图像 topic 与位姿 topic 不能相同")
+    if lighthouse and LIGHTHOUSE_TOPIC in (image_topic, pose_topic):
+        raise ValueError(f"图像或位姿 topic 与诊断话题 {LIGHTHOUSE_TOPIC} 冲突")
 
 
 def validate_bag_directory(output_dir: Path, *, overwrite: bool) -> bool:
@@ -287,6 +302,7 @@ class Ros2McapBagWriter:
         image_topic: str = "/camera/image_raw/compressed",
         pose_topic: str = "/tracker/pose",
         overwrite: bool = False,
+        lighthouse: bool = False,
     ) -> None:
         """初始化输出目录、打开 MCAP 文件并注册 ROS2 schema 与 topic。
 
@@ -295,11 +311,9 @@ class Ros2McapBagWriter:
             image_topic: 压缩图像 topic 名称。
             pose_topic: Tracker 位姿 topic 名称。
             overwrite: 若目标目录已存在且非空，是否删除后重建。
+            lighthouse: 是否注册基站诊断话题。
         """
-        if not image_topic.strip() or not pose_topic.strip():
-            raise ValueError("topic 名称不能为空")
-        if image_topic == pose_topic:
-            raise ValueError("图像 topic 与位姿 topic 不能相同")
+        validate_bag_topics(image_topic, pose_topic, lighthouse=lighthouse)
 
         self.output_dir = Path(output_dir)
         self.image_topic = image_topic
@@ -339,6 +353,17 @@ class Ros2McapBagWriter:
             schema_id=pose_schema_id,
             metadata={"offered_qos_profiles": ""},
         )
+
+        self._light_channel_id = None
+        self._light_count = 0
+        if lighthouse:
+            schema = self._writer.register_schema(
+                name=LIGHTHOUSE_SCHEMA_NAME, encoding="ros2msg", data=b"string data\n"
+            )
+            self._light_channel_id = self._writer.register_channel(
+                topic=LIGHTHOUSE_TOPIC, message_encoding="cdr", schema_id=schema,
+                metadata={"offered_qos_profiles": ""},
+            )
 
         self._image_count = 0
         self._pose_count = 0
@@ -397,6 +422,23 @@ class Ros2McapBagWriter:
         self._image_count += 1
         self._record_time(effective_log_ns)
 
+    def write_lighthouse(self, diagnostics: dict) -> None:
+        """用窗口末尾的 Unix 纳秒时间写入一条 ROS2 String，内容为标准 JSON。"""
+        if self._closed or self._writer is None:
+            raise RuntimeError("Ros2McapBagWriter 已关闭")
+        if self._light_channel_id is None:
+            raise RuntimeError("未启用 Lighthouse 诊断话题")
+        stamp_ns = diagnostics["end_ns"]
+        cdr = _CdrBuffer()
+        cdr.write_string(json.dumps(diagnostics, allow_nan=False, separators=(",", ":")))
+        self._sequence += 1
+        self._writer.add_message(
+            channel_id=self._light_channel_id, log_time=stamp_ns, publish_time=stamp_ns,
+            sequence=self._sequence, data=cdr.to_bytes(),
+        )
+        self._light_count += 1
+        self._record_time(stamp_ns)
+
     def write_pose_stamped(
         self,
         stamp_ns: int,
@@ -441,7 +483,7 @@ class Ros2McapBagWriter:
                     self._stream.close()
                     self._stream = None
 
-            total_count = self._image_count + self._pose_count
+            total_count = self._image_count + self._pose_count + self._light_count
             if self._start_time_ns is not None and self._end_time_ns is not None:
                 meta_start_ns = self._start_time_ns
                 duration_ns = max(0, self._end_time_ns - self._start_time_ns)
@@ -449,6 +491,12 @@ class Ros2McapBagWriter:
                 meta_start_ns = _MAX_ROS2_TIME_NS
                 duration_ns = 0
 
+            topics = [
+                (self.image_topic, COMPRESSED_IMAGE_SCHEMA_NAME, self._image_count),
+                (self.pose_topic, POSE_STAMPED_SCHEMA_NAME, self._pose_count),
+            ]
+            if self._light_channel_id is not None:
+                topics.append((LIGHTHOUSE_TOPIC, LIGHTHOUSE_SCHEMA_NAME, self._light_count))
             metadata = {
                 "rosbag2_bagfile_information": {
                     "version": 5,
@@ -459,22 +507,14 @@ class Ros2McapBagWriter:
                     "topics_with_message_count": [
                         {
                             "topic_metadata": {
-                                "name": self.image_topic,
-                                "type": COMPRESSED_IMAGE_SCHEMA_NAME,
+                                "name": name,
+                                "type": schema,
                                 "serialization_format": "cdr",
                                 "offered_qos_profiles": "",
                             },
-                            "message_count": self._image_count,
-                        },
-                        {
-                            "topic_metadata": {
-                                "name": self.pose_topic,
-                                "type": POSE_STAMPED_SCHEMA_NAME,
-                                "serialization_format": "cdr",
-                                "offered_qos_profiles": "",
-                            },
-                            "message_count": self._pose_count,
-                        },
+                            "message_count": count,
+                        }
+                        for name, schema, count in topics
                     ],
                     "compression_format": "",
                     "compression_mode": "",
@@ -499,6 +539,7 @@ class Ros2McapBagWriter:
                 metadata_path=self.metadata_path,
                 image_count=self._image_count,
                 pose_count=self._pose_count,
+                lighthouse_count=self._light_count,
                 total_count=total_count,
                 start_time_ns=self._start_time_ns,
                 end_time_ns=self._end_time_ns,

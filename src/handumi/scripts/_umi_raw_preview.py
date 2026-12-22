@@ -12,6 +12,7 @@ from typing import Self
 import numpy as np
 
 from handumi.cameras.v4l2 import MjpegFrame
+from handumi.scripts._mcap_preview import status_heading
 from handumi.tracking.base import ControllerPairSample
 from handumi.tracking.battery import (
     DEFAULT_LOW_BATTERY_PERCENT,
@@ -99,14 +100,6 @@ class RawPreview:
         return True
 
 
-def _status_heading(text: str) -> str:
-    """合并换行并转义 Markdown 控制字符，将状态行格式化为一级标题。"""
-    text = " ".join(text.splitlines())
-    for char in "\\`*_{}[]<>()#!|":
-        text = text.replace(char, "\\" + char)
-    return f"# {text}"
-
-
 def capture_status_markdown(
     *, phase: int, tracked: bool, connected: bool, pose_valid: bool,
     battery: TrackerBatteryStatus, saved_episodes: int, capture_fps: float | None,
@@ -134,7 +127,7 @@ def capture_status_markdown(
         f"task：{task}",
     ]
     # TextDocument 不提供字号参数，使用一级标题将每行放大到约两倍正文大小。
-    return "\n\n".join(_status_heading(line) for line in lines)
+    return "\n\n".join(status_heading(line) for line in lines)
 
 
 def _preview_worker(

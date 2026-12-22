@@ -15,10 +15,20 @@ from handumi.robots.utils import pose_mul
 from handumi.tracking._libsurvive import LibsurviveBackend, survive_pose_to_pose7
 from handumi.tracking.base import ControllerPairSample, apply_tcp_calibration_pose7
 from handumi.tracking.battery import TrackerBatteryStatus
+from handumi.tracking.lighthouse import LightBatch
 
 _POSE_STALE_NS = 50_000_000  # 超过 50 ms 无新有效位姿时写入无效样本阻断跨缺口插值。
 _LATEST_MAX_AGE_NS = 100_000_000  # latest() 中超过 100 ms 的样本不再视为有效。
 _INTERP_MAX_GAP_NS = 50_000_000  # sample_at() 仅在相邻有效样本间隔 <= 50 ms 时插值。
+
+
+class LighthouseDrainError(RuntimeError):
+    """报告光扫缓冲溢出或线程故障，同时移交仍可保存的诊断窗口。"""
+
+    def __init__(self, message: str, batches: list[LightBatch]) -> None:
+        """保存已从队列取出的窗口，调用方无需重试读取。"""
+        super().__init__(message)
+        self.batches = batches
 
 
 class ViveTrackingProvider:
@@ -37,6 +47,7 @@ class ViveTrackingProvider:
         frame_file: str | Path | None = None,
         lock_scene: bool = False,
         verbosity: int = 0,
+        lighthouse_diagnostics: bool = False,
     ) -> None:
         """保存设备绑定、TCP 标定与 libsurvive 配置；构造时不会连接硬件。"""
         if rate_hz <= 0:
@@ -50,6 +61,9 @@ class ViveTrackingProvider:
         # 加载原生桌面帧时必须锁定 globalscenesolver，防止世界系漂移破坏桌面原点。
         self.lock_scene = bool(lock_scene) or (self.frame_file is not None)
         self.verbosity = int(verbosity)
+        self.lighthouse_diagnostics = lighthouse_diagnostics
+        self._light_batches: deque[LightBatch] = deque(maxlen=80)
+        self._light_overflow = False
         self._history: deque[ControllerPairSample] = deque(maxlen=2000)
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -103,6 +117,8 @@ class ViveTrackingProvider:
         self.error = None
         with self._lock:
             self._history.clear()
+            self._light_batches.clear()
+            self._light_overflow = False
             self._battery = TrackerBatteryStatus(serial=self.serial)
 
         started = threading.Event()
@@ -139,9 +155,15 @@ class ViveTrackingProvider:
                 open_kwargs["frame_file"] = self.frame_file
             self.backend.open(self.serial, **open_kwargs)
             opened = True
+            if self.lighthouse_diagnostics:
+                last_light_ns = self.backend.read_lighthouse().end_ns
         except BaseException as exc:
             start_error.append(exc)
-            started.set()
+            try:
+                if opened:
+                    self.backend.close()
+            finally:
+                started.set()
             return
 
         started.set()
@@ -155,6 +177,8 @@ class ViveTrackingProvider:
             while not self._stop.is_set():
                 step = self.backend.step()
                 now_ns = time.monotonic_ns()
+                if self.lighthouse_diagnostics and now_ns - last_light_ns >= 50_000_000:
+                    last_light_ns = self._collect_lighthouse()
 
                 if step.battery_valid:
                     battery_status = TrackerBatteryStatus(
@@ -237,10 +261,37 @@ class ViveTrackingProvider:
         finally:
             if opened and self.backend is not None:
                 try:
-                    self.backend.close()
+                    try:
+                        if self.lighthouse_diagnostics:
+                            self._collect_lighthouse()
+                    finally:
+                        self.backend.close()
                 except Exception as close_exc:
                     if self.error is None:
                         self.error = close_exc
+
+    def _collect_lighthouse(self) -> int:
+        """在轮询线程中移交光扫窗口，返回读取时的主机单调纳秒。"""
+        batch = self.backend.read_lighthouse()
+        with self._lock:
+            if len(self._light_batches) == self._light_batches.maxlen:
+                self._light_overflow = True
+            self._light_batches.append(batch)
+        return batch.end_ns
+
+    def drain_lighthouse(self, *, discard: bool = False) -> list[LightBatch]:
+        """取走光扫窗口，出错时由 LighthouseDrainError 携带现存窗口，待机可丢弃历史。"""
+        with self._lock:
+            batches = list(self._light_batches)
+            self._light_batches.clear()
+            overflow, self._light_overflow = self._light_overflow, False
+        if discard:
+            return []
+        if overflow:
+            raise LighthouseDrainError("Lighthouse 光扫写入过慢，诊断窗口缓冲区已溢出", batches)
+        if self.error is not None:
+            raise LighthouseDrainError("Vive 采集线程失败", batches) from self.error
+        return batches
 
     def latest(self) -> ControllerPairSample:
         """返回最近观测；超过 100 ms 的观测不再视为有效。"""

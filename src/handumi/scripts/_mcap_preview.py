@@ -20,6 +20,14 @@ from handumi.visualize.rerun_viewer import (
 )
 
 
+def status_heading(text: str) -> str:
+    """合并换行并转义 Markdown 控制字符，将状态行格式化为一级标题。"""
+    text = " ".join(text.splitlines())
+    for char in "\\`*_{}[]<>()#!|":
+        text = text.replace(char, "\\" + char)
+    return f"# {text}"
+
+
 def encode_jpeg(rgb_image: np.ndarray, quality: int) -> bytes:
     """将 RGB 图像数组编码为 JPEG 字节流。"""
     bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
@@ -31,16 +39,26 @@ def encode_jpeg(rgb_image: np.ndarray, quality: int) -> bytes:
     return encoded.tobytes()
 
 
-def encode_preview_jpeg(
-    rgb_image: np.ndarray, *, max_width: int = 640, quality: int = 75
-) -> bytes:
-    """将预览帧按比例缩小后编码为 JPEG，避免 Rerun 压缩大图持住 GIL 拖慢 Tracker。"""
-    height, width = rgb_image.shape[:2]
+def _resize_preview(image: np.ndarray, max_width: int) -> np.ndarray:
+    """按像素宽度上限等比例缩小预览图，保持输入通道顺序。"""
+    height, width = image.shape[:2]
     if width > max_width > 0:
-        scale = max_width / float(width)
-        target_size = (max_width, max(1, round(height * scale)))
-        rgb_image = cv2.resize(rgb_image, target_size, interpolation=cv2.INTER_AREA)
-    return encode_jpeg(rgb_image, quality)
+        size = (max_width, max(1, round(height * max_width / width)))
+        return cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    return image
+
+
+def decode_mjpeg_preview(jpeg: bytes, width: int, max_width: int = 640) -> np.ndarray | None:
+    """按相机宽度（像素）选择解码倍率，返回等比例缩小的 RGB 预览，坏帧返回 None。"""
+    mode = cv2.IMREAD_REDUCED_COLOR_2 if width >= 2 * max_width else cv2.IMREAD_COLOR
+    try:
+        bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), mode)
+        if bgr is None:
+            return None
+        bgr = _resize_preview(bgr, max_width)
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    except cv2.error:
+        return None
 
 
 class RerunMcapViewer:
@@ -62,7 +80,7 @@ class RerunMcapViewer:
         self._stream.set_time(timeline, duration=duration_s)
 
     def init_scene(self) -> None:
-        """初始化 libsurvive 世界参考系三轴与取景边界，并预热常用序列化器。"""
+        """初始化 libsurvive 世界参考系三轴与取景边界，并预热图像和位姿序列化器。"""
         rr = self._rr
         self._stream.log("tracking", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
         self._stream.log(
@@ -88,7 +106,7 @@ class RerunMcapViewer:
         # 在启动采集前完成一次 PyArrow 类型预热，避免首帧预览抢占 Tracker 线程 GIL。
         rr.TextDocument("init", media_type="text/markdown")
         rr.Transform3D(translation=[0, 0, 0], rotation=rr.Quaternion(xyzw=[0, 0, 0, 1]))
-        rr.EncodedImage(contents=b"", media_type="image/jpeg")
+        rr.Image(np.zeros((2, 2, 3), dtype=np.uint8))
 
     def log_frame(
         self,
@@ -99,12 +117,13 @@ class RerunMcapViewer:
         status_markdown: str,
         jpeg_bytes: bytes | None = None,
     ) -> None:
-        """更新 Rerun 画面、Tracker 位姿与状态文档；优先复用已编码 JPEG。"""
+        """更新相机画面、位姿和状态，MCAP 使用 RGB 图像，UMI 原始采集沿用 JPEG。"""
         rr = self._rr
         self.set_time("capture", duration_s=stamp_ns / 1e9)
-        if jpeg_bytes is None and image is not None:
-            jpeg_bytes = encode_preview_jpeg(image)
-        if jpeg_bytes is not None:
+        if image is not None:
+            # 直接发送像素，避免 Rerun 在每次切帧时等待 JPEG 解码。
+            self._stream.log("camera", rr.Image(_resize_preview(image, 640)))
+        elif jpeg_bytes is not None:
             # 相机画面必须按时间轴记录，避免 Rerun 将其当作静态实体缓存导致预览画面停滞。
             self._stream.log(
                 "camera",
@@ -213,6 +232,7 @@ def start_mcap_viewer(
                 grid_columns=2,
             ),
             rrb.BlueprintPanel(expanded=True),
+            rrb.SelectionPanel(state="collapsed"),
         )
         stream.send_blueprint(blueprint, make_active=True, make_default=True)
         viewer = RerunMcapViewer(stream, rr, process=proc)

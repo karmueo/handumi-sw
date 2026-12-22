@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from handumi.robots.utils import quat_normalize
+from handumi.tracking.lighthouse import LightBatch
 
 _ERROR_BUFFER_SIZE = 1024
 _ENV_LIBRARY_PATH = "HANDUMI_SURVIVE_LIB"
@@ -180,6 +181,12 @@ def _bind_library(library_path: Path) -> ctypes.CDLL:
         ]
         lib.handumi_survive_transform_pose.restype = ctypes.c_int
 
+    if hasattr(lib, "handumi_survive_read_lighthouse"):
+        lib.handumi_survive_read_lighthouse.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(LightBatch), ctypes.c_size_t,
+        ]
+        lib.handumi_survive_read_lighthouse.restype = ctypes.c_int
+
     lib.handumi_survive_step.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_CHandumiSurviveSample),
@@ -252,6 +259,19 @@ class LibsurviveBackend:
             detail = err_buf.value.decode("utf-8", errors="replace").strip()
             raise RuntimeError(detail or "无法初始化 libsurvive 会话")
         self._handle = int(handle)
+
+    def read_lighthouse(self) -> LightBatch:
+        """首次开启诊断，随后在轮询线程中读取并清空自上个窗口以来的光扫。"""
+        if self._lib is None or self._handle is None:
+            raise RuntimeError("libsurvive 会话尚未打开")
+        read = getattr(self._lib, "handumi_survive_read_lighthouse", None)
+        batch = LightBatch()
+        if read is None or read(self._handle, ctypes.byref(batch), ctypes.sizeof(batch)):
+            raise RuntimeError(
+                "无法读取 Lighthouse 诊断，请运行 bash install.sh --device vive 重新编译原生库，"
+                "或指定 --no-lighthouse-diagnostics 仅录制图像和位姿"
+            )
+        return batch
 
     def step(self) -> SurviveStepSample:
         """执行一次底层轮询并返回最新位姿与电量快照。"""

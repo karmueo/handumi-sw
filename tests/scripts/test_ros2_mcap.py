@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import struct
 import subprocess
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 import yaml
@@ -18,6 +22,7 @@ from handumi.cameras.base import CameraSample
 from handumi.cameras.opencv import OpenCVCameraDevice
 from handumi.scripts import cli
 from handumi.scripts.record_mcap import (
+    _format_status_markdown,
     _RerunMcapViewer,
     build_parser,
     resolve_capture_settings,
@@ -304,8 +309,7 @@ def test_resolve_capture_settings_from_rig_and_cli_overrides(tmp_path: Path) -> 
     args = parser.parse_args(["--rig-config", str(rig_path), "--width", "640", "--camera-device", "0"])
     settings = resolve_capture_settings(args, rig_explicit=True)
     assert settings.output_dir.parent == Path("outputs")
-    assert settings.output_dir.name.startswith("camera_vivetracker_")
-    assert len(settings.output_dir.name.removeprefix("camera_vivetracker_")) == 15
+    assert re.fullmatch(r"mcap_handumi_\d{4}(-\d{2}){4}_\d{2}", settings.output_dir.name)
     assert settings.camera_device == 0
     assert settings.width == 640
     assert settings.height == 720
@@ -322,6 +326,21 @@ def test_resolve_capture_settings_from_rig_and_cli_overrides(tmp_path: Path) -> 
     args_placeholder = parser.parse_args(["--rig-config", str(rig_path)])
     with pytest.raises(ValueError, match="REPLACE_WITH_CAMERA"):
         resolve_capture_settings(args_placeholder, rig_explicit=True)
+
+
+@pytest.mark.parametrize("option", ["-name", "-n", "--name"])
+def test_mcap_output_name(tmp_path: Path, option: str) -> None:
+    """验证各名称选项均在指定根目录下创建录包路径。"""
+    args = build_parser().parse_args(["-o", str(tmp_path), option, "trial", "--camera-device", "0"])
+    assert resolve_capture_settings(args).output_dir == tmp_path / "trial"
+
+
+@pytest.mark.parametrize("name", ["", " ", ".", "..", "../bag", "/bag", "a/b"])
+def test_mcap_invalid_name(name: str) -> None:
+    """拒绝空名称和可能改变输出层级的路径。"""
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(["-n", name])
+    assert error.value.code == 2
 
 
 class _FakeTracker:
@@ -393,12 +412,33 @@ def _make_pose_sample(seq: int, stamp_ns: int, x: float) -> ControllerPairSample
     )
 
 
-def test_run_mcap_capture_standby_cancel_creates_nothing(tmp_path: Path) -> None:
-    """待机预览期间按 q 退出时，不应生成输出目录。"""
+@pytest.mark.parametrize("stage", ["standby", "recording"])
+def test_mcap_status_uses_large_text_for_every_line(tmp_path: Path, stage: str) -> None:
+    """待机和录制时，含路径、话题和快捷键的所有行均使用一级标题。"""
+    args = build_parser().parse_args(["-o", str(tmp_path / "bag_test"), "--camera-device", "0"])
+    markdown = _format_status_markdown(
+        stage=stage, settings=resolve_capture_settings(args, rig_explicit=False),
+        camera_ok=True, tracker_ok=True, image_count=12, pose_count=34, elapsed_s=1.5,
+    )
+    lines = markdown.split("\n\n")
+    assert len(lines) == 10
+    assert all(line.startswith("# ") and "`" not in line for line in lines)
+    assert r"bag\_test" in lines[-2]
+    assert "Space / Enter" in lines[-1]
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_run_mcap_capture_standby_cancel_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    interactive: bool,
+) -> None:
+    """待机时终端在日志后重绘，重定向时去重，按 q 退出不生成输出目录。"""
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: interactive)
+    monkeypatch.setattr("handumi.scripts.record_mcap._PREVIEW_INTERVAL_S", 0.0)
     out_dir = tmp_path / "cancelled_bag"
     parser = build_parser()
     args = parser.parse_args(
-        ["-o", str(out_dir), "--camera-device", "0", "--no-preview"]
+        ["-o", str(out_dir.parent), "-n", out_dir.name, "--camera-device", "0", "--no-preview"]
     )
     settings = resolve_capture_settings(args, rig_explicit=False)
 
@@ -407,14 +447,30 @@ def test_run_mcap_capture_standby_cancel_creates_nothing(tmp_path: Path) -> None
         [CameraSample(image=np.zeros((16, 16, 3), dtype=np.uint8), capture_time_ns=time.monotonic_ns(), sequence=1)],
         [],
     )
-    keys = iter(["", "q"])
+
+    def keys():
+        """在两次状态刷新之间插入一条设备日志。"""
+        yield ""
+        print("Tracker log")
+        yield ""
+        yield "q"
+
+    key_stream = keys()
     summary = run_mcap_capture(
         settings,
         tracker=tracker,
         camera=camera,
-        read_key_override=lambda: next(keys, "q"),
+        read_key_override=lambda: next(key_stream, "q"),
     )
     assert summary is None
+    output = capsys.readouterr().out
+    prompt = "[STANDBY] 相机: 就绪 | Tracker: 追踪中 | 按 Space/Enter 开始录制"
+    if interactive:
+        assert output.count(prompt) == 2
+        assert output.rstrip().endswith("Tracker log\n\r\033[2K" + prompt)
+    else:
+        assert output.count(prompt) == 1
+        assert "\033" not in output
     assert not out_dir.exists()
     assert tracker.started and tracker.stopped
     assert camera.connected and camera.disconnected
@@ -427,7 +483,9 @@ def test_run_mcap_capture_keyboard_record_and_flush(tmp_path: Path) -> None:
     args = parser.parse_args(
         [
             "-o",
-            str(out_dir),
+            str(out_dir.parent),
+            "-n",
+            out_dir.name,
             "--camera-device",
             "0",
             "--no-preview",
@@ -512,7 +570,9 @@ def test_run_mcap_capture_duration_auto_stop(tmp_path: Path) -> None:
     args = parser.parse_args(
         [
             "-o",
-            str(out_dir),
+            str(out_dir.parent),
+            "-n",
+            out_dir.name,
             "--rig-config",
             str(tmp_path / "nonexistent_rig.yaml"),
             "--camera-device",
@@ -578,7 +638,9 @@ def test_run_mcap_capture_closes_spawned_viewer_on_exit(
     args = parser.parse_args(
         [
             "-o",
-            str(out_dir),
+            str(out_dir.parent),
+            "-n",
+            out_dir.name,
             "--rig-config",
             str(tmp_path / "missing_rig.yaml"),
             "--camera-device",
@@ -620,9 +682,10 @@ def test_run_mcap_capture_closes_spawned_viewer_on_exit(
     assert dummy_viewer.disconnected is True
 
 
-def test_rerun_viewer_reuses_jpeg_and_caches_static_tracker_children() -> None:
-    """验证预览优先复用 JPEG、跳过重复上传，且静态坐标轴只记录一次。"""
+def test_rerun_viewer_logs_rgb_and_caches_static_tracker_children() -> None:
+    """验证预览直接发送 RGB 图像，且静态坐标轴只记录一次。"""
     from unittest.mock import MagicMock
+
     import rerun as rr
 
     stream = MagicMock()
@@ -631,11 +694,9 @@ def test_rerun_viewer_reuses_jpeg_and_caches_static_tracker_children() -> None:
     stream.reset_mock()
 
     pose = _make_pose_sample(1, 1_000_000_000, 0.1)
-    # 首次追踪并传入已编码 JPEG：应记录 EncodedImage、Transform3D 以及 axes/origin。
     viewer.log_frame(
         stamp_ns=1_000_000_000,
         image=np.zeros((1080, 1920, 3), dtype=np.uint8),
-        jpeg_bytes=b"cached_jpeg",
         pose_sample=pose,
         status_markdown="ok",
     )
@@ -643,6 +704,7 @@ def test_rerun_viewer_reuses_jpeg_and_caches_static_tracker_children() -> None:
     assert "camera" in logged_paths
     camera_calls = [call for call in stream.log.call_args_list if call.args[0] == "camera"]
     assert len(camera_calls) == 1
+    assert isinstance(camera_calls[0].args[1], rr.Image)
     assert not camera_calls[0].kwargs.get("static", False)
     assert "tracking/tracker" in logged_paths
     assert "tracking/tracker/axes" in logged_paths
@@ -661,14 +723,16 @@ def test_rerun_viewer_reuses_jpeg_and_caches_static_tracker_children() -> None:
     assert logged_paths == ["tracking/tracker", "capture_status"]
 
 
-def test_run_mcap_capture_reuses_encoded_jpeg_for_preview(tmp_path: Path) -> None:
-    """验证录制阶段将 MCAP 编码好的 JPEG 直接复用给预览且同帧不重复上传。"""
+def test_run_mcap_capture_previews_rgb_once(tmp_path: Path) -> None:
+    """验证 RGB 样本只交给预览器缩放一次，避免预览复用全尺寸录制 JPEG。"""
     out_dir = tmp_path / "reuse_jpeg_bag"
     parser = build_parser()
     args = parser.parse_args(
         [
             "-o",
-            str(out_dir),
+            str(out_dir.parent),
+            "-n",
+            out_dir.name,
             "--rig-config",
             str(tmp_path / "missing_rig.yaml"),
             "--camera-device",
@@ -714,9 +778,10 @@ def test_run_mcap_capture_reuses_encoded_jpeg_for_preview(tmp_path: Path) -> Non
         writer_factory=factory_with_inject,
     )
     assert summary is not None
-    jpeg_calls = [c for c in spy_viewer.calls if c.get("jpeg_bytes") is not None]
-    assert len(jpeg_calls) == 1
-    assert jpeg_calls[0]["jpeg_bytes"].startswith(b"\xff\xd8")
+    images = [c["image"] for c in spy_viewer.calls if c["image"] is not None]
+    assert len(images) == 1
+    assert images[0].shape == (64, 64, 3)
+    assert all(c.get("jpeg_bytes") is None for c in spy_viewer.calls)
 
 
 def test_bag_writer_validation_and_close_failure_handling(tmp_path: Path) -> None:
@@ -773,6 +838,27 @@ def test_resolve_capture_settings_rejects_empty_frame_ids(tmp_path: Path) -> Non
         )
 
 
+def test_mcap_viewer_collapses_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """使用真实 Rerun 蓝图检查预览启动时的 Selection 面板状态。"""
+    from unittest.mock import Mock
+
+    import rerun as rr
+
+    from handumi.scripts import _mcap_preview
+
+    stream = Mock()
+    monkeypatch.setattr(_mcap_preview, "pick_free_port", lambda: 12345)
+    monkeypatch.setattr(_mcap_preview.subprocess, "Popen", Mock())
+    monkeypatch.setattr(_mcap_preview, "register_viewer_process", Mock())
+    monkeypatch.setattr(_mcap_preview, "wait_viewer_ready", lambda *args: True)
+    monkeypatch.setattr(rr, "RecordingStream", lambda name: stream)
+    monkeypatch.setattr(rr, "connect_grpc", Mock())
+
+    assert _mcap_preview.start_mcap_viewer(False) is not None
+    blueprint = stream.send_blueprint.call_args.args[0]
+    assert blueprint.selection_panel.state == "collapsed"
+
+
 def test_start_mcap_viewer_degrades_gracefully_on_launch_or_connect_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -781,6 +867,7 @@ def test_start_mcap_viewer_degrades_gracefully_on_launch_or_connect_error(
 
     from handumi.scripts import _mcap_preview
 
+    monkeypatch.setattr(_mcap_preview, "pick_free_port", lambda: 12345)
     monkeypatch.setattr(_mcap_preview.subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no rerun")))
     assert _mcap_preview.start_mcap_viewer(False) is None
     assert "继续无预览采集" in capsys.readouterr().err
@@ -814,8 +901,6 @@ def test_v4l2_camera_device_streams_1based_samples_and_propagates_errors(
     """V4L2MjpegCameraDevice 映射 1-based 序号，支持按时间解码采样并在异常时抛错。"""
     import threading
 
-    import cv2
-
     from handumi.cameras import v4l2
     from handumi.cameras.base import CameraFrameUnavailable
     from handumi.cameras.v4l2 import MjpegFrame, V4L2MjpegCameraDevice
@@ -833,7 +918,8 @@ def test_v4l2_camera_device_streams_1based_samples_and_propagates_errors(
     closed = []
 
     class _FakeLowLevelV4L2:
-        def __init__(self, device, width, height, fps) -> None:
+        def __init__(self, device, width, height, fps, *, controls) -> None:
+            """模拟接收视频模式和手动控制参数的底层设备。"""
             self.timestamp_source = None
             self._idx = 0
 
@@ -953,7 +1039,7 @@ def test_mcap_uses_only_v4l2_mjpg_and_rejects_non_mjpg_or_camera_backend_flag(
 def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """V4L2 样本直接透传原始 JPEG 与驱动时间戳，并在收尾打印 timestamp_source 提示。"""
+    """验证预览降帧缩图时 MCAP 仍逐帧保留原始 JPEG、时间间隔和时间戳来源。"""
     from handumi.cameras.v4l2 import V4L2CameraSample
     from handumi.scripts import record_mcap
 
@@ -961,23 +1047,35 @@ def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
     parser = build_parser()
     args = parser.parse_args(
         [
-            "-o", str(out_dir),
+            "-o", str(out_dir.parent), "-n", out_dir.name,
             "--rig-config", str(tmp_path / "missing_rig.yaml"),
             "--camera-device", "0",
             "--auto-start",
-            "--duration", "0.08",
+            "--duration", "0.31",
         ]
     )
     settings = resolve_capture_settings(args, rig_explicit=False)
 
     now_ns = time.monotonic_ns()
-    raw_jpeg = b"\xff\xd8\xff\xe0v4l2_raw_jpeg\xff\xd9"
+    ok, encoded = cv2.imencode(".jpg", np.full((1080, 1920, 3), 128, dtype=np.uint8))
+    assert ok
+    raw_jpeg = encoded.tobytes()
+    clock = 0.0
+
+    def advance_clock(_seconds: float) -> None:
+        """每轮推进一帧，模拟约 30 FPS 的相机。"""
+        nonlocal clock
+        clock += 0.034
+
+    monkeypatch.setattr(record_mcap, "time", SimpleNamespace(
+        monotonic=lambda: clock, sleep=advance_clock,
+        time_ns=time.time_ns, monotonic_ns=time.monotonic_ns,
+    ))
     tracker = _FakeTracker([], [_make_pose_sample(1, now_ns + 1_000_000, 0.2)])
 
     class _FakeV4L2Camera:
         def __init__(self) -> None:
             self.timestamp_source = None
-            self._frames: list[V4L2CameraSample] = []
 
         def connect(self) -> None:
             pass
@@ -987,18 +1085,13 @@ def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
 
         def inject(self) -> None:
             self.timestamp_source = "soe"
-            self._frames.append(
-                V4L2CameraSample(
-                    jpeg=raw_jpeg,
-                    capture_time_ns=now_ns + 2_000_000,
-                    sequence=1,
-                    received_time_ns=now_ns + 5_000_000,
-                    driver_sequence=0,
-                )
-            )
 
         def samples_since(self, after_sequence: int = 0) -> list[V4L2CameraSample]:
-            return [f for f in self._frames if f.sequence > after_sequence]
+            """录制期间每次轮询返回一帧，时间戳间隔为 1/30 秒。"""
+            if not self.timestamp_source:
+                return []
+            stamp = now_ns + after_sequence * 33_333_333
+            return [V4L2CameraSample(raw_jpeg, stamp, after_sequence + 1, stamp, after_sequence)]
 
     class _SpyViewer:
         def __init__(self) -> None:
@@ -1033,8 +1126,12 @@ def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
         writer_factory=factory_with_inject,
     )
     assert summary is not None
-    assert summary.image_count == 1
-    assert any(c.get("jpeg_bytes") == raw_jpeg for c in spy_viewer.calls)
+    assert summary.image_count == 11
+    previews = [c["image"] for c in spy_viewer.calls if c["image"] is not None]
+    assert len(spy_viewer.calls) == 5
+    assert len(previews) == 5
+    for image in previews:
+        assert image.shape == (360, 640, 3)
     assert "--timestamp-source soe" in capsys.readouterr().out
 
     with summary.mcap_path.open("rb") as stream:
@@ -1046,7 +1143,24 @@ def test_run_mcap_capture_passes_through_v4l2_jpeg_and_reports_timestamp_source(
         image_msgs = [
             msg.data for _, channel, msg in reader.iter_messages() if channel.topic == "/camera/image_raw/compressed"
         ]
-    assert len(image_msgs) == 1
-    _, _, _, fmt, data = _decode_compressed_image_cdr(image_msgs[0])
-    assert fmt == "jpeg"
-    assert data == raw_jpeg
+    assert len(image_msgs) == 11
+    stamps = []
+    for msg in image_msgs:
+        sec, ns, _, fmt, data = _decode_compressed_image_cdr(msg)
+        assert fmt == "jpeg"
+        assert data == raw_jpeg
+        stamps.append(sec * 1_000_000_000 + ns)
+    assert np.all(np.diff(stamps) == 33_333_333)
+
+
+def test_mjpeg_preview_skips_bad_frames() -> None:
+    """跳过损坏帧，低分辨率图像保持尺寸并正确转换为 RGB。"""
+    from handumi.scripts._mcap_preview import decode_mjpeg_preview
+
+    assert decode_mjpeg_preview(b"invalid", 1920) is None
+    assert decode_mjpeg_preview(b"", 1920) is None
+    ok, jpeg = cv2.imencode(".jpg", np.full((48, 64, 3), (0, 0, 255), dtype=np.uint8))
+    assert ok
+    rgb = decode_mjpeg_preview(jpeg.tobytes(), 64)
+    assert rgb.shape == (48, 64, 3)
+    np.testing.assert_allclose(rgb[0, 0], [255, 0, 0], atol=2)

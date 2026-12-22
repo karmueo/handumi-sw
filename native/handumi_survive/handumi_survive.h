@@ -1,6 +1,6 @@
 /**
  * @file handumi_survive.h
- * @brief HandUMI 对 libsurvive 的轻量 C 包装接口，用于按序列号读取 Vive Tracker 位姿与电量。
+ * @brief HandUMI 对 libsurvive 的轻量 C 包装接口，用于按序列号读取 Vive Tracker 位姿、电量和基站光扫。
  */
 
 #ifndef HANDUMI_SURVIVE_H
@@ -39,6 +39,60 @@ typedef struct HandumiSurviveSample {
     char serial[32];           /**< 实际匹配到的 Tracker 序列号（以 NUL 结尾）。 */
     char codename[16];         /**< 实际匹配到的 libsurvive 设备代号（以 NUL 结尾）。 */
 } HandumiSurviveSample;
+
+/** @brief 每个轮询窗口最多缓存的事件数，溢出量随窗口输出。 */
+#define HANDUMI_LIGHT_CAPACITY 4096
+/** @brief libsurvive 支持的最大基站数量。 */
+#define HANDUMI_STATION_CAPACITY 16
+
+/** @brief 按基站通道归属的光扫或同步脉冲，未解码时保留原始计数。 */
+typedef struct HandumiLightEvent {
+    int64_t monotonic_ns;    /**< 光扫回调的主机单调时间（纳秒）。 */
+    double angle;            /**< 实测扫描角（弧度），未解码时为 NaN。 */
+    double predicted;        /**< 用最近 IMU 位姿预测的扫描角（弧度），不可用时为 NaN。 */
+    uint32_t ticks;          /**< 设备原始 32 位时钟计数，可能回绕。 */
+    int32_t pose_delta;      /**< 光扫减最近位姿的设备时钟计数，INT32_MIN 表示无位姿。 */
+    int32_t sensor;          /**< 传感器编号，负值表示同步。 */
+    int32_t plane;           /**< 解码平面 0 或 1，未解码时为 -1。 */
+    int32_t code;            /**< 一代 acode，二代光扫半周期标志或同步 ootx 位。 */
+    int32_t sweep_ticks;     /**< 一代光扫相对同步的计数。 */
+    uint32_t length;         /**< 一代脉冲宽度计数。 */
+    uint8_t generation;      /**< 基站代际 1 或 2。 */
+    uint8_t channel;         /**< 硬件通道，与运行时基站索引区分。 */
+    uint8_t sync_gen;        /**< 二代同步回调的 gen 位。 */
+    uint8_t raw;             /**< 是否有对应的原始光扫或同步回调。 */
+} HandumiLightEvent;
+
+/** @brief 窗口结束时的运行时基站标定状态。 */
+typedef struct HandumiStation {
+    double pose[7];          /**< 与 Tracker 同系的基站位姿，米和 xyzw 四元数。 */
+    uint32_t id;             /**< 基站硬件标识。 */
+    int32_t channel;         /**< 硬件通道，未使用的槽位为 -1。 */
+    int32_t positioned;      /**< 是否具有有效的基站位姿。 */
+    int32_t ootx;            /**< 是否具有光学校正参数。 */
+    int32_t disabled;        /**< 基站是否被禁用。 */
+} HandumiStation;
+
+/** @brief 一个光扫统计窗口，按回调顺序返回事件和基站快照。 */
+typedef struct HandumiLightBatch {
+    int64_t start_ns;        /**< 上次读取的主机单调时钟（纳秒）。 */
+    int64_t end_ns;          /**< 读取时的主机单调时钟（纳秒）。 */
+    uint32_t count;          /**< 实际写入的事件条数。 */
+    uint32_t dropped;        /**< 缓冲区满时丢弃的事件条数。 */
+    int32_t timebase_hz;     /**< Tracker 设备时钟频率（Hz）。 */
+    int32_t sensor_count;    /**< Tracker 传感器总数。 */
+    HandumiStation stations[HANDUMI_STATION_CAPACITY]; /**< 按运行时索引排列的基站。 */
+    HandumiLightEvent events[HANDUMI_LIGHT_CAPACITY];  /**< 原始光扫和同步事件。 */
+} HandumiLightBatch;
+
+/**
+ * @brief 在轮询线程中读取并清空光扫缓存。首次调用启用诊断并返回空窗口。
+ * @param handle 已启动的会话，调用时须与 step、close 串行。
+ * @param batch 接收窗口结果的缓冲区。
+ * @param size 调用方结构体字节数，用于检查 ABI。
+ * @return 成功返回 0，参数错误或分配失败返回 -1。
+ */
+int handumi_survive_read_lighthouse(HandumiSurviveHandle *handle, HandumiLightBatch *batch, size_t size);
 
 /**
  * @brief 创建并启动一个 libsurvive Tracker 追踪会话。

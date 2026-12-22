@@ -1,6 +1,6 @@
 /**
  * @file handumi_survive.c
- * @brief 基于 libsurvive 的 Vive Tracker 位姿与电量采集包装实现。
+ * @brief 基于 libsurvive 的 Vive Tracker 位姿、电量和 Lighthouse 光扫采集包装实现。
  *
  * 核心回调、姿态有效性校验与电量占位过滤逻辑参考 libsurvive/vive-tracker-demo.c。
  */
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <survive.h>
+#include <survive_reproject.h>
 #include <time.h>
 
 /**
@@ -22,6 +23,13 @@
  */
 struct HandumiSurviveHandle {
     SurviveContext *ctx;          /**< libsurvive 运行时上下文指针。 */
+    HandumiLightBatch *light;     /**< 仅录制光扫时分配的窗口缓存。 */
+    HandumiLightEvent *pending;   /**< 光扫解码期间关联到同步触发的角度回调。 */
+    sync_process_func prior_sync;                /**< 已安装的同步回调，可能包含全局场景求解。 */
+    sweep_process_func prior_sweep;              /**< 二代光扫解码回调。 */
+    sweep_angle_process_func prior_sweep_angle;  /**< 二代角度融合回调。 */
+    light_process_func prior_light;              /**< 一代光扫解码回调。 */
+    angle_process_func prior_angle;              /**< 一代角度融合回调。 */
     HandumiSurviveSample latest;  /**< 最近一次由回调和轮询维护的样本快照。 */
     SurvivePose world_to_frame;   /**< 世界坐标系到目标桌面坐标系的刚体逆变换。 */
     int has_frame;                /**< 是否已加载并启用桌面坐标系变换（0/1）。 */
@@ -280,6 +288,232 @@ static void export_survive_pose(const SurvivePose *src, double out_pos[3], doubl
         out_wxyz[2] = (double)src->Rot[2];
         out_wxyz[3] = (double)src->Rot[3];
     }
+}
+
+/**
+ * @brief 为目标 Tracker 保留光扫事件，满时计数并继续正常定位。
+ * @param so 产生光扫的设备。
+ * @param generation 基站代际。
+ * @param channel 硬件通道。
+ * @param sensor 感光器编号，负值表示同步。
+ * @param ticks 原始硬件时间。
+ * @return 对应的写入位置，未采集时为空。
+ */
+static HandumiLightEvent *new_light(SurviveObject *so, int generation, int channel, int sensor, uint32_t ticks) {
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 当前采集会话。 */
+    if ((!handle->latest.serial[0] && !handle->target_serial[0]) ||
+        !matches_tracker(handle, so) || channel < 0 || channel >= NUM_GEN2_LIGHTHOUSES) {
+        return NULL;
+    }
+    HandumiLightBatch *batch = handle->light;  /**< 本轮写入缓存。 */
+    if (batch->count == HANDUMI_LIGHT_CAPACITY) {
+        batch->dropped++;
+        return NULL;
+    }
+    batch->timebase_hz = so->timebase_hz;
+    batch->sensor_count = so->sensor_ct;
+    HandumiLightEvent *event = &batch->events[batch->count++];  /**< 当前光扫槽位。 */
+    *event = (HandumiLightEvent){
+        .monotonic_ns = monotonic_time_ns(), .angle = NAN, .predicted = NAN,
+        .ticks = ticks, .pose_delta = INT32_MIN, .sensor = sensor, .plane = -1,
+        .generation = generation, .channel = channel, .raw = 1,
+    };
+    return event;
+}
+
+/**
+ * @brief 在默认解算器融合本次光扫前，按最近的 IMU 世界位姿重投影传感器。
+ * @param so 当前设备，感光器坐标位于 IMU 系。
+ * @param station 运行时基站索引。
+ * @param sensor 感光器编号。
+ * @param ticks 实测光扫时钟。
+ * @param plane 扫描平面。
+ * @param angle 实测角（弧度）。
+ */
+static void record_angle(SurviveObject *so, int station, int sensor, uint32_t ticks, int plane, FLT angle) {
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 当前会话。 */
+    if (station < 0 || station >= NUM_GEN2_LIGHTHOUSES || !matches_tracker(handle, so)) {
+        return;
+    }
+    BaseStationData *base = &so->ctx->bsd[station];  /**< 解算器实际使用的基站。 */
+    HandumiLightEvent *event = handle->pending;  /**< 默认光扫处理函数同步触发角度回调。 */
+    if (!event || event->ticks != ticks || event->sensor != sensor || event->channel != base->mode) {
+        /* 回放驱动也可能直接提供角度，不将这种记录计为原始命中。 */
+        if (handle->light->count == HANDUMI_LIGHT_CAPACITY) {
+            return;
+        }
+        event = new_light(so, so->ctx->lh_version + 1, base->mode, sensor, ticks);
+        if (!event) {
+            return;
+        }
+        event->raw = 0;
+    }
+    event->plane = plane;
+    event->angle = angle;
+    if (!so->OutPose_timecode || !handle->latest.pose_valid || so->timebase_hz <= 0) {
+        return;
+    }
+    /* 先在 32 位计数域内相减，跨回绕时仍能得到相邻事件的有符号间隔。 */
+    event->pose_delta = (int32_t)(ticks - (uint32_t)so->OutPose_timecode);
+    if (fabs((double)event->pose_delta) > so->timebase_hz * 0.020 ||
+        event->monotonic_ns - handle->latest.pose_monotonic_ns > 50000000LL ||
+        !base->PositionSet || !valid_pose(&base->Pose) || !valid_pose(&so->OutPoseIMU) ||
+        !so->sensor_locations || sensor < 0 || sensor >= so->sensor_ct || plane < 0 || plane > 1 ||
+        so->ctx->lh_version != event->generation - 1) {
+        return;
+    }
+    survive_reproject_full_xy_fn_t project = survive_reproject_model(so->ctx)->reprojectAxisFullFn[plane];  /**< 对应代际和平面的投影函数。 */
+    if (!project) {
+        return;
+    }
+    const FLT *point = so->sensor_locations + sensor * 3;  /**< IMU 系传感器位置（米）。 */
+    LinmathPoint3d scaled;  /**< 与定位器一致，绕追踪参考系原点缩放后的感光器坐标。 */
+    if (so->sensor_scale > 0 && so->sensor_scale != 1) {
+        SurvivePose inverse = InvertPoseRtn(&so->imu2trackref);  /**< 追踪参考系到 IMU 系。 */
+        LinmathPoint3d ref;  /**< 追踪参考系下的感光器坐标。 */
+        ApplyPoseToPoint(ref, &so->imu2trackref, point);
+        scale3d(ref, ref, so->sensor_scale);
+        ApplyPoseToPoint(scaled, &inverse, ref);
+        point = scaled;
+    }
+    SurvivePose world_to_lh = InvertPoseRtn(&base->Pose);  /**< 未施加桌面变换的世界系到基站系。 */
+    event->predicted = project(&so->OutPoseIMU, point, &world_to_lh, &base->fcal[plane]);
+}
+
+/**
+ * @brief 记录二代同步脉冲的通道、设备计数、OOTX 和 gen 位，随后调用原处理函数。
+ * @param so 产生事件的设备。
+ * @param channel 硬件通道。
+ * @param ticks 原始设备时钟计数。
+ * @param ootx 同步数据位。
+ * @param gen 二代同步标志。
+ */
+static void capture_sync(SurviveObject *so, survive_channel channel, uint32_t ticks, bool ootx, bool gen) {
+    HandumiLightEvent *event = new_light(so, 2, channel, -1, ticks);  /**< 当前同步事件。 */
+    if (event) {
+        event->code = ootx;
+        event->sync_gen = gen;
+    }
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 原同步回调所在会话。 */
+    handle->prior_sync(so, channel, ticks, ootx, gen);
+}
+
+/**
+ * @brief 保存二代原始光扫，解码失败时仍保留设备时间、传感器和半周期位。
+ * @param so 产生事件的设备。
+ * @param channel 硬件通道。
+ * @param sensor 感光器编号，负值表示同步。
+ * @param ticks 原始设备时钟计数。
+ * @param half 半周期标志。
+ */
+static void capture_sweep(SurviveObject *so, survive_channel channel, int sensor, uint32_t ticks, bool half) {
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 缓存当前待解码事件的会话。 */
+    handle->pending = new_light(so, 2, channel, sensor, ticks);
+    if (handle->pending) {
+        handle->pending->code = half;
+    }
+    handle->prior_sweep(so, channel, sensor, ticks, half);
+    handle->pending = NULL;
+}
+
+/**
+ * @brief 将二代解码平面和弧度角关联到光扫，保留默认融合处理。
+ * @param so 产生事件的设备。
+ * @param channel 硬件通道。
+ * @param sensor 感光器编号，负值表示同步。
+ * @param ticks 原始设备时钟计数。
+ * @param plane 扫描平面。
+ * @param angle 实测角（弧度）。
+ */
+static void capture_sweep_angle(SurviveObject *so, survive_channel channel, int sensor, uint32_t ticks, int8_t plane, FLT angle) {
+    if (channel < NUM_GEN2_LIGHTHOUSES) {
+        record_angle(so, so->ctx->bsd_map[channel], sensor, ticks, plane, angle);
+    }
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 原二代角度回调所在会话。 */
+    handle->prior_sweep_angle(so, channel, sensor, ticks, plane, angle);
+}
+
+/**
+ * @brief 保存一代已分站的光扫与同步事件，包括脉冲宽度及相对同步的设备计数。
+ * @param so 产生事件的设备。
+ * @param sensor 感光器编号，负值表示同步。
+ * @param code 一代轴与同步编码。
+ * @param offset 扫内时间计数。
+ * @param ticks 原始设备时钟计数。
+ * @param length 脉冲宽度计数。
+ * @param channel 硬件通道。
+ */
+static void capture_light(SurviveObject *so, int sensor, int code, int offset, uint32_t ticks, uint32_t length, uint32_t channel) {
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 缓存当前待解码事件的会话。 */
+    handle->pending = new_light(so, 1, channel, sensor, ticks);
+    if (handle->pending) {
+        handle->pending->code = code;
+        handle->pending->sweep_ticks = offset;
+        handle->pending->length = length;
+    }
+    handle->prior_light(so, sensor, code, offset, ticks, length, channel);
+    handle->pending = NULL;
+}
+
+/**
+ * @brief 记录一代扫描轴及实测角（弧度），向原定位器转发完整参数。
+ * @param so 产生事件的设备。
+ * @param sensor 感光器编号，负值表示同步。
+ * @param code 一代轴与同步编码。
+ * @param ticks 原始设备时钟计数。
+ * @param length 脉冲宽度（秒）。
+ * @param angle 实测角（弧度）。
+ * @param station 基站索引。
+ */
+static void capture_angle(SurviveObject *so, int sensor, int code, uint32_t ticks, FLT length, FLT angle, uint32_t station) {
+    record_angle(so, station, sensor, ticks, code & 1, angle);
+    HandumiSurviveHandle *handle = so->ctx->user_ptr;  /**< 原一代角度回调所在会话。 */
+    handle->prior_angle(so, sensor, code, ticks, length, angle, station);
+}
+
+int handumi_survive_read_lighthouse(HandumiSurviveHandle *handle, HandumiLightBatch *batch, size_t size) {
+    if (!handle || !handle->ctx || !batch || size != sizeof(*batch)) {
+        return -1;
+    }
+    _Static_assert(HANDUMI_STATION_CAPACITY == NUM_GEN2_LIGHTHOUSES, "基站槽位数量不匹配");
+    SurviveContext *ctx = handle->ctx;  /**< 与轮询调用共享同一上下文锁。 */
+    if (!handle->light) {
+        handle->light = calloc(1, sizeof(*batch));
+        if (!handle->light) {
+            return -1;
+        }
+        /* 驱动启动后可能已挂接场景求解器，必须保留原回调链。 */
+        handle->prior_sync = survive_install_sync_fn(ctx, capture_sync);
+        handle->prior_sweep = survive_install_sweep_fn(ctx, capture_sweep);
+        handle->prior_sweep_angle = survive_install_sweep_angle_fn(ctx, capture_sweep_angle);
+        handle->prior_light = survive_install_light_fn(ctx, capture_light);
+        handle->prior_angle = survive_install_angle_fn(ctx, capture_angle);
+    }
+    memcpy(batch, handle->light, offsetof(HandumiLightBatch, events) + handle->light->count * sizeof(HandumiLightEvent));
+    handle->light->count = handle->light->dropped = 0;
+    batch->end_ns = monotonic_time_ns();
+    handle->light->start_ns = batch->end_ns;
+    for (int i = 0; i < HANDUMI_STATION_CAPACITY; i++) {  /**< libsurvive 基站索引。 */
+        const BaseStationData *base = &ctx->bsd[i];  /**< 窗口末尾的运行时状态。 */
+        HandumiStation *station = &batch->stations[i];  /**< 返回给录制线程的快照。 */
+        station->channel = base->mode >= NUM_GEN2_LIGHTHOUSES ? -1 : base->mode;
+        station->id = base->BaseStationID;
+        station->ootx = base->OOTXSet;
+        station->disabled = base->disable;
+        if (station->channel >= 0 && base->PositionSet && valid_pose(&base->Pose)) {
+            SurvivePose pose = base->Pose;  /**< 依次应用和 Tracker 相同的地面及桌面变换。 */
+            pose.Pos[2] -= ctx->floor_offset;
+            if (handle->has_frame) {
+                ApplyPoseToPose(&pose, &handle->world_to_frame, &pose);
+            }
+            export_survive_pose(&pose, station->pose, NULL);
+            for (int j = 0; j < 4; j++) {  /**< 将 wxyz 排列为 ROS 使用的 xyzw。 */
+                station->pose[3 + j] = pose.Rot[(j + 1) % 4];
+            }
+            station->positioned = 1;
+        }
+    }
+    return 0;
 }
 
 /**
@@ -624,5 +858,6 @@ void handumi_survive_close(HandumiSurviveHandle *handle) {
         pthread_mutex_destroy(&handle->diag_lock);
         handle->diag_lock_initialized = 0;
     }
+    free(handle->light);
     free(handle);
 }

@@ -10,8 +10,8 @@ import termios
 import threading
 import time
 import tty
-from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,11 +22,13 @@ import yaml
 
 from handumi.calibration.control_tcp import ControllerTcpCalibration
 from handumi.calibration.vive_frame import load_desk_frame
-from handumi.cameras.v4l2 import V4L2MjpegCameraDevice
+from handumi.cameras.v4l2 import V4L2Controls, V4L2MjpegCameraDevice
 from handumi.scripts._mcap_preview import (
     RerunMcapViewer,
+    decode_mjpeg_preview,
     encode_jpeg,
     start_mcap_viewer,
+    status_heading,
 )
 from handumi.scripts._umi_session import (
     _effective_rig_config,
@@ -35,11 +37,14 @@ from handumi.scripts._umi_session import (
     umi_runtime_options,
 )
 from handumi.tracking.base import ControllerPairSample
-from handumi.tracking.vive import ViveTrackingProvider
+from handumi.tracking.lighthouse import LightBatch
+from handumi.tracking.vive import LighthouseDrainError, ViveTrackingProvider
 from handumi.utils.ros2_mcap import (
+    LIGHTHOUSE_TOPIC,
     BagSummary,
     Ros2McapBagWriter,
     validate_bag_directory,
+    validate_bag_topics,
 )
 
 DEFAULT_IMAGE_TOPIC = "/camera/image_raw/compressed"
@@ -62,7 +67,7 @@ def _start_mcap_viewer(no_preview: bool) -> RerunMcapViewer | None:
 
 @dataclass(frozen=True)
 class CaptureSettings:
-    """``handumi mcap`` 的已解析采集配置。"""
+    """``handumi mcap`` 的已解析采集配置，含所选相机的手动控制参数。"""
 
     output_dir: Path
     overwrite: bool
@@ -82,6 +87,8 @@ class CaptureSettings:
     no_preview: bool
     auto_start: bool
     survive_frame: Path | None = None
+    controls: V4L2Controls = V4L2Controls()
+    lighthouse_diagnostics: bool = True
 
 
 def _parse_camera_device(raw_value: Any) -> int | str:
@@ -132,16 +139,17 @@ def _select_camera_entry(rig: dict[str, Any], camera_name: str | None) -> tuple[
     return selected_name, entry
 
 
-def _default_output_dir() -> Path:
-    """生成启动目录下 outputs/camera_vivetracker_<年月日_时分秒> 默认输出目录。"""
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return Path("outputs") / f"camera_vivetracker_{stamp}"
+def _bag_name(value: str) -> str:
+    """限制录包名为单个目录名，避免覆盖时越出输出根目录。"""
+    if not value.strip() or value == ".." or Path(value).name != value:
+        raise argparse.ArgumentTypeError("录包名必须是单个目录名，不能包含路径或使用 .、..")
+    return value
 
 
 def resolve_capture_settings(
     args: argparse.Namespace, *, rig_explicit: bool = False
 ) -> CaptureSettings:
-    """按 CLI 参数 > ``rig.yaml`` > 默认值的优先级解析并校验采集参数。"""
+    """按 CLI 参数 > ``rig.yaml`` > 默认值的优先级解析采集参数，从所选相机读取手动控制值。"""
     rig: dict[str, Any] = {}
     rig_path = _effective_rig_config(args)
     if rig_path.exists():
@@ -175,6 +183,13 @@ def resolve_capture_settings(
         if args.fps is not None
         else camera_entry.get("fps", recording_cfg.get("fps", 30))
     )
+    controls = V4L2Controls(
+        exposure_us=camera_entry.get("exposure_us"),
+        gain=camera_entry.get("gain"),
+        white_balance_k=camera_entry.get("white_balance_k"),
+    )
+    if controls.exposure_us is not None and controls.exposure_us * fps > 1_000_000:
+        raise ValueError(f"exposure_us 不能超过 {fps} FPS 对应的单帧周期")
     fourcc = str(
         args.fourcc if args.fourcc is not None else camera_entry.get("fourcc", "MJPG")
     ).strip()
@@ -214,10 +229,8 @@ def resolve_capture_settings(
     image_topic = args.image_topic.strip()
     pose_topic = args.pose_topic.strip()
     image_frame_id = args.image_frame_id.strip()
-    if not image_topic or not pose_topic:
-        raise ValueError("topic 名称不能为空")
-    if image_topic == pose_topic:
-        raise ValueError("图像 topic 与位姿 topic 不能相同")
+    lighthouse_diagnostics = not args.no_lighthouse_diagnostics
+    validate_bag_topics(image_topic, pose_topic, lighthouse=lighthouse_diagnostics)
     if not image_frame_id:
         raise ValueError("--image-frame-id 不能为空")
 
@@ -231,7 +244,8 @@ def resolve_capture_settings(
     else:
         pose_frame_id = DEFAULT_POSE_FRAME_ID
 
-    output_dir = Path(args.output) if args.output is not None else _default_output_dir()
+    bag_name = args.name or datetime.now().strftime("mcap_handumi_%Y-%m-%d-%H-%M_%S")
+    output_dir = args.output / bag_name
     tracker_serial = (
         args.tracker_serial.strip()
         if isinstance(args.tracker_serial, str) and args.tracker_serial.strip()
@@ -249,6 +263,7 @@ def resolve_capture_settings(
         height=height,
         fps=fps,
         fourcc=fourcc,
+        controls=controls,
         jpeg_quality=jpeg_quality,
         tracker_serial=tracker_serial,
         survive_configfile=survive_configfile,
@@ -260,6 +275,7 @@ def resolve_capture_settings(
         duration_s=duration_s,
         no_preview=bool(args.no_preview),
         auto_start=bool(args.auto_start),
+        lighthouse_diagnostics=lighthouse_diagnostics,
     )
 
 
@@ -305,27 +321,25 @@ def _format_status_markdown(
     """生成 Rerun 状态面板展示的 Markdown 文本。"""
     stage_label = "正在录制 MCAP" if stage == "recording" else "待机预览（尚未写入）"
     hint = (
-        "按 `Space` / `Enter` / `q` 或 `Ctrl+C` 停止并保存"
+        "按 Space / Enter / q 或 Ctrl+C 停止并保存"
         if stage == "recording"
-        else "按 `Space` / `Enter` 开始录制；按 `q` / `Ctrl+C` 退出"
+        else "按 Space / Enter 开始录制；按 q / Ctrl+C 退出"
     )
-    stamp_label = f"v4l2 ({camera_timestamp_source or '等待首帧'})"
-    return "\n".join(
-        [
-            f"### {stage_label}",
-            "",
-            f"- **相机状态**: {'正常' if camera_ok else '等待首帧'} (`{settings.image_topic}`)",
-            f"- **时间来源**: {stamp_label}",
-            f"- **Tracker 状态**: {'追踪中' if tracker_ok else '未追踪/等待'} (`{settings.pose_topic}`, frame=`{settings.pose_frame_id}`)",
-            f"- **参考坐标系**: {f'桌面 ({settings.survive_frame})' if settings.survive_frame else 'libsurvive 世界坐标系'}",
-            f"- **已录时长**: {elapsed_s:.1f} s",
-            f"- **已写入图像**: {image_count} 帧",
-            f"- **已写入位姿**: {pose_count} 条",
-            f"- **输出目录**: `{settings.output_dir}`",
-            "",
-            f"> {hint}",
-        ]
-    )
+    frame = f"桌面 ({settings.survive_frame})" if settings.survive_frame else "libsurvive 世界坐标系"
+    lines = [
+        stage_label,
+        f"相机状态: {'正常' if camera_ok else '等待首帧'} ({settings.image_topic})",
+        f"时间来源: v4l2 ({camera_timestamp_source or '等待首帧'})",
+        f"Tracker 状态: {'追踪中' if tracker_ok else '未追踪/等待'} "
+        f"({settings.pose_topic}, frame={settings.pose_frame_id})",
+        f"参考坐标系: {frame}",
+        f"已录时长: {elapsed_s:.1f} s",
+        f"已写入图像: {image_count} 帧",
+        f"已写入位姿: {pose_count} 条",
+        f"输出目录: {settings.output_dir}",
+        hint,
+    ]
+    return "\n\n".join(status_heading(line) for line in lines)
 
 
 def _create_default_tracker(settings: CaptureSettings) -> ViveTrackingProvider:
@@ -337,16 +351,18 @@ def _create_default_tracker(settings: CaptureSettings) -> ViveTrackingProvider:
         calibration,
         configfile=settings.survive_configfile,
         frame_file=settings.survive_frame,
+        lighthouse_diagnostics=settings.lighthouse_diagnostics,
     )
 
 
 def _create_default_camera(settings: CaptureSettings) -> V4L2MjpegCameraDevice:
-    """创建 V4L2 原生 MJPEG 驱动取戳相机采集器。"""
+    """按所选相机的视频模式与手动控制参数创建 V4L2 采集器。"""
     return V4L2MjpegCameraDevice(
         device=settings.camera_device,
         width=settings.width,
         height=settings.height,
         fps=settings.fps,
+        controls=settings.controls,
     )
 
 
@@ -359,7 +375,10 @@ def run_mcap_capture(
     read_key_override: Callable[[], str] | None = None,
     writer_factory: Callable[..., Ros2McapBagWriter] = Ros2McapBagWriter,
 ) -> BagSummary | None:
-    """执行预览、键盘起止控制、异步采样与 ROS2 MCAP 落盘流程。
+    """限频预览最新 RGB 图像，按键控制录制，将全部录制样本写入 ROS2 MCAP。
+
+    正常停止或采集异常时均先停止光扫采集，再按停止时刻裁剪尾窗并关闭录包。
+    若收尾也失败，将错误附加到原始异常后继续抛出。
 
     Args:
         settings: 已解析的采集配置。
@@ -378,6 +397,10 @@ def run_mcap_capture(
     active_tracker = tracker if tracker is not None else _create_default_tracker(settings)
     active_camera = camera if camera is not None else _create_default_camera(settings)
     active_viewer = viewer
+    drain_light = (
+        getattr(active_tracker, "drain_lighthouse", None)
+        if settings.lighthouse_diagnostics else None
+    )
 
     interrupted = False
     previous_sigint = None
@@ -394,6 +417,20 @@ def run_mcap_capture(
     summary: BagSummary | None = None
     started_tracker = False
     connected_camera = False
+    first_error: BaseException | None = None
+    keyboard = ExitStack()
+
+    @contextmanager
+    def _cleanup_step(label: str) -> Iterator[None]:
+        """逐项完成清理，保留首个错误，后续错误以备注形式附加。"""
+        nonlocal first_error
+        try:
+            yield
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+            else:
+                first_error.add_note(f"{label}失败：{exc}")
 
     try:
         active_tracker.start()
@@ -408,24 +445,63 @@ def run_mcap_capture(
             if read_key_override is not None
             else _optional_keyboard()
         )
-        with key_ctx as read_key:
-            # 无交互键盘时（如非 TTY 环境）或指定 --auto-start 时直接进入录制。
-            recording = read_key is None or settings.auto_start
-            effective_read_key = read_key if read_key is not None else (lambda: "")
-
+        try:
+            read_key = keyboard.enter_context(key_ctx)
             last_image_seq = 0
             last_pose_seq = 0
             last_preview_image_seq = 0
             latest_image_sample = None
-            latest_jpeg_bytes: bytes | None = None
             latest_pose_sample: ControllerPairSample | None = None
             epoch_offset_ns = 0
             recording_started_at = 0.0
             next_status_at = 0.0
+            interactive_output = sys.stdout.isatty()
+            last_standby_status: tuple[bool, bool] | None = None
+
+            light_start_ns = 0
+            dropped_events = 0
+            raw_hits = 0
+            residuals = 0
+
+            def _write_light(batches: list[LightBatch], stop_ns: int | None) -> None:
+                """按录制边界裁剪首尾光扫，写入录包并统计有效残差数。"""
+                nonlocal dropped_events, raw_hits, residuals
+                assert writer is not None
+                for batch in batches:
+                    data = batch.diagnostics(
+                        light_start_ns, stop_ns if stop_ns is not None else batch.end_ns,
+                        epoch_offset_ns, settings.pose_frame_id,
+                    )
+                    if data is None:
+                        continue
+                    writer.write_lighthouse(data)
+                    dropped_events += data["dropped_events"]
+                    for station in data["stations"]:
+                        raw_hits += sum(row["raw"] for row in station["sweeps"])
+                        residuals += station["residual_count"]
+
+            def _flush_light(stop_ns: int | None = None) -> None:
+                """待机时丢弃历史，录制时先保存已取出的窗口再报告追踪错误。"""
+                if drain_light is None:
+                    return
+                if writer is None:
+                    drain_light(discard=True)
+                    return
+                try:
+                    batches = drain_light()
+                except LighthouseDrainError as exc:
+                    try:
+                        _write_light(exc.batches, stop_ns)
+                    except Exception as write_error:
+                        exc.add_note(f"保存剩余光扫窗口失败：{write_error}")
+                    raise
+                _write_light(batches, stop_ns)
 
             def _begin_recording() -> None:
+                """冻结单调时钟到 Unix 的偏移，并在丢弃待机数据后创建录包。"""
+                nonlocal light_start_ns
                 nonlocal writer, epoch_offset_ns, recording_started_at
-                nonlocal last_image_seq, last_pose_seq, recording
+                nonlocal last_image_seq, last_pose_seq
                 # 丢弃进入录制前积压在缓冲区内的历史样本，仅写入后续新数据。
                 pre_images = active_camera.samples_since(last_image_seq)
                 if pre_images:
@@ -434,22 +510,25 @@ def run_mcap_capture(
                 if pre_poses:
                     last_pose_seq = pre_poses[-1].sequence
 
-                epoch_offset_ns = time.time_ns() - time.monotonic_ns()
+                _flush_light()
+                light_start_ns = time.monotonic_ns()
+                epoch_offset_ns = time.time_ns() - light_start_ns
                 writer = writer_factory(
                     settings.output_dir,
                     image_topic=settings.image_topic,
                     pose_topic=settings.pose_topic,
                     overwrite=settings.overwrite,
+                    lighthouse=drain_light is not None,
                 )
                 recording_started_at = time.monotonic()
-                recording = True
                 print(
                     f"\n开始录制 MCAP -> {settings.output_dir}"
                     "（按 Space/Enter/q 或 Ctrl+C 停止）",
                     flush=True,
                 )
 
-            if recording:
+            # 无交互键盘时直接开始，之后由写入器是否已创建区分待机和录制。
+            if read_key is None or settings.auto_start:
                 _begin_recording()
             else:
                 print(
@@ -466,28 +545,26 @@ def run_mcap_capture(
                 if interrupted:
                     break
 
-                key = effective_read_key()
-                if key:
-                    if key in {"q", "Q", "\x1b", "\x03"}:
+                key = read_key() if read_key is not None else ""
+                if key in {"q", "Q", "\x1b", "\x03"}:
+                    break
+                if key in {" ", "\n", "\r"}:
+                    if writer is not None:
                         break
-                    if key in {" ", "\n", "\r"}:
-                        if not recording:
-                            _begin_recording()
-                        else:
-                            break
+                    _begin_recording()
 
+                _flush_light()
                 new_images = active_camera.samples_since(last_image_seq)
                 new_poses = active_tracker.samples_since(last_pose_seq)
 
                 if new_images:
                     last_image_seq = new_images[-1].sequence
                     latest_image_sample = new_images[-1]
-                    latest_jpeg_bytes = None
                 if new_poses:
                     last_pose_seq = new_poses[-1].sequence
                     latest_pose_sample = new_poses[-1]
 
-                if recording and writer is not None:
+                if writer is not None:
                     if new_images and image_count == 0:
                         writer.write_timestamp_source(active_camera.timestamp_source)
                     events: list[tuple[int, int, Any]] = []
@@ -512,11 +589,6 @@ def run_mcap_capture(
                                 fmt="jpeg",
                             )
                             image_count += 1
-                            if (
-                                latest_image_sample is not None
-                                and payload.sequence == latest_image_sample.sequence
-                            ):
-                                latest_jpeg_bytes = jpeg_bytes
                         else:
                             writer.write_pose_stamped(
                                 stamp_ns,
@@ -550,25 +622,22 @@ def run_mcap_capture(
                             else time.monotonic_ns()
                         )
                         preview_image = None
-                        preview_jpeg = None
                         if (
                             latest_image_sample is not None
                             and latest_image_sample.sequence != last_preview_image_seq
                         ):
                             last_preview_image_seq = latest_image_sample.sequence
-                            preview_image = getattr(latest_image_sample, "image", None)
-                            preview_jpeg = (
-                                latest_jpeg_bytes
-                                if latest_jpeg_bytes is not None
-                                else getattr(latest_image_sample, "jpeg", None)
-                            )
+                            raw_jpeg = getattr(latest_image_sample, "jpeg", None)
+                            if raw_jpeg is not None:
+                                preview_image = decode_mjpeg_preview(raw_jpeg, settings.width)
+                            else:
+                                preview_image = latest_image_sample.image
                         active_viewer.log_frame(
                             stamp_ns=preview_stamp_ns,
                             image=preview_image,
-                            jpeg_bytes=preview_jpeg,
                             pose_sample=tracker_snapshot,
                             status_markdown=_format_status_markdown(
-                                stage="recording" if recording else "standby",
+                                stage="recording" if writer is not None else "standby",
                                 settings=settings,
                                 camera_ok=camera_ok,
                                 tracker_ok=tracker_ok,
@@ -579,7 +648,7 @@ def run_mcap_capture(
                             ),
                         )
 
-                    if recording:
+                    if writer is not None:
                         img_hz = image_count / elapsed_s if elapsed_s > 0.2 else 0.0
                         pose_hz = pose_count / elapsed_s if elapsed_s > 0.2 else 0.0
                         print(
@@ -590,52 +659,67 @@ def run_mcap_capture(
                             end="",
                             flush=True,
                         )
-                    else:
+                    elif interactive_output or last_standby_status != (camera_ok, tracker_ok):
+                        # 原生 Tracker 会直接向 stderr 打印日志，交互终端每次刷新都补回末行提示。
+                        last_standby_status = (camera_ok, tracker_ok)
                         print(
-                            f"\r[STANDBY] 相机: {'就绪' if camera_ok else '等待'} | "
+                            "\r\033[2K" if interactive_output else "",
+                            f"[STANDBY] 相机: {'就绪' if camera_ok else '等待'} | "
                             f"Tracker: {'追踪中' if tracker_ok else '等待中'} | "
-                            "按 Space/Enter 开始录制   ",
-                            end="",
+                            "按 Space/Enter 开始录制",
+                            sep="",
+                            end="\r" if interactive_output else "\n",
                             flush=True,
                         )
 
                 time.sleep(_LOOP_SLEEP_S)
-
-            print("", flush=True)
-            if writer is not None:
-                closing = writer
-                writer = None
-                summary = closing.close()
-                camera_timestamp_source = getattr(active_camera, "timestamp_source", None)
-                if camera_timestamp_source is not None:
-                    print(
-                        f"相机驱动取戳来源：v4l2 ({camera_timestamp_source})。"
-                        f"外部标定导入时请附加 `--timestamp-source {camera_timestamp_source}`。",
-                        flush=True,
-                    )
-    finally:
-        if previous_sigint is not None:
-            signal.signal(signal.SIGINT, previous_sigint)
-        try:
-            if writer is not None:
-                closing = writer
-                writer = None
-                summary = closing.close()
         finally:
-            try:
-                if active_viewer is not None and own_viewer:
-                    try:
-                        active_viewer.disconnect()
-                    except Exception:
-                        pass
-            finally:
-                try:
-                    if connected_camera:
-                        active_camera.disconnect()
-                finally:
-                    if started_tracker:
-                        active_tracker.stop()
+            # 恢复终端和停止 Tracker 都可能阻塞，先固定最后一个窗口的裁剪边界。
+            stop_ns = time.monotonic_ns()
+    except BaseException as exc:
+        first_error = exc
+        raise
+    finally:
+        capture_failed = first_error is not None
+        with _cleanup_step("恢复终端"):
+            keyboard.close()
+        if writer is not None and drain_light is not None:
+            started_tracker = False
+            with _cleanup_step("停止 Tracker"):
+                active_tracker.stop()
+            with _cleanup_step("写入 Lighthouse 尾窗"):
+                _flush_light(stop_ns)
+        if writer is not None:
+            with _cleanup_step("关闭 MCAP"):
+                summary = writer.close()
+        if active_viewer is not None and own_viewer:
+            with _cleanup_step("关闭预览"), suppress(Exception):
+                active_viewer.disconnect()
+        if connected_camera:
+            with _cleanup_step("断开相机"):
+                active_camera.disconnect()
+        if started_tracker:
+            with _cleanup_step("停止 Tracker"):
+                active_tracker.stop()
+        if previous_sigint is not None:
+            with _cleanup_step("恢复中断信号处理器"):
+                signal.signal(signal.SIGINT, previous_sigint)
+        if not capture_failed and first_error is not None:
+            raise first_error
 
+    print("", flush=True)
+    if summary is not None:
+        if drain_light is not None:
+            print(f"Lighthouse 原始命中 {raw_hits}，有效角残差 {residuals}，溢出丢弃 {dropped_events}")
+            if not raw_hits or not residuals or dropped_events:
+                print("警告：光扫或残差缺失，或诊断缓存溢出，请检查基站可见性和定位状态。")
+        camera_timestamp_source = getattr(active_camera, "timestamp_source", None)
+        if camera_timestamp_source is not None:
+            print(
+                f"相机驱动取戳来源：v4l2 ({camera_timestamp_source})。"
+                f"外部标定导入时请附加 `--timestamp-source {camera_timestamp_source}`。",
+                flush=True,
+            )
     return summary
 
 
@@ -649,13 +733,20 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         type=Path,
-        default=None,
-        help="输出 rosbag2 目录路径（默认 ./outputs/camera_vivetracker_<年月日_时分秒>）",
+        default=Path("outputs"),
+        help="录包输出根目录（默认 ./outputs）",
+    )
+    parser.add_argument(
+        "-n",
+        "-name",
+        "--name",
+        type=_bag_name,
+        help="录包子目录名（默认 mcap_handumi_年-月-日-时-分_秒）",
     )
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="输出目录已存在且非空时覆盖重建",
+        help="录包子目录已存在且非空时覆盖重建",
     )
     parser.add_argument(
         "--rig-config",
@@ -728,6 +819,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Tracker 位姿 topic 名称（默认 {DEFAULT_POSE_TOPIC}）",
     )
     parser.add_argument(
+        "--no-lighthouse-diagnostics",
+        action="store_true",
+        help=f"关闭默认写入 {LIGHTHOUSE_TOPIC} 的原始光扫、可见性和角残差",
+    )
+    parser.add_argument(
         "--pose-frame-id",
         type=str,
         default=None,
@@ -786,6 +882,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"  有效时长: {duration_s:.3f} s")
     print(f"  图像消息 ({settings.image_topic}): {summary.image_count} 条 ({img_rate:.2f} Hz)")
     print(f"  位姿消息 ({settings.pose_topic}): {summary.pose_count} 条 ({pose_rate:.2f} Hz)")
+    if settings.lighthouse_diagnostics:
+        print(f"  基站诊断 ({LIGHTHOUSE_TOPIC}): {summary.lighthouse_count} 个窗口")
 
 
 if __name__ == "__main__":
