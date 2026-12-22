@@ -31,41 +31,29 @@ cp configs/calibration/umi/example.yaml configs/calibration/umi/local/calibratio
    - `resolution`、`fps`、`fourcc`、`intrinsics`、`distortion`：分辨率、帧率、格式及鱼眼内参 `[fx, fy, cx, cy]` 和 `equidistant` 畸变 `[k1, k2, k3, k4]`。
    - `tracker_camera`、`tracker_tcp`：米制 4×4 齐次变换矩阵（列向量约定，$T_{\text{tracker}}^{\text{cam}}$ 与 $T_{\text{tracker}}^{\text{tcp}}$）。
    - `gripper`：双 ArUco 字典、左右指 ID、标记边长及闭合/张开三维距离（mm），可选 `crop_reference` 检测框。
-   - `time` 由外部标定导入或下一节时间标定写入，统一用于桌面标定、原始录制和离线转换。
+   - `time` 由下一节的外部标定导入命令写入，统一用于桌面标定、原始录制和离线转换。
 
-3. 更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，可直接编辑 `calibration.yaml` 对应字段（如变更了相机与 Tracker 之间的安装或同步参数，再按需重新执行时间标定）。
+3. 更换相机 USB 端口、变更分辨率/帧率或重新安装硬件后，可直接编辑 `calibration.yaml` 对应字段（如变更了相机与 Tracker 之间的安装或同步参数，按下一节重新标定并导入结果）。
 
 可先运行 `handumi visualize --device vive` 检查图像、双标签开度和定位。窗口使用 Rerun；键盘命令在启动程序的终端中输入。真实净宽尚未测量，界面显示 0～1 开度。
 
-## 3. 标定原生时间偏移
+## 3. 录制 MCAP 并导入外部标定结果
 
-固定 6×6 AprilGrid：tag36h11、标签边长 55 mm、间距/边长比 0.3。确保实物与参考板一致。将该标定板放入相机画面并至少保持 6 个标签可见，再移动 UMI，进行变速平移、多轴旋转和起停；覆盖不同距离和视角。房间内的零散标签和夹爪标签不能替代这块标定板。
-
-时间标定会自动打开 Rerun 窗口，显示采集画面和本帧检测到的标定板标签、角点及 ID。角点定位在标签黑色方块的外边界，无法确认外边界的标签不会用于标定。绿色的 `OBSERVATION ACCEPTED` 表示该帧已作为标定观测采纳；黄色的 `NO OBSERVATION` 表示本帧未采纳，通常需要确保至少 6 个标签可见且姿态求解成功。画面还显示识别的标签数、已采纳帧数和剩余时间。预览使用参与检测的帧，约为相机帧率的一半；帧被采纳并不代表最终标定已通过质量检查。
-
-`handumi calibrate umi time` 统一使用 64 位 Linux V4L2 驱动单调时间戳（MJPG），写入 `time.capture_backend: v4l2` 与驱动取戳点 `time.timestamp_source`（`eof` 表示帧结束，`soe` 表示曝光开始）：
+使用 Vive 世界系同步录制相机图像与 Tracker 位姿。按空格或回车开始录制，再按一次停止并保存。
 
 ```bash
-handumi calibrate umi time --duration 30 \
-  --capture-output configs/calibration/umi/local/time-observations.json
+handumi mcap --no-survive-frame -o outputs/umi_tracker_camera_calib_data -n trial_01
 ```
 
-无图形界面时，可在采集命令后添加 `--no-preview`。时间标定与预览共享同一相机和 Tracker，无需另起 `handumi visualize`。预览图像不会写入下方的观测 JSON。
-
-采集文件保存角点、驱动取戳点与定位时间线，便于离线重算：
+按 [fr5-zedx-handeye-calibration](https://github.com/karmueo/fr5-zedx-handeye-calibration.git) 的要求采集和处理 `trial_01/trial_01_0.mcap`，将外参与时间偏移保存为 YAML。导入时将示例路径换成实际文件路径，并按录制结束时显示的 V4L2 取戳点选择 `eof`（帧结束）或 `soe`（曝光开始）。
 
 ```bash
-handumi calibrate umi time \
-  --input configs/calibration/umi/local/time-observations.json
+handumi calibrate umi import-tracker-camera --input outputs/external/tracker_camera.yaml --timestamp-source soe
 ```
-
-求解固定安装外参，仅优化固定板位姿和时间偏移。质量门包括至少 30 帧、时间块验证集、重投影中位数 ≤1 px/P95 ≤2 px、闭环 ≤5 mm/1°。静止或退化运动、跟踪缺失、偏移触边、几何不符都会拒绝；Tracker 的实际位移或旋转需要明显超过静止时的定位噪声。失败时不会覆盖原标定；修改设备、分辨率、帧率或几何配置后必须重新标定。
-
-离线 `--input` 复算同样要求观测文件包含 `timestamp_source`（`eof` 或 `soe`），不再支持 OpenCV 或未声明取戳点的历史观测文件。
 
 ## 4. 桌面坐标系标定
 
-继续使用时间标定的 6×6 AprilGrid，将板平放并固定在桌面上：IDs 0–5
+使用 6×6 AprilGrid（tag36h11、标签边长 55 mm、间距与边长之比 0.3），将板平放并固定在桌面上：IDs 0–5
 位于靠近操作者的一行，从左到右递增；ID 6 位于 ID 0 的远侧，IDs 30–35
 位于最远的一行。坐标原点为标签区域中心投影到真实桌面的位置，`+X` 向右、
 `+Y` 远离操作者、`+Z` 向上。纸张白边不计入标签区域中心。
