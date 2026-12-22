@@ -2,92 +2,22 @@
 
 import json
 from contextlib import nullcontext
-from dataclasses import replace
-from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import cv2
 import numpy as np
 import pytest
 import yaml
 
-from handumi.cameras import v4l2
 from handumi.cameras.v4l2 import MjpegFrame
 from handumi.dataset.umi_raw import RAW_SCHEMA, recording_lock, write_json
-from handumi.scripts import calibrate_umi, cli, convert_umi, record_umi_raw, umi_capture
-from handumi.tracking.base import ControllerPairSample
+from handumi.scripts import cli, convert_umi, record_umi_raw, umi_capture
 
 
-def test_live_default_time_calibration_uses_v4l2_driver_capture_time(
-    tmp_path, table_setup, monkeypatch,
-):
-    """时间标定唯一使用 V4L2 驱动时间戳并写入 capture_backend 与 timestamp_source。"""
-    snapshot, *_ = table_setup
-    calibration = tmp_path / "calibration.yaml"
-    capture = tmp_path / "time-observations.json"
-    calibration.write_text(yaml.safe_dump(snapshot))
-    ok, jpeg = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
-    assert ok
-    frame = MjpegFrame(jpeg.tobytes(), 1_000_000_000, 2, 1_020_000_000)
-    read = Mock(side_effect=[frame])
-    camera = SimpleNamespace(read=read, timestamp_source="soe")
-    sample = replace(
-        ControllerPairSample.empty("vive"), pc_monotonic_ns=995_000_000, right_tracked=True,
-    )
-    tracker = SimpleNamespace(
-        start=Mock(), stop=Mock(), error=None, _history=[sample], _lock=Lock(),
-        events_since=lambda stamp: [sample] if stamp < sample.pc_monotonic_ns else [],
-    )
-    for module in (v4l2, calibrate_umi):
-        monkeypatch.setattr(
-            module, "V4L2MjpegCamera", Mock(return_value=nullcontext(camera)), raising=False,
-        )
-    for module in (umi_capture, calibrate_umi):
-        monkeypatch.setattr(
-            module, "make_umi_tracker", Mock(return_value=tracker), raising=False,
-        )
-    monkeypatch.setattr(calibrate_umi, "time", SimpleNamespace(
-        monotonic=lambda: 5 if read.called else 0, sleep=lambda _: None,
-    ))
-    detection = (np.zeros((24, 3)), np.zeros((24, 2)), np.eye(4))
-    monkeypatch.setattr(calibrate_umi, "detect_board_details", Mock(return_value=(detection, [])))
-    solver = Mock(return_value={"offset_s": -0.005})
-    monkeypatch.setattr(calibrate_umi, "solve_time", solver)
-
-    cli.main([
-        "calibrate", "umi", "time", "--calibration", str(calibration),
-        "--duration", "4", "--no-preview", "--capture-output", str(capture),
-    ])
-
-    observations = json.loads(capture.read_text())
-    assert observations["capture_backend"] == "v4l2"
-    assert observations["timestamp_source"] == "soe"
-    assert observations["camera_times"] == [1.0]
-    assert solver.call_args.args[0] == [1.0]
-    saved = yaml.safe_load(calibration.read_text())
-    assert "time_v4l2" not in saved
-    assert "accepted" not in saved["time"]
-    assert saved["time"]["capture_backend"] == "v4l2"
-    assert saved["time"]["timestamp_source"] == "soe"
-    assert saved["time"]["offset_s"] == -0.005
-
-
-def test_time_command_rejects_opencv_flag_and_non_mjpg_and_native_umi_checks_source(
-    tmp_path, table_setup, monkeypatch, capsys,
-):
-    """移除 --opencv，拒绝非 MJPG 配置；NativeUmi 使用 V4L2 设备并校验取戳来源。"""
+def test_native_umi_checks_format_and_source(table_setup, monkeypatch):
+    """验证 NativeUmi 拒绝非 MJPG 格式和不匹配的 V4L2 取戳点。"""
     snapshot, _, session, _ = table_setup
-    calibration = tmp_path / "calibration.yaml"
-    calibration.write_text(yaml.safe_dump(snapshot))
-
-    with pytest.raises(SystemExit) as error:
-        cli.main(["calibrate", "umi", "time", "--opencv", "--calibration", str(calibration)])
-    assert error.value.code == 2
-
     yuyv_snapshot = {**snapshot, "fourcc": "YUYV"}
-    with pytest.raises(ValueError, match="MJPG"):
-        calibrate_umi.collect(yuyv_snapshot, 4.0, preview=False)
     with pytest.raises(ValueError, match="MJPG"):
         umi_capture.NativeUmi(yuyv_snapshot, tracker=Mock(), session=session)
 
@@ -111,67 +41,6 @@ def test_time_command_rejects_opencv_flag_and_non_mjpg_and_native_umi_checks_sou
     factory.assert_called_once_with(0, 64, 48, 30)
     with pytest.raises(ValueError, match="soe.*eof"):
         devices.sample(now_ns=1_200_000_000)
-
-
-def test_time_command_recomputes_tagged_and_rejects_untagged_or_opencv_observations(
-    tmp_path, table_setup, monkeypatch, capsys,
-):
-    """离线重算保留 V4L2 取戳点，并拒绝无 timestamp_source 或 OpenCV 观测文件。"""
-    snapshot, *_ = table_setup
-    calibration, capture = tmp_path / "calibration.yaml", tmp_path / "observations.json"
-    original = yaml.safe_dump(snapshot)
-    calibration.write_text(original)
-    write_json(capture, {
-        "timestamp_source": "eof", "camera_times": [1.0], "observations": [],
-        "tracker_times": [], "tracker_poses": [], "tracker_valid": [],
-    })
-    monkeypatch.setattr(calibrate_umi, "solve_time", Mock(return_value={"offset_s": -0.001}))
-
-    cli.main(["calibrate", "umi", "time", "--calibration", str(calibration), "--input", str(capture)])
-
-    saved = yaml.safe_load(calibration.read_text())
-    assert "time_v4l2" not in saved
-    assert saved["time"]["capture_backend"] == "v4l2"
-    assert saved["time"]["timestamp_source"] == "eof"
-    assert saved["time"]["offset_s"] == -0.001
-
-    solver = Mock(side_effect=AssertionError("解算了非 V4L2 观测"))
-    monkeypatch.setattr(calibrate_umi, "solve_time", solver)
-    for bad_obs, match in [
-        ({"capture_backend": "opencv", "camera_times": [1.0], "observations": [], "tracker_times": [], "tracker_poses": [], "tracker_valid": []}, "OpenCV"),
-        ({"camera_times": [1.0], "observations": [], "tracker_times": [], "tracker_poses": [], "tracker_valid": []}, "eof 或 soe"),
-    ]:
-        write_json(capture, bad_obs)
-        with pytest.raises(SystemExit) as error:
-            cli.main(["calibrate", "umi", "time", "--calibration", str(calibration), "--input", str(capture)])
-        assert error.value.code == 2
-        assert match in capsys.readouterr().err
-    solver.assert_not_called()
-
-
-def test_v4l2_time_rejects_untagged_observations(tmp_path, table_setup, monkeypatch, capsys):
-    """明确请求 V4L2 标定时，旧观测文件须在解算前拒绝。"""
-    snapshot, *_ = table_setup
-    calibration, capture = tmp_path / "calibration.yaml", tmp_path / "observations.json"
-    original = yaml.safe_dump(snapshot)
-    calibration.write_text(original)
-    write_json(capture, {
-        "camera_times": [1.0], "observations": [], "tracker_times": [],
-        "tracker_poses": [], "tracker_valid": [],
-    })
-    solver = Mock(side_effect=AssertionError("解算了来源未知的时间戳"))
-    monkeypatch.setattr(calibrate_umi, "solve_time", solver)
-
-    with pytest.raises(SystemExit) as error:
-        cli.main([
-            "calibrate", "umi", "time", "--v4l2", "--calibration", str(calibration),
-            "--input", str(capture),
-        ])
-
-    assert error.value.code == 2
-    assert "时间戳" in capsys.readouterr().err
-    assert calibration.read_text() == original
-    solver.assert_not_called()
 
 
 def test_record_preflight_requires_v4l2_source_and_rejects_opencv_or_untagged_external(

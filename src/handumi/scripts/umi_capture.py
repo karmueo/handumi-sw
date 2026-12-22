@@ -234,7 +234,7 @@ class NativeUmi:
         if expected_source is not None and actual_source != expected_source:
             raise ValueError(
                 f"V4L2 时间戳来源 {actual_source} 与标定 {expected_source} 不符，"
-                "请重新运行 handumi calibrate umi time"
+                "请重新导入与当前取戳点匹配的外部标定结果"
             )
         return image, image.capture_time_ns + self.offset_ns
 

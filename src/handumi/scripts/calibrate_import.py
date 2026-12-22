@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import math
-from copy import deepcopy
 from pathlib import Path
 
 import yaml
@@ -14,6 +13,7 @@ from handumi.scripts._umi_session import (
     DEFAULT_CAMERA_CALIB,
     atomic_write_yaml,
     calibration_paths,
+    load_raw_calibration,
 )
 
 SUPPORTED_DISTORTION_MODELS = frozenset({"fisheye", "equidistant"})
@@ -153,7 +153,7 @@ def load_camera_calibration(
 
 
 def import_camera_calibration(args) -> Path:
-    """将外部相机内参标定导入目标 calibration.yaml 并刷新几何摘要。
+    """将外部相机内参导入 calibration.yaml，校验几何参数后原子写回。
 
     Args:
         args: 命令行参数对象，包含 ``source`` / ``input``、``camera_key``、
@@ -172,16 +172,7 @@ def import_camera_calibration(args) -> Path:
 
     calibration_path, _ = calibration_paths(args)
     calibration_path = Path(calibration_path).expanduser()
-    if not calibration_path.exists():
-        raise FileNotFoundError(
-            f"未找到 UMI 标定配置文件 {calibration_path}；"
-            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
-        )
-    raw_snapshot = yaml.safe_load(calibration_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_snapshot, dict):
-        raise TypeError("UMI 标定配置必须为 YAML 映射对象")
-
-    updated = deepcopy(raw_snapshot)
+    updated = load_raw_calibration(calibration_path)
     updated["intrinsics"] = imported["intrinsics"]
     updated["distortion"] = imported["distortion"]
     if imported["resolution"] is not None:

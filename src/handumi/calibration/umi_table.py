@@ -14,7 +14,7 @@ from handumi.calibration.spatial import mean_transform
 from handumi.calibration.umi import digest, transform, verify
 from handumi.robots.utils import pose7_to_mat
 
-BOARD_SPEC = {  # 与现有时间标定共用的实体板规格。
+BOARD_SPEC = {  # 桌面标定使用的实体板规格。
     "family": "tag36h11", "columns": 6, "rows": 6,
     "tag_size_m": 0.055, "spacing_ratio": 0.3,
 }

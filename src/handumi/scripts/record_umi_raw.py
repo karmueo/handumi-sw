@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> None:
             if camera.timestamp_source != timestamp_source:
                 raise ValueError(
                     f"V4L2 时间戳来源 {camera.timestamp_source} 与标定 {timestamp_source} 不符，"
-                    "请重新运行 handumi calibrate umi time"
+                    "请重新导入与当前取戳点匹配的外部标定结果"
                 )
             tracker = make_umi_tracker(
                 snapshot, session=session, survive_frame=desk_frame.path if desk_frame else None,

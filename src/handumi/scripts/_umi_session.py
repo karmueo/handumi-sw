@@ -68,6 +68,19 @@ def calibration_paths(args):
     )
 
 
+def load_raw_calibration(path: Path) -> dict:
+    """读取 UMI 标定映射，保留原字段供各命令更新后再校验。"""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"未找到 UMI 标定配置文件 {path}；"
+            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
+        )
+    snapshot = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict):
+        raise TypeError("UMI 标定配置必须为 YAML 映射对象")
+    return snapshot
+
+
 def survive_frame_path(args) -> Path:
     """按命令行 --survive-frame、rig.umi.survive_frame、默认 desk.frame 的优先级解析路径。"""
     explicit = getattr(args, "survive_frame", None)

@@ -1,29 +1,32 @@
-"""提供 UMI 时间、外参与桌面标定，并保存桌面采集诊断。"""
+"""导入 UMI 外部标定结果，标定 Tracker 到 TCP 的外参和桌面坐标系。"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import time
-from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
 import numpy as np
 import yaml
 
+from handumi.calibration.aprilgrid import detect_board_details
 from handumi.calibration.control_tcp import ControllerTcpCalibration
 from handumi.calibration.umi import V4L2_TIMESTAMP_SOURCES, transform, verify
 from handumi.calibration.umi_table import board_from_table, solve_table, verify_table
-from handumi.calibration.umi_time import detect_board_details, solve_time
 from handumi.calibration.umi_vive_tcp import DEFAULT_IMAGE_TOPIC, DEFAULT_MIN_FRAMES
-from handumi.calibration.vive_frame import frame_from_points, load_desk_frame, save_desk_frame
+from handumi.calibration.vive_frame import (
+    frame_from_points,
+    load_desk_frame,
+    save_desk_frame,
+)
 from handumi.cameras.base import CameraFrameUnavailable
-from handumi.cameras.v4l2 import V4L2MjpegCamera
 from handumi.scripts._umi_session import (
     DEFAULT_TRACKER_CAMERA,
     atomic_write_yaml,
     calibration_paths,
+    load_raw_calibration,
     load_session,
     save_session,
     survive_frame_path,
@@ -43,11 +46,15 @@ from handumi.scripts._umi_table_sampling import (
     stationary,
 )
 from handumi.scripts._umi_vive_tcp_cmd import (
-    _log_vive_tcp_frames_3d,
-    collect_vive_tcp_camera,
+    _log_vive_tcp_frames_3d as _log_vive_tcp_frames_3d,
+)
+from handumi.scripts._umi_vive_tcp_cmd import (
+    collect_vive_tcp_camera as collect_vive_tcp_camera,
+)
+from handumi.scripts._umi_vive_tcp_cmd import (
     vive_tcp_command,
 )
-from handumi.scripts.umi_capture import NativeUmi, make_umi_tracker
+from handumi.scripts.umi_capture import NativeUmi
 from handumi.tracking.battery import format_battery_short
 from handumi.tracking.vive import ViveTrackingProvider
 from handumi.visualize.rerun_viewer import open_managed_rerun
@@ -139,94 +146,6 @@ def table_preview(rgb, markers, view_capture):
             cv2.LINE_AA,
         )
     return canvas
-
-
-def collect(
-    snapshot: dict,
-    duration: float,
-    *,
-    preview: bool = True,
-    survive_configfile: Path | None = None,
-) -> dict:
-    """采集指定秒数的 V4L2 标定观测和 Tracker 时间线，并记录驱动取戳点。"""
-    fps = int(snapshot["fps"])
-    if fps != snapshot["fps"] or snapshot["fourcc"] != "MJPG":
-        raise ValueError("V4L2 时间标定要求 MJPG 和整数帧率")
-    fx, fy, cx, cy = snapshot["intrinsics"]
-    matrix = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], float)
-    distortion = np.array(snapshot["distortion"], float)
-    times, observations, tracks = [], [], {}
-    previous = None
-    viewer = None
-    timestamp_source = None
-    try:
-        if preview:
-            viewer = open_managed_rerun("handumi_umi_time_calibration")
-        native_kwargs = (
-            {"survive_configfile": survive_configfile}
-            if survive_configfile is not None
-            else {}
-        )
-        with ExitStack() as stack:
-            camera = stack.enter_context(
-                V4L2MjpegCamera(snapshot["camera_device"], *snapshot["resolution"], fps)
-            )
-            tracker = make_umi_tracker(snapshot, **native_kwargs)
-            tracker.start()
-            stack.callback(tracker.stop)
-            end = time.monotonic() + duration
-            print("固定 AprilGrid，保持可见并进行变速、多轴平移和旋转。")
-            while time.monotonic() < end:
-                frame = camera.read()
-                if frame is not None and frame.sequence != previous:
-                    previous = frame.sequence
-                    if frame.sequence % 2 == 0:
-                        bgr = cv2.imdecode(np.frombuffer(frame.jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                        if bgr is None:
-                            raise ValueError(f"无法解码 V4L2 相机帧 {frame.sequence}")
-                        image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                        found, markers = detect_board_details(
-                            image, matrix, distortion
-                        )
-                        stamp_s = frame.capture_time_ns / 1e9
-                        if found is not None:
-                            times.append(stamp_s)
-                            observations.append([part.tolist() for part in found])
-                        if viewer is not None:
-                            annotated = board_preview(
-                                image,
-                                markers,
-                                found is not None,
-                                len(observations),
-                                end - time.monotonic(),
-                            )
-                            viewer.set_time("capture", duration=stamp_s)
-                            viewer.log(
-                                "calibration/camera",
-                                viewer.Image(annotated).compress(jpeg_quality=75),
-                            )
-                with tracker._lock:
-                    for sample in tracker._history:
-                        tracks[sample.pc_monotonic_ns] = (
-                            sample.right_controller_pose.tolist(),
-                            sample.right_tracked,
-                        )
-            timestamp_source = camera.timestamp_source
-            if timestamp_source is None:
-                raise ValueError("V4L2 相机未返回带采集时间戳的帧")
-    finally:
-        if viewer is not None:
-            viewer.disconnect()
-    stamps = sorted(tracks)
-    return {
-        "capture_backend": "v4l2",
-        "timestamp_source": timestamp_source,
-        "camera_times": times,
-        "observations": observations,
-        "tracker_times": [stamp / 1e9 for stamp in stamps],
-        "tracker_poses": [tracks[stamp][0] for stamp in stamps],
-        "tracker_valid": [tracks[stamp][1] for stamp in stamps],
-    }
 
 
 def collect_table(
@@ -534,7 +453,7 @@ def _create_vive_frame_tracker(
     survive_configfile: Path | None = None,
     frame_file: Path | None = None,
 ) -> ViveTrackingProvider:
-    """创建仅用于桌面三点标定或坐标核对的原生 Vive Tracker 实例。"""
+    """创建锁定场景且不应用 TCP 偏移的原生 Vive Tracker。"""
     identity = np.array([0, 0, 0, 0, 0, 0, 1], dtype=np.float32)
     calibration = ControllerTcpCalibration(identity, identity)
     return ViveTrackingProvider(
@@ -678,15 +597,15 @@ def verify_vive_table_command(args, *, max_iterations: int | None = None) -> Non
         tracker.stop()
 
 
-def import_tracker_camera_command(args) -> Path:
-    """导入外部 Vive Tracker 与相机外参及时间偏移，并绑定写入 calibration.yaml。
+def import_tracker_camera_command(args: argparse.Namespace) -> Path:
+    """导入静态外参并清空旧时差，或导入同时含有时差的外部标定。
 
     Args:
         args: 命令行参数对象，包含 ``input``（可选，默认 ``DEFAULT_TRACKER_CAMERA``）
             与解析后的 ``calibration`` 目标路径。
 
     Returns:
-        已更新并完成完整校验的 ``calibration.yaml`` 路径。
+        已按标定类型校验并更新的 ``calibration.yaml`` 路径。
     """
     source_path = (
         Path(args.input).expanduser()
@@ -700,10 +619,19 @@ def import_tracker_camera_command(args) -> Path:
         )
     external = yaml.safe_load(source_path.read_text(encoding="utf-8"))
     if not isinstance(external, dict):
-        raise ValueError(f"外部标定文件 {source_path} 顶层必须为 YAML 映射对象")
+        # 此处报告文件内容错误，与其他 YAML 校验统一抛出 ValueError。
+        raise ValueError(f"外部标定文件 {source_path} 顶层必须为 YAML 映射对象")  # noqa: TRY004
+    if external.get("passed") is False:
+        raise ValueError(f"标定未通过验收，不能导入候选报告 {source_path}")
     if "tracker_camera" not in external:
         raise ValueError(f"外部标定文件 {source_path} 缺少 tracker_camera 字段")
-    if "time" not in external:
+    static = external.get("schema") == "umi_tracker_camera_static_v1"
+    if static:
+        if external.get("passed") is not True or "time" in external:
+            raise ValueError("静态标定必须通过验收且不含 time 字段")
+        if args.no_invert or args.timestamp_source is not None:
+            raise ValueError("静态标定使用固定矩阵方向且无时差，请去掉 --no-invert 和 --timestamp-source")
+    elif "time" not in external:
         raise ValueError(f"外部标定文件 {source_path} 缺少 time 字段")
 
     raw_tracker_camera = transform(external["tracker_camera"])
@@ -711,6 +639,15 @@ def import_tracker_camera_command(args) -> Path:
     tracker_camera = (
         raw_tracker_camera if no_invert else transform(np.linalg.inv(raw_tracker_camera))
     )
+    raw_snapshot = load_raw_calibration(args.calibration)
+    raw_snapshot["tracker_camera"] = tracker_camera.tolist()
+    if static:
+        raw_snapshot["time"] = None
+        atomic_write_yaml(args.calibration, verify(raw_snapshot, require_time=False))
+        print(f"已将静态外参求逆为 T_tracker_cam 并写入 {args.calibration}，旧时间偏移已清空。")
+        print("请导入含时间偏移的外部标定结果，并重新标定依赖该外参的 tracker_tcp。")
+        return args.calibration
+
     raw_time = external["time"]
     if (
         isinstance(raw_time, bool)
@@ -734,16 +671,6 @@ def import_tracker_camera_command(args) -> Path:
     if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
         raise ValueError("timestamp_source 必须为 eof 或 soe")
 
-    if not args.calibration.exists():
-        raise FileNotFoundError(
-            f"未找到 UMI 标定配置文件 {args.calibration}；"
-            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
-        )
-    raw_snapshot = yaml.safe_load(args.calibration.read_text(encoding="utf-8"))
-    if not isinstance(raw_snapshot, dict):
-        raise TypeError("UMI 标定配置必须为 YAML 映射对象")
-
-    raw_snapshot["tracker_camera"] = tracker_camera.tolist()
     snapshot = verify(raw_snapshot, require_time=False)
     snapshot["time"] = {
         "acceptance": "external",
@@ -768,12 +695,12 @@ def import_tracker_camera_command(args) -> Path:
     return args.calibration
 
 
-def main(argv=None):
-    """命令失败不覆盖原标定；仅通过质量门后保存新时间结果。"""
+def main(argv: list[str] | None = None) -> None:
+    """分派 UMI 外部标定导入、TCP 和桌面标定命令。"""
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "import-tracker-camera：导入外部 tracker_camera.yaml 中的外参与时间偏移；"
+            "import-tracker-camera：导入静态外参并清空旧时差，或导入含时差的外部标定；"
             "vive-tcp：基于双 ArUco 标签观测与 T_u_tag_tcp.yaml 计算 Vive Tracker 到 TCP 外参；"
             "table：预热 5 秒后按停稳视角采集，每个视角 15 帧，"
             "完成 15 个独立视角后自动结束并忽略 --duration；"
@@ -784,7 +711,6 @@ def main(argv=None):
     parser.add_argument(
         "command",
         choices=[
-            "time",
             "import-tracker-camera",
             "vive-tcp",
             "table",
@@ -802,7 +728,7 @@ def main(argv=None):
     parser.add_argument(
         "--output", type=Path,
         help=(
-            "用于 vive-table（输出 desk.frame，默认 configs/calibration/umi/local/desk.frame）"
+            "vive-table（输出 desk.frame，默认 configs/calibration/umi/local/desk.frame）"
             "或 vive-tcp（输出 tracker_tcp YAML，默认 configs/calibration/umi/local/tracker_tcp.yaml）"
         ),
     )
@@ -851,13 +777,13 @@ def main(argv=None):
         "--frame-stride",
         type=int,
         default=None,
-        help="仅用于 vive-tcp 离线输入：视频或 MCAP 抽帧步长（默认 1，逐帧处理）",
+        help="vive-tcp 离线输入的图像抽帧步长（默认 1，逐帧处理）",
     )
     parser.add_argument(
         "--image-topic",
         type=str,
         default=None,
-        help=f"仅用于 vive-tcp 的 MCAP 输入：压缩图像 topic 名称（默认 {DEFAULT_IMAGE_TOPIC}）",
+        help=f"vive-tcp 的 MCAP 输入：压缩图像 topic 名称（默认 {DEFAULT_IMAGE_TOPIC}）",
     )
     parser.add_argument(
         "--apply-calibration",
@@ -885,14 +811,16 @@ def main(argv=None):
         type=Path,
         help=(
             "import-tracker-camera 外部标定 YAML 路径（默认 configs/calibration/umi/local/tracker_camera.yaml）；"
-            "vive-tcp 离线视频或 ROS2 MCAP 目录/文件路径（省略时实时打开相机采集）；"
-            "或 time 离线观测 JSON 路径"
+            "vive-tcp 离线视频或 ROS2 MCAP 目录/文件路径（省略时实时打开相机采集）。"
         ),
     )
-    parser.add_argument("--capture-output", type=Path)
+    parser.add_argument(
+        "--capture-output", type=Path,
+        help="保存 table 或 verify-table 的采集诊断 JSON",
+    )
     parser.add_argument(
         "--duration", type=float, default=None,
-        help="采集时长（秒）：vive-tcp 实时模式默认 5 秒；time/verify-table 默认 30 秒；table 忽略此参数",
+        help="采集时长（秒）：vive-tcp 实时模式默认 5 秒；verify-table 默认 30 秒；table 忽略此参数",
     )
     parser.add_argument("--no-preview", action="store_true", help="采集时关闭实时预览")
     parser.add_argument(
@@ -905,15 +833,9 @@ def main(argv=None):
         default=None,
         help="仅用于 import-tracker-camera：声明外部时间偏移对应的 V4L2 驱动取戳点（eof 或 soe）",
     )
-    parser.add_argument(
-        "--v4l2", action="store_true",
-        help="兼容参数：time 始终使用 V4L2 驱动时间戳采集并更新 time",
-    )
     args = parser.parse_args(argv)
     if args.stationary and args.command not in {"table", "verify-table"}:
         parser.error("--stationary 仅用于 table 和 verify-table")
-    if args.v4l2 and args.command != "time":
-        parser.error("--v4l2 仅用于 time")
     if args.timestamp_source is not None and args.command != "import-tracker-camera":
         parser.error("--timestamp-source 仅用于 import-tracker-camera")
     if args.output is not None and args.command not in {"vive-table", "vive-tcp"}:
@@ -932,14 +854,15 @@ def main(argv=None):
             args.tracker_camera,
             args.min_frames,
             args.max_frames,
-            args.frame_stride,
-            args.image_topic,
         )
     ):
         parser.error(
-            "--u-tag-tcp、--aruco-config、--tracker-camera、--min-frames、--max-frames、"
-            "--frame-stride 和 --image-topic 仅用于 vive-tcp"
+            "--u-tag-tcp、--aruco-config、--tracker-camera、--min-frames 和 --max-frames 仅用于 vive-tcp"
         )
+    if args.command != "vive-tcp" and (
+        args.frame_stride is not None or args.image_topic is not None
+    ):
+        parser.error("--frame-stride 和 --image-topic 仅用于 vive-tcp 的 MCAP 输入")
     if args.apply_calibration and args.command != "vive-tcp":
         parser.error("--apply-calibration 仅用于 vive-tcp")
     if args.no_invert and args.command not in {"import-tracker-camera", "vive-tcp"}:
@@ -973,7 +896,7 @@ def main(argv=None):
         return
     if args.duration is None:
         args.duration = 30.0
-    if args.command != "table" and (
+    if args.command == "verify-table" and (
         not np.isfinite(args.duration) or args.duration < 4
     ):
         parser.error("采集时长必须为至少 4 秒的有限数值")
@@ -983,51 +906,7 @@ def main(argv=None):
             "请参考 configs/calibration/umi/example.yaml 创建后再继续"
         )
     raw_snapshot = yaml.safe_load(args.calibration.read_text())
-    require_time = args.command in {"table", "verify-table"}
-    snapshot = verify(raw_snapshot, require_time=require_time)
-    if args.command in {"table", "verify-table"}:
-        if args.input:
-            parser.error("桌面求解和独立验证必须重新采集，不能使用 --input")
-        table_command(args, snapshot)
-        return
-    if args.duration < 4:
-        parser.error("采集至少需要 4 秒")
-    collect_kwargs = {"preview": not args.no_preview}
-    if args.survive_configfile is not None:
-        collect_kwargs["survive_configfile"] = args.survive_configfile
-    data = (
-        json.loads(args.input.read_text())
-        if args.input
-        else collect(snapshot, args.duration, **collect_kwargs)
-    )
-    data_backend = data.get("capture_backend")
-    timestamp_source = data.get("timestamp_source")
-    if data_backend == "opencv":
-        parser.error("时间标定已统一为 V4L2 驱动时间戳，不支持 OpenCV 观测文件")
-    if data_backend is not None and data_backend != "v4l2":
-        parser.error(f"未知的观测采集后端：{data_backend!r}")
-    if timestamp_source not in V4L2_TIMESTAMP_SOURCES:
-        parser.error("V4L2 时间标定观测须记录驱动时间戳来源 eof 或 soe")
-    if args.capture_output:
-        args.capture_output.parent.mkdir(parents=True, exist_ok=True)
-        args.capture_output.write_text(json.dumps(data))
-    observations = [
-        tuple(np.asarray(part, float) for part in obs)
-        for obs in data["observations"]
-    ]
-    timing = dict(
-        solve_time(
-            data["camera_times"],
-            observations,
-            data["tracker_times"],
-            data["tracker_poses"],
-            data["tracker_valid"],
-            snapshot,
-        )
-    )
-    timing["capture_backend"] = "v4l2"
-    timing["timestamp_source"] = timestamp_source
-    snapshot["time"] = timing
-    snapshot = verify(snapshot, require_time=True)
-    print(json.dumps(snapshot["time"], indent=2))
-    atomic_write_yaml(args.calibration, snapshot)
+    snapshot = verify(raw_snapshot, require_time=True)
+    if args.input:
+        parser.error("桌面求解和独立验证必须重新采集，不能使用 --input")
+    table_command(args, snapshot)

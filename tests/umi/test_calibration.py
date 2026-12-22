@@ -277,7 +277,7 @@ def test_cli_import_tracker_camera_no_invert_and_invalid_flag(tmp_path, capsys):
     assert np.allclose(saved["tracker_camera"], external_matrix)
 
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["time", "--no-invert", "--calibration", str(calibration)])
+        calibrate_umi.main(["verify-table", "--no-invert", "--calibration", str(calibration)])
 
 
 def test_cli_import_tracker_camera_accepts_and_validates_timestamp_convention(tmp_path):
@@ -378,7 +378,7 @@ def test_cli_import_tracker_camera_accepts_and_validates_timestamp_convention(tm
 
     with pytest.raises(SystemExit):
         calibrate_umi.main(
-            ["time", "--timestamp-source", "eof", "--calibration", str(calibration)]
+            ["verify-table", "--timestamp-source", "eof", "--calibration", str(calibration)]
         )
 
 
@@ -674,3 +674,27 @@ def test_cli_calibrate_import_error_cases(tmp_path):
         calibrate_import.main(
             [str(calib_file), "--input", str(calib_file), "--calibration", str(calibration)]
         )
+
+
+def test_import_static_external_result(tmp_path):
+    """导入已有静态外参时自动求逆并清空旧时差，拒绝方向和取戳点冲突。"""
+    config = tmp_path / "calibration.yaml"
+    snapshot = _minimal_config()
+    snapshot["time"] = {"offset_s": 0.01, "timestamp_source": "soe"}
+    original = yaml.safe_dump(snapshot)
+    config.write_text(original)
+    source = tmp_path / "static.yaml"
+    source.write_text(yaml.safe_dump({
+        "schema": "umi_tracker_camera_static_v1",
+        "passed": True,
+        "tracker_camera": snapshot["tracker_camera"],
+    }))
+    args = ["import-tracker-camera", "--input", str(source), "--calibration", str(config)]
+    for flags in (["--no-invert"], ["--timestamp-source", "soe"]):
+        with pytest.raises(ValueError, match="固定矩阵方向"):
+            calibrate_umi.main([*args, *flags])
+        assert config.read_text() == original
+    calibrate_umi.main(args)
+    saved = yaml.safe_load(config.read_text())
+    assert saved["time"] is None
+    np.testing.assert_allclose(saved["tracker_camera"], np.linalg.inv(snapshot["tracker_camera"]))

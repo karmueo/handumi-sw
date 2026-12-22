@@ -47,5 +47,5 @@ gripper:
   #   right_x: 540
   #   bottom_y: 440
 
-# 时间漂移偏移配置，由外部标定导入（须含 timestamp_source）或 handumi calibrate umi time 填充。
+# 时间偏移由 import-tracker-camera 导入，须声明 timestamp_source。
 time: null

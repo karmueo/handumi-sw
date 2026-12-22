@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from handumi.calibration.umi_time import refine_tag_corners
+from handumi.calibration.aprilgrid import refine_tag_corners
 
 
 def tag_image():

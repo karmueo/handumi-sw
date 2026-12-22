@@ -27,23 +27,13 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 
 3. **导入外部外参与时间偏移**：
 
-   若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含外部手眼标定矩阵 $T_{\text{cam}}^{\text{tracker}}$ 与秒级 `time` 偏移），直接导入；命令默认会对 `tracker_camera` 自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，可附加 `--no-invert`）。外部时间偏移**必须**通过 `--timestamp-source <eof|soe>`（或在文件内提供 `timestamp_source`）声明采集时的 V4L2 驱动取戳点：
+   按[第 2.4 节](../../../README.md#sec-2-4)录制 MCAP 并完成外部标定。若已有外部标定文件 `configs/calibration/umi/local/tracker_camera.yaml`（含外部手眼标定矩阵 $T_{\text{cam}}^{\text{tracker}}$ 与秒级 `time` 偏移），直接导入；命令默认会对 `tracker_camera` 自动求逆转换为 `calibration.yaml` 约定的 $T_{\text{tracker}}^{\text{cam}}$（若外部文件本身已是 $T_{\text{tracker}}^{\text{cam}}$，可附加 `--no-invert`）。外部时间偏移**必须**通过 `--timestamp-source <eof|soe>`（或在文件内提供 `timestamp_source`）声明采集时的 V4L2 驱动取戳点：
 
    ```bash
    handumi calibrate umi import-tracker-camera --timestamp-source soe
    ```
 
    导入通过后会自动更新 `tracker_camera` 并写入 `time`（`acceptance: external`、`capture_backend: v4l2` 与 `timestamp_source`）。
-
-4. **（可选）标定原生 V4L2 时间偏移**
-
-   若尚未配置 `time`，或需要基于 V4L2 驱动时间戳重新标定时间漂移，可执行：
-
-   ```bash
-   handumi calibrate umi time
-   ```
-
-   按 [Vive UMI 时间标定](../../../docs/source/workflows/vive_umi_rm75b.md#3-标定原生时间偏移) 采集 AprilGrid 观测，结果直接更新 `calibration.yaml` 中的 `time`（含 `offset_s`、`capture_backend: v4l2` 与 `timestamp_source`）。
 
 ---
 
@@ -67,7 +57,7 @@ HandUMI 使用单个独立的 `calibration.yaml` 快照文件保存单套手持�
 | `gripper.left_finger_tag_id` | `int` | 与右指不同 | 是 | 左指 ArUco 标记 ID。 |
 | `gripper.right_finger_tag_id` | `int` | 与左指不同 | 是 | 右指 ArUco 标记 ID。 |
 | `gripper.crop_reference` | `dict` | `{left_x, top_y, right_x, bottom_y}` | 否 | 可选像素检测框；设置时运行期自动向四周外扩 50 像素并裁剪到图像边界。 |
-| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由外部标定导入（`import-tracker-camera`）或 `handumi calibrate umi time` 写入；含 `offset_s`（秒）、`capture_backend`（`v4l2`）与 `timestamp_source`（`eof` 或 `soe`），外部导入可选 `acceptance: external`。 |
+| `time` | `dict \| null` | 时间偏移对象或 `null` | 自动 | 由外部标定导入（`import-tracker-camera`）写入；含 `offset_s`（秒）、`capture_backend`（`v4l2`）与 `timestamp_source`（`eof` 或 `soe`），外部导入可选 `acceptance: external`。 |
 
 ---
 
@@ -97,5 +87,5 @@ $$
 
 `calibration.yaml` 不再使用或校验 `geometry_digest` 字段，可直接手动编辑其中的硬件、相机、外参与夹爪参数：
 
-- 采集设备、采集模式或相机与 Tracker 的安装关系改变时，重新运行相应的时间标定。
+- 采集设备、采集模式或相机与 Tracker 的安装关系改变时，重新录制 MCAP，完成外部标定后导入结果。
 - 修改夹爪参数后，可在 `handumi visualize --device vive` 中确认双标签检测与估计效果。

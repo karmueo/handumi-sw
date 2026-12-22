@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from handumi.calibration import umi_time
+from handumi.calibration import aprilgrid
 
 PIXELS_PER_M = 2000  # 合成纹理分辨率：1 像素对应 0.5 mm。
 MARGIN_M = 0.03  # 纹理四周白边宽度。
@@ -53,7 +53,7 @@ def test_tilted_board_keeps_most_tags(tilt_deg, minimum):
     """倾斜和轻度模糊时标签黑边与角块相邻，仍应检出大部分标签。"""
     image, matrix = tilted_board(tilt_deg)
     stats = {}
-    _, markers = umi_time.detect_board_details(image, matrix, np.zeros(4), stats=stats)
+    _, markers = aprilgrid.detect_board_details(image, matrix, np.zeros(4), stats=stats)
     tag_ids = [tag_id for tag_id, _ in markers]
     assert len(tag_ids) >= minimum
     assert len(set(tag_ids)) == len(tag_ids)
@@ -64,7 +64,7 @@ def test_tilted_board_keeps_most_tags(tilt_deg, minimum):
 def test_detection_stats_report_empty_frame():
     """无标签画面也写入零计数，诊断中不会缺字段。"""
     stats = {}
-    observation, markers = umi_time.detect_board_details(
+    observation, markers = aprilgrid.detect_board_details(
         np.full((120, 160, 3), 200, np.uint8), np.eye(3), np.zeros(4), stats=stats
     )
     assert observation is None and markers == []
@@ -75,5 +75,65 @@ def test_detection_stats_report_empty_frame():
 def test_noise_does_not_produce_board_tags():
     """放宽阈值后随机纹理仍不能产生标定板标签。"""
     image = np.random.default_rng(0).integers(0, 256, (720, 960, 3), np.uint8)
-    _, markers = umi_time.detect_board_details(image, np.eye(3), np.zeros(4))
+    _, markers = aprilgrid.detect_board_details(image, np.eye(3), np.zeros(4))
     assert markers == []
+
+
+def test_board_detection_keeps_partial_markers(monkeypatch):
+    """标签不足时保留可视化角点，同时继续拒绝不足的标定观测。"""
+    corners = [np.array([[[10, 60], [30, 60], [30, 80], [10, 80]]], np.float32)]
+
+    class Detector:
+        """提供固定的标签检测结果。"""
+
+        def __init__(self, *args):
+            """接收与 OpenCV 检测器相同的构造参数。"""
+
+        def detectMarkers(self, image):
+            """返回一个有效 ID 和一个不属于标定板的 ID。"""
+            return corners * 2, np.array([[3], [40]]), []
+
+    monkeypatch.setattr(aprilgrid.cv2.aruco, "ArucoDetector", Detector)
+    monkeypatch.setattr(
+        aprilgrid, "refine_tag_corners", lambda gray, corner: corner.reshape(4, 2)
+    )
+    image = np.zeros((100, 100, 3), np.uint8)
+    observation, markers = aprilgrid.detect_board_details(image, np.eye(3), np.zeros(4))
+    assert observation is None
+    assert [tag_id for tag_id, _ in markers] == [3]
+    np.testing.assert_array_equal(markers[0][1], corners[0].reshape(4, 2))
+
+
+def test_board_detection_preserves_observation_mapping(monkeypatch):
+    """预览附加的标签数据不改变求解使用的角点顺序。"""
+    corner = np.array([[[10, 60], [30, 60], [30, 80], [10, 80]]], np.float32)
+
+    class Detector:
+        """提供六个可见的标定板标签。"""
+
+        def __init__(self, *args):
+            """接收与 OpenCV 检测器相同的构造参数。"""
+
+        def detectMarkers(self, image):
+            """返回六个有效标签。"""
+            return [corner] * 6, np.arange(6, dtype=np.int32).reshape(-1, 1), []
+
+    monkeypatch.setattr(aprilgrid.cv2.aruco, "ArucoDetector", Detector)
+    monkeypatch.setattr(
+        aprilgrid, "refine_tag_corners", lambda gray, corner: corner.reshape(4, 2)
+    )
+    monkeypatch.setattr(
+        aprilgrid.cv2.fisheye, "undistortPoints", lambda pixels, *args, **kwargs: pixels
+    )
+    monkeypatch.setattr(
+        aprilgrid.cv2,
+        "solvePnP",
+        lambda *args: (True, np.zeros((3, 1)), np.array([[0.0], [0.0], [1.0]])),
+    )
+    image = np.zeros((100, 100, 3), np.uint8)
+    observation, markers = aprilgrid.detect_board_details(image, np.eye(3), np.zeros(4))
+    points, pixels, pose = observation
+    assert len(markers) == 6
+    assert points.shape == (24, 3)
+    np.testing.assert_array_equal(pixels[:4], corner.reshape(4, 2)[[1, 0, 3, 2]])
+    assert pose[2, 3] == 1

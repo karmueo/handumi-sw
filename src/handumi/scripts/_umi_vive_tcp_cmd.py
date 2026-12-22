@@ -8,7 +8,6 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 from handumi.calibration.umi import transform, verify
 from handumi.calibration.umi_vive_tcp import (
@@ -30,6 +29,7 @@ from handumi.scripts._umi_session import (
     DEFAULT_TRACKER_TCP,
     DEFAULT_U_TAG_TCP,
     atomic_write_yaml,
+    load_raw_calibration,
 )
 from handumi.visualize.rerun_viewer import ManagedRerunViewer
 from handumi.visualize.tcp_calibration import log_tcp_frames, open_tcp_preview
@@ -225,7 +225,7 @@ def _apply_vive_tcp_calibration(
     else:
         print(
             "注意：当前 calibration.yaml 尚未包含有效时间偏移（或 tracker_camera 已变更），"
-            "请执行 handumi calibrate umi import-tracker-camera 完成时间标定或导入。"
+            "请执行 handumi calibrate umi import-tracker-camera 导入含时间偏移的外部标定结果。"
         )
 
 
@@ -239,14 +239,7 @@ def vive_tcp_command(args: Namespace, *, camera: CameraDevice | None = None) -> 
     Returns:
         已写出的 Vive Tracker 到 TCP 外参 YAML 文件路径。
     """
-    if not args.calibration.exists():
-        raise FileNotFoundError(
-            f"未找到 UMI 标定配置文件 {args.calibration}；"
-            "请参考 configs/calibration/umi/example.yaml 创建后再继续"
-        )
-    raw_snapshot = yaml.safe_load(args.calibration.read_text(encoding="utf-8"))
-    if not isinstance(raw_snapshot, dict):
-        raise TypeError("UMI 标定配置必须为 YAML 映射对象")
+    raw_snapshot = load_raw_calibration(args.calibration)
     snapshot = verify(raw_snapshot, require_time=False)
 
     u_tag_tcp_path = (

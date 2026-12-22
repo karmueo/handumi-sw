@@ -849,11 +849,11 @@ def test_vive_tcp_rejects_resolution_mismatch_and_invalid_cli_flags(tmp_path):
         estimator.estimate_frame(wrong_image)
 
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["time", "--apply-calibration"])
+        calibrate_umi.main(["verify-table", "--apply-calibration"])
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["time", "--aruco-config", "configs/calibration/gripper_aruco.yaml"])
+        calibrate_umi.main(["verify-table", "--aruco-config", "configs/calibration/gripper_aruco.yaml"])
     with pytest.raises(SystemExit):
-        calibrate_umi.main(["time", "--board-height-m", "0.01"])
+        calibrate_umi.main(["verify-table", "--board-height-m", "0.01"])
     with pytest.raises(SystemExit):
         calibrate_umi.main(["vive-tcp", "--frame-height", "0.1"])
     with pytest.raises(SystemExit):

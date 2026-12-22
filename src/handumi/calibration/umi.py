@@ -238,7 +238,7 @@ def v4l2_timing(snapshot: dict) -> tuple[int, str]:
     if backend == "opencv":
         raise ValueError(
             "Vive UMI 时间标定已统一为 V4L2 驱动时间戳，不能使用 OpenCV 用户态偏移，"
-            "请运行 handumi calibrate umi time 重新标定"
+            "请重新导入 V4L2 外部标定结果"
         )
     if backend is not None and backend != "v4l2":
         raise ValueError("time.capture_backend 必须为 v4l2")
@@ -248,11 +248,10 @@ def v4l2_timing(snapshot: dict) -> tuple[int, str]:
         if timing.get("acceptance") == "external":
             raise ValueError(
                 "外部导入的 time 必须声明 V4L2 取戳来源（eof 或 soe），"
-                "请重新运行 handumi calibrate umi import-tracker-camera --timestamp-source <eof|soe> "
-                "或运行 handumi calibrate umi time"
+                "请重新运行 handumi calibrate umi import-tracker-camera --timestamp-source <eof|soe>"
             )
         raise ValueError(
-            "缺少带 V4L2 驱动取戳来源的时间标定，请运行 handumi calibrate umi time"
+            "缺少带 V4L2 驱动取戳来源的时间标定，请运行 handumi calibrate umi import-tracker-camera"
         )
     return round(float(offset_s) * 1e9), source
 
